@@ -1,0 +1,17 @@
+name = "egg"
+defaultTargets = ["egg"]
+
+# Requires lean_rs for the linked staticlib (which bundles the egg library + the
+# EggRun/EggExpr accessor symbols) and for the generated EggRun.olean / EggExpr.olean on
+# the search path (emitted by gen_bindings; run by tests/integration/run.sh).
+[[require]]
+name = "lean_rs"
+path = "../../.."
+
+# The embedded-syntax DSL module, imported by Main.
+[[lean_lib]]
+name = "Notation"
+
+[[lean_exe]]
+name = "egg"
+root = "Main"

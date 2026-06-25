@@ -1,0 +1,20 @@
+name = "rustlean_docs"
+defaultTargets = ["docs"]
+
+# The Verso manual genre. Pinned to the tag matching this project's Lean
+# (the docs project keeps its own `lean-toolchain` so the heavy Verso
+# toolchain is decoupled from the library build — see docs/README.md).
+[[require]]
+name = "verso"
+git = "https://github.com/leanprover/verso"
+rev = "v4.29.0"
+
+# The manual itself: prose + code listings (`Tutorial.lean` and chapters
+# under `Tutorial/`).
+[[lean_lib]]
+name = "Tutorial"
+
+# `lake exe docs` renders the manual to HTML under `docs/_out/`.
+[[lean_exe]]
+name = "docs"
+root = "Main"

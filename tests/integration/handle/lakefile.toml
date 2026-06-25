@@ -1,0 +1,13 @@
+name = "handle"
+defaultTargets = ["handle"]
+
+# Requires lean_rs for the linked staticlib (the lean_rs_point_* accessor symbols).
+# The `Point` module itself is the Rust-generated Point.olean, dropped on lean_rs's
+# search path by `cargo run --example gen_point` (see tests/integration/run.sh).
+[[require]]
+name = "lean_rs"
+path = "../../.."
+
+[[lean_exe]]
+name = "handle"
+root = "Main"

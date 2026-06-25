@@ -1,0 +1,11 @@
+name = "custom_type"
+defaultTargets = ["custom_type"]
+
+# Consume the Rust FFI library as a local path dependency.
+[[require]]
+name = "lean_rs"
+path = "../../.."
+
+[[lean_exe]]
+name = "custom_type"
+root = "Main"

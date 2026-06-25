@@ -1,0 +1,35 @@
+[package]
+name = "lean_rs"
+version = "0.1.0"
+edition = "2021"
+
+# staticlib: the `.a` Lake links into the Lean executable (static binding path).
+# cdylib: the `.dylib` Lean loads at runtime via `--load-dynlib` (dynamic binding path).
+# rlib: lets `cargo test` build a test binary against the crate.
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Provides `#[derive(LeanType)]` (re-exported at the crate root).
+lean_derive = { path = "lean_derive" }
+# Compile-time registry: each handle type self-registers, so the binding generator
+# discovers them automatically instead of being handed an explicit list.
+inventory = "0.3"
+# Case studies: real external Rust libraries whose runtime structures we hold + inspect
+# from Lean as opaque handles — `egg` (e-graphs / equality saturation) and `egglog`
+# (its Datalog-flavoured successor).
+egg = "0.9"
+egglog = { path = "../references/egglog" }
+
+# Kernel-embedding tests run on the main thread (Lean's init owns the main mimalloc
+# heap; a libtest worker thread tearing it down crashes), so: custom harness.
+[[test]]
+name = "kernel"
+harness = false
+
+# Used by build.rs only — to compile the C shim and link the Lean runtime so
+# `cargo test` can bring the runtime up. Not part of the staticlib Lake consumes.
+[build-dependencies]
+cc = "1"

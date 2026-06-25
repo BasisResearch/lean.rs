@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GMP
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev
+
+      - name: Install elan
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lean toolchain
+        run: elan toolchain install "$(cat lean-toolchain)"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      # Build the Lake project: compiles the Rust staticlib + C shim, links the
+      # `lean_rs` exe, and produces `.lake/build/lib/lean/LeanRs.olean` (which
+      # the kernel test imports).
+      - name: Build (Lake)
+        run: lake build
+
+      # Rust unit + kernel-embedding tests, against a live Lean runtime. The
+      # kernel test exercises the marshalling, eval, add_axiom (the double-free
+      # regression guard), and the import-failure path.
+      - name: Test (cargo)
+        working-directory: rust
+        run: cargo test

@@ -1,0 +1,151 @@
+//! Case study: the real [`egg`](https://docs.rs/egg) e-graph / equality-saturation library,
+//! driven from Lean through **structured s-expressions** — not strings.
+//!
+//! `Sexp` is a live Rust object (an atom or an application `(op arg…)`) held by Lean as a
+//! handle. Lean *builds* an expression structurally with `Sexp.atom`/`Sexp.app2` (the only
+//! strings are atom labels — variable names and operators), sends that runtime object to
+//! `EggRun.run`, which converts it to egg's `RecExpr`, runs the rewrite rules, and extracts
+//! the simplest equivalent expression. The result comes back as a `Sexp` the Lean side
+//! *walks* via its API (`is_atom`/`head`/`arity`/`arg`) to read off the s-expression
+//! encoding — real Rust objects in and out, no string round-trip.
+//!
+//! This exercises the whole FFI on a non-trivial third-party crate, including **handle
+//! parameters** (`app2 (a b : @& Sexp)`) and handle-returning methods.
+
+use egg::{rewrite as rw, AstSize, EGraph, Extractor, Id, RecExpr, Rewrite, Runner, SymbolLang};
+
+/// An s-expression: an atom (symbol) or an application `(op arg…)`. Built + inspected from
+/// Lean as an opaque handle; converted to/from egg's `RecExpr` with egg's own API.
+#[derive(Clone, crate::LeanType)]
+pub enum Sexp {
+    Atom(String),
+    App(String, Vec<Sexp>),
+}
+
+#[crate::lean_export]
+impl Sexp {
+    /// `Sexp.atom (s : String) : Sexp`
+    pub fn atom(s: String) -> Sexp {
+        Sexp::Atom(s)
+    }
+    /// `Sexp.app1 (op : String) (a : @& Sexp) : Sexp` — `(op a)`.
+    pub fn app1(op: String, a: &Sexp) -> Sexp {
+        Sexp::App(op, vec![a.clone()])
+    }
+    /// `Sexp.app2 (op : String) (a b : @& Sexp) : Sexp` — `(op a b)`.
+    pub fn app2(op: String, a: &Sexp, b: &Sexp) -> Sexp {
+        Sexp::App(op, vec![a.clone(), b.clone()])
+    }
+    /// `Sexp.is_atom (self : @& Sexp) : Bool`
+    pub fn is_atom(&self) -> bool {
+        matches!(self, Sexp::Atom(_))
+    }
+    /// `Sexp.head (self : @& Sexp) : String` — the atom symbol, or the application operator.
+    pub fn head(&self) -> String {
+        match self {
+            Sexp::Atom(s) => s.clone(),
+            Sexp::App(op, _) => op.clone(),
+        }
+    }
+    /// `Sexp.arity (self : @& Sexp) : Int64` — number of arguments (0 for an atom).
+    pub fn arity(&self) -> i64 {
+        match self {
+            Sexp::Atom(_) => 0,
+            Sexp::App(_, args) => args.len() as i64,
+        }
+    }
+    /// `Sexp.arg (self : @& Sexp) (i : Int64) : Sexp` — the i-th argument (as a fresh handle).
+    pub fn arg(&self, i: i64) -> Sexp {
+        match self {
+            Sexp::App(_, args) => args[i as usize].clone(),
+            Sexp::Atom(_) => Sexp::Atom(String::new()),
+        }
+    }
+    /// `Sexp.render (self : @& Sexp) : String` — pretty form (display only).
+    pub fn render(&self) -> String {
+        match self {
+            Sexp::Atom(s) => s.clone(),
+            Sexp::App(op, args) => {
+                let inner: Vec<String> = args.iter().map(Sexp::render).collect();
+                format!("({} {})", op, inner.join(" "))
+            }
+        }
+    }
+}
+
+impl Sexp {
+    /// Build an egg `RecExpr` from this s-expression (egg's bottom-up `add` API).
+    fn to_recexpr(&self) -> RecExpr<SymbolLang> {
+        fn go(s: &Sexp, expr: &mut RecExpr<SymbolLang>) -> Id {
+            match s {
+                Sexp::Atom(a) => expr.add(SymbolLang::leaf(a.as_str())),
+                Sexp::App(op, args) => {
+                    let ids: Vec<Id> = args.iter().map(|c| go(c, expr)).collect();
+                    expr.add(SymbolLang::new(op.as_str(), ids))
+                }
+            }
+        }
+        let mut expr = RecExpr::default();
+        go(self, &mut expr);
+        expr
+    }
+
+    /// Read an egg `RecExpr` back into an s-expression (walking via egg's node API).
+    fn from_recexpr(expr: &RecExpr<SymbolLang>) -> Sexp {
+        fn go(nodes: &[SymbolLang], id: Id) -> Sexp {
+            let n = &nodes[usize::from(id)];
+            let op = n.op.to_string();
+            if n.children.is_empty() {
+                Sexp::Atom(op)
+            } else {
+                Sexp::App(op, n.children.iter().map(|&c| go(nodes, c)).collect())
+            }
+        }
+        let nodes = expr.as_ref();
+        go(nodes, Id::from(nodes.len() - 1))
+    }
+}
+
+/// A saturated e-graph for a given expression (a real `egg::EGraph`), held by Lean.
+#[derive(crate::LeanType)]
+pub struct EggRun {
+    egraph: EGraph<SymbolLang, ()>,
+    root: Id,
+}
+
+#[crate::lean_export]
+impl EggRun {
+    /// Build an e-graph from the structured expression `e` and run equality saturation with
+    /// a fixed arithmetic rule set (the rules live in Rust). `e` is a real runtime object.
+    pub fn run(e: &Sexp) -> EggRun {
+        let rules: Vec<Rewrite<SymbolLang, ()>> = vec![
+            rw!("commute-mul"; "(* ?a ?b)" => "(* ?b ?a)"),
+            rw!("commute-add"; "(+ ?a ?b)" => "(+ ?b ?a)"),
+            rw!("mul-div";     "(/ (* ?a ?b) ?b)" => "?a"),
+            rw!("add-0";       "(+ ?a 0)" => "?a"),
+            rw!("mul-1";       "(* ?a 1)" => "?a"),
+        ];
+        let start = e.to_recexpr();
+        let runner = Runner::default().with_expr(&start).run(&rules);
+        let root = runner.roots[0];
+        EggRun { egraph: runner.egraph, root }
+    }
+
+    /// Number of e-classes in the saturated e-graph.
+    pub fn num_classes(&self) -> i64 {
+        self.egraph.number_of_classes() as i64
+    }
+
+    /// Total number of e-nodes in the saturated e-graph.
+    pub fn num_nodes(&self) -> i64 {
+        self.egraph.total_number_of_nodes() as i64
+    }
+
+    /// Extract the simplest equivalent expression as a structured `Sexp` (a runtime object,
+    /// walked on the Lean side). egg extracts a `RecExpr`; we re-encode it via its API.
+    pub fn best(&self) -> Sexp {
+        let extractor = Extractor::new(&self.egraph, AstSize);
+        let (_cost, expr) = extractor.find_best(self.root);
+        Sexp::from_recexpr(&expr)
+    }
+}

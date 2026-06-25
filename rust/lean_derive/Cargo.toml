@@ -1,0 +1,15 @@
+[package]
+name = "lean_derive"
+version = "0.1.0"
+edition = "2021"
+
+# A procedural-macro crate: provides `#[derive(LeanType)]`, which generates the
+# `LeanHandle` impl, the `@[extern]` accessor/constructor symbols, the module
+# initializer, and the binding schema for a Rust struct exposed to Lean.
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

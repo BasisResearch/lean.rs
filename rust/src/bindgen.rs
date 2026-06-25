@@ -1,0 +1,207 @@
+//! Generate an importable `.olean` of Lean bindings for a Rust handle type.
+//!
+//! The binding is produced by elaborating **ephemeral, schema-derived** Lean source
+//! through the embedded [`Kernel`] (runFrontend → `olean_out`) — no `.lean` file is ever
+//! written, so the binding cannot drift from the Rust type; the build artifact is the
+//! binary `.olean`. The opaque type uses the standard `NonemptyType` idiom, and each
+//! exposed Rust member becomes an `@[extern]` `opaque`.
+//!
+//! A [`HandleSchema`] is a type name plus a list of [`Member`]s. `#[derive(LeanType)]`
+//! contributes field accessors + a constructor; `#[lean_export]` on an `impl` contributes
+//! methods (which may take `&self`, return the handle type or a scalar, and be `IO`).
+
+use crate::kernel::Kernel;
+
+/// Is this a built-in Lean type (so a member using it needs no extra `import`)?
+fn is_builtin_lean(t: &str) -> bool {
+    matches!(
+        t,
+        "Int8" | "Int16" | "Int32" | "Int64"
+            | "UInt8" | "UInt16" | "UInt32" | "UInt64"
+            | "Bool" | "Float" | "String" | "Unit" | "Nat" | "Int"
+    )
+}
+
+/// A non-`self` parameter of an exposed member: Lean name and Lean type.
+#[derive(Clone)]
+pub struct Param {
+    pub name: String,
+    pub lean_type: String,
+    /// Passed by borrow (`@&`) — true for handle parameters (another opaque type).
+    pub borrowed: bool,
+}
+
+/// One exposed member of a handle type — a constructor, accessor, or method.
+#[derive(Clone)]
+pub struct Member {
+    /// The Lean-side name, e.g. `mk`, `x`, `push`.
+    pub lean_name: String,
+    /// The Rust `#[no_mangle]` symbol it binds to, e.g. `lean_rs_stack_push`.
+    pub extern_symbol: String,
+    /// Whether it takes the handle as a borrowed first argument (`false` = constructor).
+    pub takes_self: bool,
+    /// Non-`self` parameters.
+    pub params: Vec<Param>,
+    /// The Lean return type (without any `IO` wrapper), e.g. `Stack`, `Int64`, `Unit`.
+    pub ret_lean: String,
+    /// Whether the member is effectful (mutates/reads interior state) → wrapped in `IO`.
+    pub io: bool,
+}
+
+/// The binding schema for one Rust handle type.
+pub struct HandleSchema {
+    pub type_name: String,
+    pub members: Vec<Member>,
+}
+
+impl HandleSchema {
+    /// A schema for `type_name` with no members yet (members are added by the derive and
+    /// `#[lean_export]`-generated `lean_schema`/`__lean_methods`).
+    pub fn new(type_name: impl Into<String>) -> Self {
+        HandleSchema { type_name: type_name.into(), members: Vec::new() }
+    }
+
+    /// Append members (e.g. the methods from a `#[lean_export] impl`). Chainable.
+    pub fn with_members(mut self, more: impl IntoIterator<Item = Member>) -> Self {
+        self.members.extend(more);
+        self
+    }
+
+    /// Other handle types this type's members refer to (param or return types that aren't
+    /// builtins or this type itself) — its olean must `import` them.
+    pub fn referenced_handles(&self) -> std::collections::BTreeSet<String> {
+        let mut refs = std::collections::BTreeSet::new();
+        for m in &self.members {
+            for t in std::iter::once(&m.ret_lean).chain(m.params.iter().map(|p| &p.lean_type)) {
+                if !is_builtin_lean(t) && *t != self.type_name {
+                    refs.insert(t.clone());
+                }
+            }
+        }
+        refs
+    }
+
+    /// Render the ephemeral Lean source: the opaque type + one `@[extern] opaque` per
+    /// member.
+    pub fn to_lean_source(&self) -> String {
+        let ty = &self.type_name;
+        let mut s = String::new();
+        s.push_str("import Init\n");
+        for imp in self.referenced_handles() {
+            s.push_str(&format!("import {imp}\n")); // a member references this handle type
+        }
+        s.push('\n');
+        // Opaque, inhabited type (the `NonemptyType` idiom) — values come only from extern.
+        s.push_str(&format!("opaque {ty}Impl : NonemptyType\n"));
+        s.push_str(&format!("def {ty} : Type := {ty}Impl.type\n"));
+        s.push_str(&format!("instance : Nonempty {ty} := {ty}Impl.property\n\n"));
+        for m in &self.members {
+            let mut sig = String::new();
+            if m.takes_self {
+                sig.push_str(&format!("(self : @& {ty}) "));
+            }
+            for p in &m.params {
+                let amp = if p.borrowed { "@& " } else { "" };
+                sig.push_str(&format!("({} : {}{}) ", p.name, amp, p.lean_type));
+            }
+            let ret = if m.io { format!("IO {}", m.ret_lean) } else { m.ret_lean.clone() };
+            s.push_str(&format!(
+                "@[extern \"{sym}\"]\nopaque {ty}.{name} {sig}: {ret}\n\n",
+                sym = m.extern_symbol,
+                name = m.lean_name,
+            ));
+        }
+        s
+    }
+
+    /// Generate `<out_dir>/<TypeName>.olean` for every registered handle type, in
+    /// dependency order (a type that another references is generated first, so its olean
+    /// exists to be imported).
+    pub fn generate_all(out_dir: &str) -> Result<Vec<String>, String> {
+        use std::collections::HashSet;
+        let schemas = all_schemas();
+        let names: HashSet<&str> = schemas.iter().map(|s| s.type_name.as_str()).collect();
+        let mut order: Vec<&HandleSchema> = Vec::new();
+        let mut done: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            for s in &schemas {
+                if done.contains(&s.type_name) {
+                    continue;
+                }
+                let ready = s
+                    .referenced_handles()
+                    .iter()
+                    .filter(|d| names.contains(d.as_str()))
+                    .all(|d| done.contains(d));
+                if ready {
+                    order.push(s);
+                    done.insert(s.type_name.clone());
+                    progressed = true;
+                }
+            }
+            if order.len() == schemas.len() {
+                break;
+            }
+            if !progressed {
+                // A dependency cycle (or unresolved ref) — emit the rest as-is.
+                for s in &schemas {
+                    if done.insert(s.type_name.clone()) {
+                        order.push(s);
+                    }
+                }
+                break;
+            }
+        }
+        order.iter().map(|s| s.generate_olean(out_dir)).collect()
+    }
+
+    /// Generate `<out_dir>/<TypeName>.olean` and return its path. The `.olean`'s module
+    /// name is `TypeName`, so a consumer `import`s it by that name off the search path.
+    pub fn generate_olean(&self, out_dir: &str) -> Result<String, String> {
+        let path = format!("{out_dir}/{}.olean", self.type_name);
+        let source = self.to_lean_source();
+        // A fresh kernel per generation keeps the elaboration env clean; runFrontend
+        // imports `Init` from the source header and finalizes the env before writing.
+        let mut k = Kernel::new();
+        k.elaborate_with(&source)
+            .main_module(&self.type_name)
+            .olean_out(&path)
+            .run()?;
+        Ok(path)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Compile-time registry: each `#[derive(LeanType)]` type submits a `SchemaReg` and each
+// `#[lean_export] impl` submits a `MethodsReg`. `all_schemas` collects + merges them so
+// the generator discovers every handle type without an explicit list.
+// ---------------------------------------------------------------------------------
+
+/// A handle type's base schema (opaque type + derived constructor/accessor members).
+pub struct SchemaReg {
+    pub schema: fn() -> HandleSchema,
+}
+inventory::collect!(SchemaReg);
+
+/// The `#[lean_export]` method members for a type, keyed by type name.
+pub struct MethodsReg {
+    pub type_name: &'static str,
+    pub methods: fn() -> Vec<Member>,
+}
+inventory::collect!(MethodsReg);
+
+/// Every registered handle type's full schema, with `#[lean_export]` methods merged in.
+pub fn all_schemas() -> Vec<HandleSchema> {
+    inventory::iter::<SchemaReg>()
+        .map(|reg| {
+            let mut schema = (reg.schema)();
+            for m in inventory::iter::<MethodsReg>() {
+                if m.type_name == schema.type_name {
+                    schema.members.extend((m.methods)());
+                }
+            }
+            schema
+        })
+        .collect()
+}

@@ -1,0 +1,93 @@
+name: Deploy documentation to Pages
+
+# Builds both halves of the documentation and publishes the combined site:
+#   * the Verso manual (docs/) at the site root, and
+#   * the Rust API reference (cargo doc) under /api/.
+# The manual links to the API reference at `api/lean_rs/index.html`.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Allow one concurrent deployment; cancel in-progress runs on a new push.
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # GMP dev headers — the C shim (native/leanrs.c) is compiled with
+      # -DLEAN_USE_GMP by the Rust crate's build.rs.
+      - name: Install GMP
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev
+
+      - name: Install elan (Lean toolchain manager)
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lean toolchains
+        run: |
+          # The library/crate build uses the root toolchain; the docs project
+          # pins its own (Verso's) toolchain.
+          elan toolchain install "$(cat lean-toolchain)"
+          elan toolchain install "$(cat docs/lean-toolchain)"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Cache the heavy Verso dependency build (verso + subverso + … under
+      # docs/.lake), keyed on the manifest + toolchain.
+      - name: Cache docs/.lake
+        uses: actions/cache@v4
+        with:
+          path: docs/.lake
+          key: docs-lake-${{ runner.os }}-${{ hashFiles('docs/lake-manifest.json', 'docs/lean-toolchain') }}
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      # --- Rust API reference (rustdoc) ---------------------------------------
+      - name: Build rustdoc
+        working-directory: rust
+        run: cargo doc --no-deps
+
+      # --- Verso manual -------------------------------------------------------
+      - name: Build Verso manual
+        working-directory: docs
+        run: |
+          lake exe cache get || true   # fetch any cached oleans, if available
+          lake build docs
+          lake exe docs --output _out
+
+      # --- Assemble the combined site -----------------------------------------
+      - name: Assemble site
+        run: |
+          mkdir -p site
+          cp -r docs/_out/html-multi/. site/
+          mkdir -p site/api
+          cp -r rust/target/doc/. site/api/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

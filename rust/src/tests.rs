@@ -1,0 +1,445 @@
+//! Unit tests, run against a live Lean runtime.
+//!
+//! Allocating a Lean object (a `String`, a bignum `Nat`/`Int`) needs the runtime
+//! up. `cargo test` runs each `#[test]` on its own thread, so [`lean`] initialises
+//! the runtime once globally and each *other* thread's heap once. Call it at the
+//! top of every test that touches a `lean_object`.
+
+use std::cell::Cell;
+use std::sync::{Once, OnceLock};
+use std::thread::ThreadId;
+
+use crate::object::{LeanArray, LeanInt, LeanNat, LeanString, Nat};
+use crate::scalar::{Char, Scalar};
+use crate::raw;
+
+/// Bring the Lean runtime up for the current test thread.
+fn lean() {
+    static GLOBAL: Once = Once::new();
+    static PRIMARY: OnceLock<ThreadId> = OnceLock::new();
+    GLOBAL.call_once(|| {
+        unsafe { raw::lrs_init_runtime() };
+        let _ = PRIMARY.set(std::thread::current().id());
+    });
+    // Per-thread heap init, once per thread. The thread that ran the global init
+    // was already initialised by it, so skip that one.
+    thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
+    DONE.with(|done| {
+        if !done.get() {
+            if std::thread::current().id() != *PRIMARY.get().unwrap() {
+                unsafe { raw::lrs_init_thread() };
+            }
+            done.set(true);
+        }
+    });
+}
+
+// ----------------------------------------------------------------------------- Nat
+
+#[test]
+fn nat_roundtrip_small() {
+    lean();
+    for n in [0u64, 1, 2, 41, 1_000_000, (1u64 << 62)] {
+        assert_eq!(LeanNat::from_u64(n).to_u64(), n, "roundtrip {n}");
+        assert_eq!(LeanNat::from_u64(n).try_to_u64(), Some(n));
+    }
+}
+
+#[test]
+fn nat_roundtrip_boundary_uses_mpz() {
+    lean();
+    // 2^63 .. u64::MAX are stored as GMP bignums but still fit a u64.
+    for n in [1u64 << 63, (1u64 << 63) + 1, u64::MAX] {
+        assert_eq!(LeanNat::from_u64(n).try_to_u64(), Some(n), "boundary {n}");
+    }
+}
+
+#[test]
+fn nat_too_big_does_not_fit() {
+    lean();
+    // u64::MAX squared ~ 2^128 — a real bignum, well past u64.
+    let max = LeanNat::from_u64(u64::MAX);
+    let huge = &max * &max;
+    assert_eq!(huge.try_to_u64(), None);
+    // to_u64 truncates (no panic) for the out-of-range case.
+    let _ = huge.to_u64();
+}
+
+#[test]
+fn nat_arithmetic_operators() {
+    lean();
+    let a = LeanNat::from_u64(20);
+    let b = LeanNat::from_u64(22);
+    assert_eq!((&a + &b).to_u64(), 42); // by reference, operands kept
+    assert_eq!((&a * &b).to_u64(), 440);
+    // Nat subtraction truncates at 0 (Lean semantics).
+    assert_eq!((LeanNat::from_u64(5) - LeanNat::from_u64(10)).to_u64(), 0);
+    // by value consumes operands:
+    assert_eq!((a + b).to_u64(), 42);
+}
+
+#[test]
+fn nat_ordering() {
+    lean();
+    assert_eq!(LeanNat::from_u64(7), LeanNat::from_u64(7));
+    assert_ne!(LeanNat::from_u64(7), LeanNat::from_u64(8));
+    assert!(LeanNat::from_u64(7) < LeanNat::from_u64(8));
+    assert!(LeanNat::from_u64(9) > LeanNat::from_u64(8));
+    assert!(LeanNat::from_u64(7) <= LeanNat::from_u64(7)); // exercises cmp's Equal arm
+    // bignums compare too:
+    let big = &LeanNat::from_u64(u64::MAX) * &LeanNat::from_u64(2);
+    assert!(big > LeanNat::from_u64(u64::MAX));
+}
+
+// ----------------------------------------------------------------------------- Int
+
+#[test]
+fn int_roundtrip() {
+    lean();
+    for n in [0i64, 1, -1, 7, -7, i64::MAX, i64::MIN] {
+        assert_eq!(LeanInt::from_i64(n).to_i64(), n, "roundtrip {n}");
+        assert_eq!(LeanInt::from_i64(n).try_to_i64(), Some(n));
+    }
+}
+
+#[test]
+fn int_neg_and_arithmetic_operators() {
+    lean();
+    assert_eq!((-LeanInt::from_i64(7)).to_i64(), -7);
+    assert_eq!((-LeanInt::from_i64(-7)).to_i64(), 7);
+    let a = LeanInt::from_i64(-100);
+    let b = LeanInt::from_i64(58);
+    assert_eq!((&a + &b).to_i64(), -42);
+    assert_eq!((&a - &b).to_i64(), -158);
+    assert_eq!((&a * &b).to_i64(), -5800);
+}
+
+#[test]
+fn int_ordering() {
+    lean();
+    assert_eq!(LeanInt::from_i64(-3), LeanInt::from_i64(-3));
+    assert!(LeanInt::from_i64(-3) < LeanInt::from_i64(2));
+    assert!(LeanInt::from_i64(5) > LeanInt::from_i64(-5));
+}
+
+#[test]
+fn int_too_big_does_not_fit() {
+    lean();
+    let max = LeanInt::from_i64(i64::MAX);
+    let huge = &max * &max; // ~2^126
+    assert_eq!(huge.try_to_i64(), None);
+    assert_eq!((-&huge).try_to_i64(), None);
+}
+
+// -------------------------------------------------------------------------- String
+
+#[test]
+fn string_roundtrip_ascii() {
+    lean();
+    let s = LeanString::new("hello");
+    assert_eq!(s.as_str().unwrap(), "hello");
+    assert_eq!(s.bytes(), b"hello");
+    assert_eq!(s.len(), 5);
+    assert!(!s.is_empty());
+}
+
+#[test]
+fn string_utf8_bytes_vs_codepoints() {
+    lean();
+    let s = LeanString::new("héllo"); // 'é' is 2 UTF-8 bytes
+    assert_eq!(s.as_str().unwrap(), "héllo");
+    assert_eq!(s.bytes().len(), 6);
+    assert_eq!(s.len(), 5);
+}
+
+#[test]
+fn string_empty_and_embedded_nul() {
+    lean();
+    assert!(LeanString::new("").is_empty());
+    // Lean strings are byte-accurate and NUL-safe.
+    let s = LeanString::new("a\0b");
+    assert_eq!(s.bytes(), b"a\0b");
+    assert_eq!(s.as_str().unwrap(), "a\0b");
+}
+
+// -------------------------------------------------------------------------- handle
+
+#[test]
+fn clone_then_drop_is_balanced() {
+    lean();
+    // Clone bumps the refcount, each Drop releases one; this must not double-free.
+    let s = LeanString::new("refcount");
+    let c1 = s.clone();
+    let c2 = c1.clone();
+    assert_eq!(c2.as_str().unwrap(), "refcount");
+    drop(c1);
+    drop(c2);
+    assert_eq!(s.as_str().unwrap(), "refcount"); // original still valid
+}
+
+// -------------------------------------------------------------------------- Scalar
+
+#[test]
+fn handle_debug_shows_pointer() {
+    lean();
+    let s = LeanString::new("x");
+    assert!(format!("{s:?}").starts_with("LeanObject(0x"));
+}
+
+// (Kernel embedding is tested in `tests/kernel.rs` with `harness = false` — it must
+// run on the main thread; see that file.)
+
+#[test]
+fn char_roundtrip() {
+    // Pure value type — no runtime needed.
+    assert_eq!(Char::new('é').get(), Some('é'));
+    assert_eq!(Char::from('A').get(), Some('A'));
+}
+
+#[test]
+fn scalar_lean_names() {
+    assert_eq!(u64::LEAN, "UInt64");
+    assert_eq!(bool::LEAN, "Bool");
+    assert_eq!(f64::LEAN, "Float");
+    assert_eq!(i32::LEAN, "Int32");
+    assert_eq!(Char::LEAN, "Char");
+}
+
+// --------------------------------------------------------------------------- Array
+
+#[test]
+fn array_build_read_and_bounds() {
+    lean();
+    let a: LeanArray<Nat> = (0..5).map(LeanNat::from_u64).collect();
+    assert_eq!(a.len(), 5);
+    assert!(!a.is_empty());
+    assert_eq!(a.get(0).unwrap().to_u64(), 0);
+    assert_eq!(a.get(4).unwrap().to_u64(), 4);
+    assert!(a.get(5).is_none()); // out of bounds
+}
+
+#[test]
+fn array_new_push_default() {
+    lean();
+    let a = LeanArray::<Nat>::default();
+    assert!(a.is_empty());
+    let a = a.push(LeanNat::from_u64(42)).push(LeanNat::from_u64(43));
+    assert_eq!(a.len(), 2);
+    assert_eq!(a.get(1).unwrap().to_u64(), 43);
+}
+
+#[test]
+fn array_downcast_checks_array_ness_only() {
+    use crate::object::{Array, Unknown};
+    lean();
+    // Array-ness is checkable: an erased array downcasts back.
+    let a: LeanArray<Nat> = (0..3).map(LeanNat::from_u64).collect();
+    assert!(a.erase().downcast::<Array<Unknown>>().is_ok());
+    // A non-array does not.
+    assert!(LeanString::new("x").erase().downcast::<Array<Unknown>>().is_err());
+}
+
+// --------------------------------------------------- reflective marshalling (descriptor-driven)
+//
+// The reflective interpreter (`object::reflect`) is the only marshaller now: a single
+// descriptor-driven implementation handles every inductive. These tests exercise it on
+// representative shapes (recursion, nullary ctors, every scalar group) by building a real
+// `lean_object` and reading it back. The *independent* cross-check — where Lean builds the
+// value and Rust reads it reflectively, so a layout bug segfaults rather than agrees — is
+// the job of `Main.lean` and the `tests/integration/` consumer projects.
+
+#[test]
+fn schema_decodes_from_descriptor_json() {
+    use crate::object::descriptor::{FieldRepr, TypeRepr};
+    // The encoding the Lean side must emit (JSON is one transport of the contract).
+    let types: Vec<TypeRepr> = serde_json::from_str(
+        r#"[{"name":"X","ctors":[{"name":"mk","fields":["usize",{"uint":4},"float",{"object":"Y"}]}]}]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        types[0].ctors[0].fields,
+        vec![FieldRepr::USize, FieldRepr::UInt(4), FieldRepr::Float, FieldRepr::Object("Y".into())]
+    );
+}
+
+#[test]
+fn reflective_recursion_object_and_scalar() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    lean();
+    // inductive Node | leaf (UInt64) | branch (Node) (Node) (UInt32) — recursion plus a
+    // ctor mixing two object fields and a scalar (the full constructor ABI).
+    let schema = Schema::from_json(
+        r#"[{"name":"Node","ctors":[
+              {"name":"leaf","fields":[{"uint":8}]},
+              {"name":"branch","fields":[{"object":"Node"},{"object":"Node"},{"uint":4}]}
+           ]}]"#,
+    )
+    .unwrap();
+    // branch(leaf 10, branch(leaf 20, leaf 12, 5), 3)
+    let leaf = |v| Ctor { tag: 0, fields: vec![UInt(v)] };
+    let tree = Ctor {
+        tag: 1,
+        fields: vec![
+            leaf(10),
+            Ctor { tag: 1, fields: vec![leaf(20), leaf(12), UInt(5)] },
+            UInt(3),
+        ],
+    };
+    let obj = schema.build("Node", &tree); // reflective build → real lean_object
+    assert_eq!(schema.read("Node", obj), tree); // reflective read round-trips it
+}
+
+#[test]
+fn reflective_nullary_ctor_and_recursion() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    lean();
+    // inductive Lst | nil | cons (head : UInt64) (tail : Lst)
+    let schema = Schema::from_json(
+        r#"[{"name":"Lst","ctors":[
+              {"name":"nil","fields":[]},
+              {"name":"cons","fields":[{"uint":8},{"object":"Lst"}]}
+           ]}]"#,
+    )
+    .unwrap();
+    // cons 7 (cons 42 nil) — exercises nullary `nil` (lean_box 0), recursion, the
+    // is_scalar read dispatch, and mixed scalar+object fields.
+    let lst = Ctor {
+        tag: 1,
+        fields: vec![
+            UInt(7),
+            Ctor { tag: 1, fields: vec![UInt(42), Ctor { tag: 0, fields: vec![] }] },
+        ],
+    };
+    let obj = schema.build("Lst", &lst);
+    assert_eq!(schema.read("Lst", obj), lst);
+}
+
+#[test]
+fn reflective_all_scalar_kinds_selfconsistent() {
+    use crate::object::reflect::{LeanValue, LeanValue::*, Schema};
+    lean();
+    // structure Flat where big:USize a:UInt64 b:UInt32 c:UInt16 d:UInt8 f:Float
+    let schema = Schema::from_json(
+        r#"[{"name":"Flat","ctors":[{"name":"mk","fields":[
+              "usize",{"uint":8},{"uint":4},{"uint":2},{"uint":1},"float"
+           ]}]}]"#,
+    )
+    .unwrap();
+    let v: LeanValue = Ctor {
+        tag: 0,
+        fields: vec![USize(999), UInt(1 << 40), UInt(1 << 20), UInt(1024), UInt(200), Float(3.5)],
+    };
+    let obj = schema.build("Flat", &v); // reflective build → real lean_object
+    assert_eq!(schema.read("Flat", obj), v); // reflective read round-trips it
+}
+
+/// Exercise the generic FFI entry point Lean calls — `lean_rs_reflect_roundtrip`,
+/// where the descriptor crosses as a `String` and the value as an object. This is
+/// the Rust-unit-test half; `Main.lean` drives the same extern with a Lean-derived
+/// descriptor and a Lean-constructed value (the full FFI loop, no subprocess).
+#[test]
+fn reflect_roundtrip_extern() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    use crate::object::LeanString;
+    lean();
+    let repr = r#"[{"name":"Node","ctors":[
+        {"name":"leaf","fields":[{"uint":8}]},
+        {"name":"branch","fields":[{"object":"Node"},{"object":"Node"},{"uint":4}]}]}]"#;
+    let schema = Schema::from_json(repr).unwrap();
+    // branch(leaf 10, leaf 20, 5)
+    let tree = Ctor {
+        tag: 1,
+        fields: vec![
+            Ctor { tag: 0, fields: vec![UInt(10)] },
+            Ctor { tag: 0, fields: vec![UInt(20)] },
+            UInt(5),
+        ],
+    };
+    let result = crate::lean_rs_reflect_roundtrip(
+        LeanString::new(repr),
+        LeanString::new("Node"),
+        schema.build("Node", &tree),
+    );
+    assert_eq!(schema.read("Node", result), tree);
+}
+
+#[test]
+#[should_panic(expected = "build expects a constructor value")]
+fn reflective_build_rejects_non_ctor_value() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    lean();
+    let schema =
+        Schema::from_json(r#"[{"name":"F","ctors":[{"name":"mk","fields":["usize"]}]}]"#).unwrap();
+    let _ = schema.build("F", &UInt(5)); // top-level value must be a constructor
+}
+
+#[test]
+#[should_panic(expected = "value does not match field repr")]
+fn reflective_build_rejects_malformed_value() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    lean();
+    let schema =
+        Schema::from_json(r#"[{"name":"F","ctors":[{"name":"mk","fields":["usize"]}]}]"#).unwrap();
+    // The field is a USize, but we hand it a UInt — build must reject it.
+    let _ = schema.build("F", &Ctor { tag: 0, fields: vec![UInt(5)] });
+}
+
+// ------------------------------------------------------------- Option (inductive)
+
+#[test]
+fn option_some_none_roundtrip() {
+    use crate::object::LeanOption;
+    lean();
+    // some 7 -> ctor object; destructure back.
+    let s = LeanOption::some(LeanNat::from_u64(7));
+    assert_eq!(s.into_option().unwrap().to_u64(), 7);
+    // none -> lean_box(0); destructures to None.
+    let n: LeanOption<Nat> = LeanOption::none();
+    assert!(n.into_option().is_none());
+}
+
+#[test]
+fn option_from_rust_option() {
+    use crate::object::LeanOption;
+    lean();
+    let some: LeanOption<Nat> = Some(LeanNat::from_u64(99)).into();
+    assert_eq!(some.into_option().unwrap().to_u64(), 99);
+    let none: LeanOption<Nat> = None.into();
+    assert!(none.into_option().is_none());
+    // and the reverse conversion (LeanOption -> Rust Option)
+    let back: Option<LeanNat> = LeanOption::some(LeanNat::from_u64(3)).into();
+    assert_eq!(back.unwrap().to_u64(), 3);
+}
+
+#[test]
+fn unit_is_box_zero() {
+    use crate::object::LeanUnit;
+    lean();
+    // Unit is lean_box(0): a scalar, so its handle drops as a no-op.
+    let u = LeanUnit::new();
+    assert!(unsafe { crate::raw::lrs_is_scalar(u.as_raw()) });
+    let _: LeanUnit = ().into();
+    let _ = LeanUnit::default();
+}
+
+// ------------------------------------------------------------------- parse / downcast
+
+#[test]
+fn downcast_parse_and_recover() {
+    use crate::object::Str; // marker, re-exported at the `object` level
+    lean();
+    // A String, type-erased to Unknown, parses back to a typed LeanString.
+    let erased = LeanString::new("hi").erase();
+    let parsed = erased.downcast::<Str>();
+    assert!(parsed.is_ok());
+    assert_eq!(parsed.unwrap().as_str().unwrap(), "hi");
+
+    // A Nat is not a String: downcast fails and hands the original handle back
+    // (Err) instead of consuming it. The recovered handle is a live owned
+    // Unknown — here, the scalar Nat 5 — and it's released automatically by Drop
+    // when it goes out of scope (no manual `dec`/`drop` needed).
+    let not_a_string = LeanNat::from_u64(5).erase();
+    let recovered = not_a_string.downcast::<Str>().unwrap_err();
+    assert!(unsafe { crate::raw::lrs_is_scalar(recovered.as_raw()) });
+}
+

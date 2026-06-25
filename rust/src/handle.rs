@@ -1,0 +1,302 @@
+//! Exposing live Rust values to Lean as **opaque handles** (Lean external objects).
+//!
+//! A Rust value is boxed and wrapped in a `lean_object` of a per-type external class.
+//! Lean holds it opaquely; generated `@[extern]` accessors call back in to read fields
+//! without copying. The Rust value's lifetime is tied to the Lean object: when Lean's
+//! refcount reaches 0, the class finalizer drops the `Box`.
+//!
+//! This is the Rust half of the static binding path — paired with a generated `.olean`
+//! that declares the opaque type + accessor signatures (see `bindgen`). The hand-written
+//! `Point` below is the worked example the `#[derive(LeanType)]` macro will emit.
+
+use core::ffi::c_void;
+use std::sync::OnceLock;
+
+use crate::raw::{self, LeanExternalClass, Obj};
+
+/// Finalizer: reclaim the `Box<T>` that [`LeanHandle::into_lean`] leaked.
+extern "C" fn finalize_drop<T>(data: *mut c_void) {
+    // SAFETY: `data` is exactly the pointer `Box::into_raw(Box::<T>::new(..))` produced.
+    unsafe { drop(Box::from_raw(data as *mut T)) };
+}
+
+/// GC traversal: a pure-Rust value owns no `lean_object`s, so there is nothing to visit.
+extern "C" fn foreach_noop(_data: *mut c_void, _child: Obj) {}
+
+/// A Rust type that can be held by Lean as an opaque external object.
+///
+/// Implementors supply only `class_slot` (per-type one-time storage for the registered
+/// class); the macro generates it as a private `static OnceLock`.
+pub trait LeanHandle: Sized + 'static {
+    /// Per-type storage for the lazily-registered external class pointer (as `usize`,
+    /// since a raw pointer isn't `Sync`). Must return the *same* slot every call.
+    fn class_slot() -> &'static OnceLock<usize>;
+
+    /// The process-stable external-object class for `Self`, registered once on first use
+    /// (the Lean runtime is always up by the time an accessor/constructor runs).
+    fn class() -> *mut LeanExternalClass {
+        let slot = Self::class_slot();
+        let p = slot.get_or_init(|| unsafe {
+            raw::lean_register_external_class(finalize_drop::<Self>, foreach_noop) as usize
+        });
+        *p as *mut LeanExternalClass
+    }
+
+    /// Move `self` into a fresh **owned** Lean external object (handed to Lean).
+    fn into_lean(self) -> Obj {
+        let ptr = Box::into_raw(Box::new(self)) as *mut c_void;
+        unsafe { raw::lrs_alloc_external(Self::class(), ptr) }
+    }
+
+    /// Borrow the Rust value inside a Lean external object.
+    ///
+    /// # Safety
+    /// `o` must be a live external object created for `Self` (the generated `@[extern]`
+    /// signature guarantees this at the boundary: the argument's Lean type is `Self`).
+    unsafe fn from_lean<'a>(o: Obj) -> &'a Self {
+        &*(raw::lrs_get_external_data(o) as *const Self)
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Module-initializer support (used by macro-generated `initialize_<Module>` symbols).
+// ---------------------------------------------------------------------------------
+
+unsafe extern "C" {
+    /// The `Init` module initializer (every generated binding imports `Init`).
+    fn initialize_Init(builtin: u8, world: Obj) -> Obj;
+}
+
+/// The body of a generated `initialize_<Module>`. A pure-`.olean` binding ships no
+/// compiled object, so the Rust staticlib provides the symbol Lean's compiled importer
+/// links against. The module is only `@[extern]`/opaque decls (no Lean closures to
+/// register), so chaining its import (`Init`) and returning `ok` is sufficient.
+/// `initialized` makes it idempotent (a module may be initialized via several paths).
+pub fn run_module_init(builtin: u8, initialized: &std::sync::atomic::AtomicBool) -> Obj {
+    use std::sync::atomic::Ordering;
+    unsafe {
+        if initialized.swap(true, Ordering::SeqCst) {
+            return raw::lrs_io_result_mk_ok(raw::lrs_box(0));
+        }
+        let res = initialize_Init(builtin, raw::lrs_io_mk_world());
+        if !raw::lrs_io_result_is_ok(res) {
+            return res; // propagate Init's initialization error
+        }
+        raw::lrs_dec(res);
+        raw::lrs_io_result_mk_ok(raw::lrs_box(0))
+    }
+}
+
+/// `IO`-result helpers for macro-generated `#[lean_export] #[lean_io]` methods: wrap a
+/// value as `EStateM.Result.ok` (what an `@[extern] : IO α` symbol returns).
+pub fn io_ok_unit() -> Obj {
+    unsafe { raw::lrs_io_result_mk_ok(raw::lrs_box(0)) }
+}
+/// `ok` of an already-built object (e.g. a handle): `IO <HandleType>`.
+pub fn io_ok_obj(o: Obj) -> Obj {
+    unsafe { raw::lrs_io_result_mk_ok(o) }
+}
+/// `ok` of a boxed 64-bit scalar: `IO Int64`/`IO UInt64` (the value is `lean_box_uint64`'d).
+pub fn io_ok_u64(v: u64) -> Obj {
+    unsafe { raw::lrs_io_result_mk_ok(raw::lrs_box_uint64(v)) }
+}
+
+// ---------------------------------------------------------------------------------
+// Box/unbox conversions for the interpreter's fully-boxed calling convention. The
+// macro-generated `l_*___boxed` wrappers use these: `take_*` unboxes an *owned* boxed
+// argument and releases it; `box_*` boxes a return value. Scalars cross unboxed at the
+// compiled ABI but boxed at the interpreter ABI — these bridge the two.
+// ---------------------------------------------------------------------------------
+
+/// Generate a `take`/`box` pair for an integer-like type. `take` unboxes + `dec`s the
+/// owned argument (a no-op `dec` for tagged scalars); `box` boxes the value.
+macro_rules! int_conv {
+    ($take:ident, $box:ident, $rt:ty, $unbox:ident, $boxf:ident, $bt:ty) => {
+        #[doc = concat!("Unbox + consume an owned boxed `", stringify!($rt), "` argument.")]
+        pub fn $take(o: Obj) -> $rt {
+            let v = unsafe { raw::$unbox(o) } as $rt;
+            unsafe { raw::lrs_dec(o) };
+            v
+        }
+        #[doc = concat!("Box a `", stringify!($rt), "` return value.")]
+        pub fn $box(v: $rt) -> Obj {
+            unsafe { raw::$boxf(v as $bt) }
+        }
+    };
+}
+
+int_conv!(take_int64, box_int64, i64, lrs_unbox_uint64, lrs_box_uint64, u64);
+int_conv!(take_uint64, box_uint64, u64, lrs_unbox_uint64, lrs_box_uint64, u64);
+int_conv!(take_int32, box_int32, i32, lrs_unbox_uint32, lrs_box_uint32, u32);
+int_conv!(take_uint32, box_uint32, u32, lrs_unbox_uint32, lrs_box_uint32, u32);
+int_conv!(take_int16, box_int16, i16, lrs_unbox, lrs_box, usize);
+int_conv!(take_uint16, box_uint16, u16, lrs_unbox, lrs_box, usize);
+int_conv!(take_int8, box_int8, i8, lrs_unbox, lrs_box, usize);
+int_conv!(take_uint8, box_uint8, u8, lrs_unbox, lrs_box, usize);
+
+/// Unbox + consume an owned boxed `Float`.
+pub fn take_float(o: Obj) -> f64 {
+    let v = unsafe { raw::lrs_unbox_float(o) };
+    unsafe { raw::lrs_dec(o) };
+    v
+}
+/// Box a `Float` return value.
+pub fn box_float(v: f64) -> Obj {
+    unsafe { raw::lrs_box_float(v) }
+}
+
+/// Unbox + consume an owned boxed `Bool` (a tagged `0`/`1`).
+pub fn take_bool(o: Obj) -> bool {
+    let v = unsafe { raw::lrs_unbox(o) } != 0;
+    unsafe { raw::lrs_dec(o) };
+    v
+}
+/// Box a `Bool` return value.
+pub fn box_bool(v: bool) -> Obj {
+    unsafe { raw::lrs_box(v as usize) }
+}
+
+/// Read + consume an owned Lean `String` argument into an owned Rust `String`.
+pub fn take_string(o: Obj) -> String {
+    let s = unsafe { read_string(o) };
+    unsafe { raw::lrs_dec(o) };
+    s
+}
+/// Build a Lean `String` return value from a Rust string.
+pub fn box_string(s: &str) -> Obj {
+    unsafe { raw::lrs_mk_string_from_bytes(s.as_ptr() as *const core::ffi::c_char, s.len()) }
+}
+
+/// Read a Lean `String` object's UTF-8 bytes into a Rust `String` (borrows `o`).
+unsafe fn read_string(o: Obj) -> String {
+    let len = raw::lrs_string_size(o) - 1; // size counts the trailing NUL
+    let bytes = core::slice::from_raw_parts(raw::lrs_string_cstr(o) as *const u8, len);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+// ---------------------------------------------------------------------------------
+// Worked example: `Point { x, y }` — `#[derive(LeanType)]` generates the `LeanHandle`
+// impl, the `lean_rs_point_{mk,x,y}` accessors, `initialize_Point`, and `lean_schema()`
+// (exactly the boilerplate this module previously spelled out by hand).
+// ---------------------------------------------------------------------------------
+
+/// A plain Rust value, exposed to Lean as an opaque handle by the derive.
+#[derive(crate::LeanType)]
+pub struct Point {
+    pub x: i64,
+    pub y: i64,
+}
+
+/// A second handle type with mixed field types (`UInt32` + `Bool`) — shows the derive is
+/// not `Point`-specific and maps each Rust field type to its Lean counterpart.
+#[derive(crate::LeanType)]
+pub struct Rect {
+    pub w: u32,
+    pub h: u32,
+    pub filled: bool,
+}
+
+// ---------------------------------------------------------------------------------
+// Complex heap objects + methods (the `#[lean_export]` story).
+// ---------------------------------------------------------------------------------
+
+/// A heap-backed (`Vec`) handle with **functional** methods: each returns a *fresh*
+/// handle, so the type stays pure for Lean. The derive registers the opaque type (its
+/// `Vec<i64>` field has no Lean accessor); `#[lean_export]` exposes the methods.
+#[derive(crate::LeanType)]
+pub struct Stack {
+    items: Vec<i64>,
+}
+
+#[crate::lean_export]
+impl Stack {
+    /// `Stack.empty : Stack`
+    pub fn empty() -> Stack {
+        Stack { items: Vec::new() }
+    }
+    /// `Stack.push (self : @& Stack) (v : Int64) : Stack` — returns a new stack.
+    pub fn push(&self, v: i64) -> Stack {
+        let mut items = self.items.clone();
+        items.push(v);
+        Stack { items }
+    }
+    /// `Stack.len (self : @& Stack) : Int64`
+    pub fn len(&self) -> i64 {
+        self.items.len() as i64
+    }
+    /// `Stack.sum (self : @& Stack) : Int64`
+    pub fn sum(&self) -> i64 {
+        self.items.iter().sum()
+    }
+    /// `Stack.peek (self : @& Stack) : Int64` — top element, or 0 if empty.
+    pub fn peek(&self) -> i64 {
+        *self.items.last().unwrap_or(&0)
+    }
+}
+
+/// A `RefCell`-backed handle with **effectful** (`IO`) methods: real interior mutation of
+/// a live Rust value, driven from Lean. Demonstrates a pointer/cell to mutable state.
+#[derive(crate::LeanType)]
+pub struct Counter {
+    count: std::cell::RefCell<i64>,
+}
+
+#[crate::lean_export]
+impl Counter {
+    /// `Counter.new (start : Int64) : Counter`
+    pub fn new(start: i64) -> Counter {
+        Counter { count: std::cell::RefCell::new(start) }
+    }
+    /// `Counter.incr (self : @& Counter) : IO Unit` — mutate in place.
+    #[lean_io]
+    pub fn incr(&self) {
+        *self.count.borrow_mut() += 1;
+    }
+    /// `Counter.add (self : @& Counter) (n : Int64) : IO Unit`
+    #[lean_io]
+    pub fn add(&self, n: i64) {
+        *self.count.borrow_mut() += n;
+    }
+    /// `Counter.get (self : @& Counter) : IO Int64` — read the live (mutable) value.
+    #[lean_io]
+    pub fn get(&self) -> i64 {
+        *self.count.borrow()
+    }
+}
+
+/// An **enum** handle — `#[derive(LeanType)]` works for enums too (the value is held
+/// opaquely; the variants need no Lean representation). Constructors and queries come from
+/// `#[lean_export]`, exactly as for a struct with private fields.
+#[derive(crate::LeanType)]
+pub enum Json {
+    Null,
+    Num(f64),
+    Bool(bool),
+}
+
+#[crate::lean_export]
+impl Json {
+    /// `Json.null : Json`
+    pub fn null() -> Json {
+        Json::Null
+    }
+    /// `Json.num (n : Float) : Json`
+    pub fn num(n: f64) -> Json {
+        Json::Num(n)
+    }
+    /// `Json.bool (b : Bool) : Json`
+    pub fn bool(b: bool) -> Json {
+        Json::Bool(b)
+    }
+    /// `Json.is_null (self : @& Json) : Bool`
+    pub fn is_null(&self) -> bool {
+        matches!(self, Json::Null)
+    }
+    /// `Json.as_num (self : @& Json) : Float` — the number, or 0 for other variants.
+    pub fn as_num(&self) -> f64 {
+        match self {
+            Json::Num(n) => *n,
+            _ => 0.0,
+        }
+    }
+}
