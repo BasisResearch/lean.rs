@@ -106,6 +106,77 @@ impl Sexp {
     }
 }
 
+/// The fixed arithmetic rewrite rule set, shared by extraction (`EggRun`) and proof
+/// (`EggProof`). Each `rw!` name is the label egg attaches to a rewrite step in an
+/// explanation, so these names are exactly what a Lean proof-reconstructor keys off.
+fn arith_rules() -> Vec<Rewrite<SymbolLang, ()>> {
+    vec![
+        rw!("commute-mul"; "(* ?a ?b)" => "(* ?b ?a)"),
+        rw!("commute-add"; "(+ ?a ?b)" => "(+ ?b ?a)"),
+        rw!("mul-div";     "(/ (* ?a ?b) ?b)" => "?a"),
+        rw!("add-0";       "(+ ?a 0)" => "?a"),
+        rw!("mul-1";       "(* ?a 1)" => "?a"),
+    ]
+}
+
+/// A proof attempt that two s-expressions are equal under the arithmetic rules. Both sides go
+/// into **one** e-graph (the only correct equivalence test — extraction-and-compare misses
+/// commutativity), and when they unify we capture egg's *explanation*: the ordered chain of
+/// rewrite steps. That chain is the raw material a tactic turns into a checked Lean proof.
+/// Held by Lean as a handle.
+#[derive(crate::LeanType)]
+pub struct EggProof {
+    equal: bool,
+    /// egg's flat explanation, one rendered term per step; adjacent terms differ by one rule.
+    step_strs: Vec<String>,
+    /// egg's full flat-string explanation (all steps, with the rule annotations inline).
+    flat_str: String,
+}
+
+#[crate::lean_export]
+impl EggProof {
+    /// Add `lhs` and `rhs` to one e-graph, saturate, and test e-class equality. On success,
+    /// extract egg's explanation of *why* they are equal.
+    pub fn run(lhs: &Sexp, rhs: &Sexp) -> EggProof {
+        let a = lhs.to_recexpr();
+        let b = rhs.to_recexpr();
+        let mut runner = Runner::default()
+            .with_explanations_enabled()
+            .with_expr(&a)
+            .with_expr(&b)
+            .run(&arith_rules());
+        let (ra, rb) = (runner.roots[0], runner.roots[1]);
+        let equal = runner.egraph.find(ra) == runner.egraph.find(rb);
+        let (step_strs, flat_str) = if equal {
+            let mut expl = runner.explain_equivalence(&a, &b);
+            (expl.get_flat_strings(), expl.get_flat_string())
+        } else {
+            (Vec::new(), String::new())
+        };
+        EggProof { equal, step_strs, flat_str }
+    }
+
+    /// Did egg prove `lhs = rhs` (do they land in the same e-class)?
+    pub fn proven(&self) -> bool {
+        self.equal
+    }
+
+    /// Number of terms in the explanation chain (0 if unproven).
+    pub fn num_steps(&self) -> i64 {
+        self.step_strs.len() as i64
+    }
+
+    /// The i-th term in the explanation chain, rendered with its rule annotation.
+    pub fn step(&self, i: i64) -> String {
+        self.step_strs.get(i as usize).cloned().unwrap_or_default()
+    }
+
+    /// The full flat-string explanation (all steps at once).
+    pub fn flat(&self) -> String {
+        self.flat_str.clone()
+    }
+}
+
 /// A saturated e-graph for a given expression (a real `egg::EGraph`), held by Lean.
 #[derive(crate::LeanType)]
 pub struct EggRun {
@@ -118,15 +189,8 @@ impl EggRun {
     /// Build an e-graph from the structured expression `e` and run equality saturation with
     /// a fixed arithmetic rule set (the rules live in Rust). `e` is a real runtime object.
     pub fn run(e: &Sexp) -> EggRun {
-        let rules: Vec<Rewrite<SymbolLang, ()>> = vec![
-            rw!("commute-mul"; "(* ?a ?b)" => "(* ?b ?a)"),
-            rw!("commute-add"; "(+ ?a ?b)" => "(+ ?b ?a)"),
-            rw!("mul-div";     "(/ (* ?a ?b) ?b)" => "?a"),
-            rw!("add-0";       "(+ ?a 0)" => "?a"),
-            rw!("mul-1";       "(* ?a 1)" => "?a"),
-        ];
         let start = e.to_recexpr();
-        let runner = Runner::default().with_expr(&start).run(&rules);
+        let runner = Runner::default().with_expr(&start).run(&arith_rules());
         let root = runner.roots[0];
         EggRun { egraph: runner.egraph, root }
     }

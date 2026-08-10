@@ -1,0 +1,19 @@
+name = "e1"
+defaultTargets = ["e1"]
+
+# Pull in lean_rs for the linked staticlib (bundles egg + EggRun/Sexp symbols) and the
+# generated EggRun.olean / Sexp.olean on the search path.
+[[require]]
+name = "lean_rs"
+path = "../.."
+
+# precompileModules is the key knob under test: it asks Lake to build this lib's modules
+# as shared libraries and load them (+ their extern_lib deps) via --load-dynlib when
+# elaborating dependents, which is what an FFI-calling elaborator/tactic needs.
+[[lean_lib]]
+name = "Probe"
+precompileModules = true
+
+[[lean_exe]]
+name = "e1"
+root = "Main"

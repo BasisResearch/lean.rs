@@ -39,10 +39,55 @@ extern_lib leanrs pkg := do
   let o ← fetch <| pkg.target ``leanrsO
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanrs") #[o]
 
+/-! ## Generated handle bindings (`gen_bindings`)
+
+Every `#[derive(LeanType)]` Rust handle (`Sexp`, `EggProof`, …) is exposed to Lean as a
+binary `.olean` produced by the `gen_bindings` tool from the Rust-side schema — no `.lean`
+source, so the binding can't drift from the type (see `rust/src/bindgen.rs`). We fold that
+generation into the build: the `genBindings` target runs the tool into the package's Lean lib
+dir (on Lake's import search path), and any lib that imports a handle lists it in
+`extraDepTargets`, so `lake build` alone produces the oleans before those libs elaborate. -/
+target genBindings pkg : FilePath := do
+  let manifest := pkg.dir / "rust" / "Cargo.toml"
+  let outDir   := pkg.leanLibDir
+  -- A representative generated olean, used as this target's tracked output.
+  let marker   := outDir / "Sexp.olean"
+  let srcJob ← inputDir (pkg.dir / "rust" / "src") true fun p => p.extension == some "rs"
+  buildFileAfterDep marker srcJob fun _ => do
+    -- On a clean build this dir may not exist yet (genBindings can run before any lean_lib),
+    -- and gen_bindings' embedded kernel fails to write oleans into a missing directory.
+    IO.FS.createDirAll outDir
+    -- `cargo run` builds gen_bindings (and the crate) as needed, then emits every handle's
+    -- olean into `outDir`. Idempotent: reruns only when a `.rs` file changes.
+    proc {
+      cmd := "cargo"
+      args := #["run", "--release", "--manifest-path", manifest.toString,
+                "--bin", "gen_bindings", "--", outDir.toString]
+    }
+
 /-- The Lean support library: `#derive_repr` / `#derive_repr_def` macros that
     describe an inductive's layout to the Rust FFI side. This is the importable
     surface (`LeanRs` + `LeanRs.Repr`). -/
 lean_lib LeanRs where
+
+/-! ## egrind (`experiments/EGRIND_PLAN.md`)
+
+The egrind tactic drives the Rust/egg FFI *at elaboration time*, so any module that uses
+`by egrind` must load the FFI's native symbols into the elaborator. `precompileModules := true`
+makes Lake build this lib's modules as shared libraries (with the package's `extern_lib`s
+linked in) and `--load-dynlib` them when elaborating dependents — the mechanism E1 identified.
+`extraDepTargets` forces the generated `Sexp`/`EggProof` oleans to exist first. -/
+lean_lib Egrind where
+  precompileModules := true
+  extraDepTargets := #[``genBindings]
+
+/-- Downstream consumer of egrind, in-repo: the M0 acceptance goals (`tests/Egrind*.lean`)
+compiled under plain `lake build`, exercising `by egrind` through the loaded FFI. -/
+lean_lib EgrindTests where
+  srcDir := "tests"
+  globs := #[.submodules `EgrindTest]
+  precompileModules := true
+  extraDepTargets := #[``genBindings]
 
 @[default_target]
 lean_exe lean_rs where
