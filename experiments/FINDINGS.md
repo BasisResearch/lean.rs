@@ -121,3 +121,57 @@ helpers, **not** its congruence engine (egg replaces that).
 sides with no rewrite → checked `rfl`; `#print axioms` clean). A goal egg closes *via rewrites*
 is reported as "M1, not yet implemented" rather than closed with an unchecked term, and false
 goals fail cleanly (distinct e-classes). The refutation/explanation reconstruction is M1.
+
+## M1 — The egg-backed refutation core (sound), landed
+
+egrind now closes real equational and refutation goals with kernel-checked, `#print axioms`-clean
+proofs reconstructed from egg's explanations. Four sub-steps:
+
+**M1.A — structured explanation FFI.** `EggExpl` (`rust/src/egrind.rs`) exposes egg's `FlatTerm`
+explanation as a walkable chain: per step the full term (as `Sexp`), the rule name, the
+direction, and the child-index **path** to the rewrite site (the single `forward_rule`/
+`backward_rule`-annotated node).
+
+**M1.B — reconstruction by replay.** The key move (`Egrind/Reconstruct.lean`): don't invert egg
+terms back to `Expr`s — **replay** egg's steps onto the *real* goal `lhs`. Per step: navigate to
+the site, apply the step's Lean equation (instantiate its binders with mvars, `isDefEq` the
+match side against the site to recover the instance), lift the site equality to the whole term by
+positional congruence (`congrArg` through a motive abstracting that one position), compose with
+`Eq.trans`. The kernel checks the final term.
+
+**M1.C — rules from Lean/grind theorems.** `reifyLemma` turns `∀ xs, lhs = rhs` into an egg
+rewrite named by the theorem's declaration (xs → pattern vars `?vᵢ`); egg echoes that name in the
+explanation, so reconstruction resolves it straight back to the theorem's proof. Sources built-in
+`Nat` identities + goal-relevant `@[grind]` equations. Requires a **general reifier**: the E2
+binary-head walk became an arbitrary-application walk with a *content-derived* symbol scheme
+(constant → its name, literal → `#v`, application → n-ary node over every argument), so the goal
+and the (independently-run) pattern reifiers agree without shared state. Needed an n-ary `Sexp`
+builder (`mk_app`/`push_arg`) since the FFI only had `app1`/`app2`.
+
+**M1.D — hypotheses + refutation.** Local equality hypotheses are asserted into egg as ground
+rewrites named by the hypothesis; reconstruction resolves the name to the hypothesis's `fvar`
+proof. Disequality hypotheses drive **refutation**: if egg makes `a` and `b` equal while
+`h : a ≠ b`, then `h (egg-proof : a = b) : False` closes the goal (directly if it is `False`,
+else via `False.elim`). This is grind's congruence-closure-with-hypotheses + refutation shape.
+
+Findings / gotchas:
+- **egg supports the whole design.** `union_trusted(from,to,reason)` asserts a dynamically
+  generated equality with a named justification that surfaces in explanations; `Pattern::from_str`
+  + `Rewrite::new` build rewrites at runtime. No fundamental design change was needed. (We ended
+  up expressing hypotheses as ground *rewrites* rather than `union_trusted`, which reuses the same
+  rule path; the incremental `union_trusted` handle is still the route for M2's in-loop E-match.)
+- **Imprecise reification is still sound.** Dropping types/instances or over-merging symbols can
+  only make egg produce a *wrong* proof, which then **fails reconstruction** (the site-match
+  `isDefEq` fails) → clean error, never a false proof. This is what lets M1 reify loosely.
+- **All ground terms must share one atom table.** Atom symbols are assigned in encounter order, so
+  the goal and its hypotheses must be reified in a *single* run or a shared free variable gets two
+  names. (Lemma patterns are independent — their symbols are content-derived, vars are `?vᵢ`.)
+- **fvar-headed applications must reify structurally.** `f a` with `f` a hypothesis variable was
+  first treated as one opaque atom, hiding `a` from congruence; reifying it as `(⟨sym f⟩ a')`
+  (the variable's own symbol as head) is what makes congruence-over-hypotheses work.
+- **Pretty-printing grind patterns** panics via `ppExpr` (loose bvars) — use `Grind.ppPattern`.
+
+**Acceptance.** Goals grind closes by congruence + equational instantiation (from the `@[grind]`
+DB) + hypotheses, egrind closes with axiom-clean proofs; false goals and unsourced-rule goals
+fail cleanly. Not yet: conditional/forward theorems and in-loop E-matching (M2), theory solvers
+(M3), performance (M4).

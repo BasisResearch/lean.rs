@@ -87,12 +87,14 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
         let children ← args.toList.mapM (reifyWith patVar?)
         return Sexp.mk (symOfName n) children
       | .fvar fid =>
-        match patVar? fid with
-        | some i =>
-          -- A higher-order pattern head: keep the variable as the operator symbol.
-          let children ← args.toList.mapM (reifyWith patVar?)
-          return Sexp.mk s!"?v{i}" children
-        | none => return Sexp.atom (← internAtom e)
+        -- A free-variable head (e.g. a hypothesis's function `f` in `f a`): reify structurally
+        -- with the variable's *own* symbol as the operator, so `f a` exposes its argument `a`
+        -- and congruence over a hypothesis `a = b` can fire. A theorem-bound head is `?vᵢ`.
+        let head ← match patVar? fid with
+          | some i => pure s!"?v{i}"
+          | none   => internAtom (mkFVar fid)
+        let children ← args.toList.mapM (reifyWith patVar?)
+        return Sexp.mk head children
       | _ => return Sexp.atom (← internAtom e)
     else
       -- Sorts, binders, projections we don't descend into: opaque atoms.

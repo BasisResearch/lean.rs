@@ -24,13 +24,19 @@ open Lean Meta
 
 namespace Egrind
 
-/-- Resolve an egg rule name to the Lean equational lemma that justifies it. Rules are named by
-their originating theorem's declaration (see `Egrind.reifyLemma`), so the rule name *is* the
-lemma's `Name`; we accept it when it resolves to a real constant. -/
-def ruleLemma? (rule : String) : MetaM (Option Name) := do
+/-- Provenance for reconstruction: how each egg rule name maps back to a Lean **proof term** of
+its equation. `hyps` covers local hypotheses asserted into egg (rule name → the hypothesis's
+`fvar`); any other name is a global theorem (rule name = its declaration), resolved to a constant
+with fresh universe metavariables. The proof term is then specialized to the rewrite site. -/
+def ruleProof? (rule : String) (hyps : Std.HashMap String Expr) : MetaM (Option Expr) := do
+  if let some h := hyps[rule]? then
+    return some h
   let n := rule.toName
   if n.isAnonymous then return none
-  if (← getEnv).contains n then return some n else return none
+  if (← getEnv).contains n then
+    return some (← mkConstWithFreshMVarLevels n)
+  else
+    return none
 
 /-- egg-child `i` is Lean app-arg `i` (the reifier maps `f a₀ … aₙ` → `(f a₀' … aₙ')` over
 *every* argument), so navigation and positional replacement are uniform over `getAppArgs`. -/
@@ -66,16 +72,15 @@ def parsePath (s : String) : List Nat :=
 /-- Apply one explanation step to `cur`: at `path`, use `rule` (forward/backward) to rewrite the
 site, and lift the site equality to the whole term. Returns the rewritten term and a proof
 `cur = next`. -/
-def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat) :
-    MetaM (Expr × Expr) := do
-  let some lemName ← ruleLemma? rule
-    | throwError "egrind reconstruct: no Lean lemma for egg rule `{rule}`"
+def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
+    (hyps : Std.HashMap String Expr) : MetaM (Expr × Expr) := do
+  let some lem ← ruleProof? rule hyps
+    | throwError "egrind reconstruct: no Lean proof for egg rule `{rule}`"
   let site ← navigate cur path
-  -- Instantiate the lemma's binders with metavariables; `L = R` is its equation.
-  let lem ← mkConstWithFreshMVarLevels lemName
+  -- Instantiate the equation's binders with metavariables; `L = R` is its equation.
   let (mvars, _, body) ← forallMetaTelescope (← inferType lem)
   let some (_, lhs, rhs) := body.eq?
-    | throwError "egrind reconstruct: lemma `{lemName}` is not an equation"
+    | throwError "egrind reconstruct: rule `{rule}` is not an equation"
   let lemApp := mkAppN lem mvars
   let lemSymm ← mkEqSymm lemApp
   -- Forward: the site matches the lemma LHS and rewrites to the RHS; backward: the reverse.
@@ -95,8 +100,10 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat) :
   return (next, stepProof)
 
 /-- Reconstruct a kernel-checked proof of `lhs = <egg's final term>` by replaying every step of
-egg's explanation onto the real `lhs : Expr`. Returns `(finalExpr, proof : lhs = finalExpr)`. -/
-def reconstruct (lhs : Expr) (expl : EggExpl) : MetaM (Expr × Expr) := do
+egg's explanation onto the real `lhs : Expr`. `hyps` gives the proof term for each rule that is
+a local hypothesis. Returns `(finalExpr, proof : lhs = finalExpr)`. -/
+def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr := {}) :
+    MetaM (Expr × Expr) := do
   let n := expl.num_steps.toNatClampNeg
   let mut cur := lhs
   let mut proof ← mkEqRefl lhs
@@ -104,7 +111,7 @@ def reconstruct (lhs : Expr) (expl : EggExpl) : MetaM (Expr × Expr) := do
     let rule := expl.step_rule (Int64.ofNat i)
     let fwd  := expl.step_forward (Int64.ofNat i)
     let path := parsePath (expl.step_path (Int64.ofNat i))
-    let (next, stepProof) ← applyStep cur rule fwd path
+    let (next, stepProof) ← applyStep cur rule fwd path hyps
     proof ← mkEqTrans proof stepProof
     cur := next
   return (cur, proof)

@@ -79,4 +79,37 @@ def buildRuleSet (lemmas : List Name) : MetaM RuleSet := do
       rs := rs.push rn l r
   return rs
 
+/-- The relevant facts in the local context, for the refutation loop: equality hypotheses (to
+assert into egg as ground rewrites) and disequality hypotheses (potential contradictions). Each
+carries a stable rule name and the hypothesis's own proof term (an `fvar`), so reconstruction
+maps an egg step back to it. -/
+structure LocalFacts where
+  /-- `(ruleName, a, b, proof : a = b)` — asserted into egg as the ground rewrite `a ⇝ b`. -/
+  eqs  : Array (String × Expr × Expr × Expr) := #[]
+  /-- `(a, b, proof : a ≠ b)` — a contradiction if egg makes `a` and `b` equal. -/
+  neqs : Array (Expr × Expr × Expr) := #[]
+
+/-- Collect equality and disequality hypotheses from the local context. -/
+def gatherLocalFacts : MetaM LocalFacts := do
+  let mut facts : LocalFacts := {}
+  let mut i := 0
+  for ldecl in (← getLCtx) do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if let some (_, a, b) := ty.eq? then
+      facts := { facts with eqs := facts.eqs.push (s!"hyp{i}", a, b, ldecl.toExpr) }
+      i := i + 1
+    else
+      -- A disequality is `Ne a b` or `¬ (a = b)`, both unfolding to `(a = b) → False`.
+      let neq? : Option (Expr × Expr) :=
+        match ty.getAppFnArgs with
+        | (``Ne, #[_, a, b]) => some (a, b)
+        | (``Not, #[p]) => match p.eq? with
+          | some (_, a, b) => some (a, b)
+          | none => none
+        | _ => none
+      if let some (a, b) := neq? then
+        facts := { facts with neqs := facts.neqs.push (a, b, ldecl.toExpr) }
+  return facts
+
 end Egrind

@@ -8,48 +8,94 @@ import Egrind.Rules
 /-!
 # `egrind` tactic
 
-`egrind` reifies an equality goal, drives egg on one shared e-graph at elaboration time, and —
-when egg proves the sides equal — reconstructs a **kernel-checked** proof from egg's structured
-explanation by replaying the rewrite chain onto the real goal term (see `Egrind.Reconstruct`).
-No trusted oracle: the kernel checks the final term.
+`egrind` reifies the goal and its hypotheses onto **one** egg e-graph at elaboration time,
+saturates with rules sourced from Lean/`@[grind]` equational theorems plus the local equality
+hypotheses (asserted as ground rewrites), and — when egg proves the sides equal — reconstructs a
+**kernel-checked** proof from egg's explanation by replaying the rewrite chain onto the real
+goal term (see `Egrind.Reconstruct`). No trusted oracle: the kernel checks the result.
 
-M1 status: the congruence-trivial case and equational rewrites backed by *unconditional* Lean
-lemmas close with real proofs; conditional/DB-sourced rules and the refutation (`False`) framing
-are the next M1 steps. A rule egrind can't yet justify is reported cleanly, never faked.
+Two closing shapes, mirroring grind:
+- an **equality** goal `lhs = rhs` closed directly by egg's derivation;
+- any goal closed by **refutation** — a disequality hypothesis `a ≠ b` contradicted because egg
+  makes `a` and `b` equal, yielding `False`.
+
+All ground terms (goal sides, hypothesis sides) are reified in one shared run, so a free variable
+reifies to the same egg symbol everywhere (atom names are assigned in encounter order, so
+separate runs would disagree).
 -/
 
 open Lean Meta Elab Tactic
 
 namespace Egrind
 
-/-- Reify both sides of the goal onto one egg e-graph and ask egg for a structured proof, using
-rewrite rules sourced from Lean equational theorems (built-ins + goal-relevant `@[grind]`). -/
-def proveEq (lhs rhs : Expr) : MetaM (EggExpl × Sexp × Sexp × RuleSet) := do
-  let ((sl, sr), _st) ← ReifyM.run do
-    let sl ← reify lhs
-    let sr ← reify rhs
-    pure (sl, sr)
-  let lemmas := builtinLemmas ++ (← gatherGrindEqLemmas lhs) ++ (← gatherGrindEqLemmas rhs)
-  let rules ← buildRuleSet lemmas.eraseDups
-  return (EggExpl.prove_with sl sr rules, sl, sr, rules)
+/-- Everything reified onto the shared e-graph. -/
+structure Reified where
+  goalEq?   : Option (Expr × Expr × Sexp × Sexp)          -- (lhs, rhs, reified lhs/rhs)
+  rules     : RuleSet
+  hypProofs : Std.HashMap String Expr                     -- rule name → hypothesis proof term
+  neqs      : Array (Expr × Expr × Expr × Sexp × Sexp)    -- (a, b, proof:a≠b, reified a/b)
 
-/-- The `egrind` tactic. Expects an equality goal, drives egg, and closes with a proof
-reconstructed from egg's explanation and checked by the kernel. -/
+/-- Reify the goal + local facts and assemble the rule set + provenance, sharing one atom table
+across every ground term. Global lemma rules use pattern variables and content-derived symbols,
+so they are reified independently (they never reference goal atoms). -/
+def reifyGoal (target : Expr) : MetaM Reified := do
+  let facts ← gatherLocalFacts
+  -- Candidate global lemmas: built-ins + goal/hypothesis-relevant `@[grind]` equations.
+  let mut relevantOn : Array Expr := #[target]
+  for (_, a, b, _) in facts.eqs do relevantOn := (relevantOn.push a).push b
+  let mut lemmas := builtinLemmas
+  for e in relevantOn do lemmas := lemmas ++ (← gatherGrindEqLemmas e)
+  let rules0 ← buildRuleSet lemmas.eraseDups
+  -- One shared reification of every ground term.
+  let ((goalEq?, rules, neqs), _) ← ReifyM.run do
+    let goalEq? ← match target.eq? with
+      | some (_, l, r) => do pure (some (l, r, ← reify l, ← reify r))
+      | none => pure none
+    let mut rules := rules0
+    for (nm, a, b, _) in facts.eqs do
+      rules := rules.push nm (← reify a).render (← reify b).render
+    let neqs ← facts.neqs.mapM fun (a, b, pf) => do pure (a, b, pf, ← reify a, ← reify b)
+    pure (goalEq?, rules, neqs)
+  let hypProofs : Std.HashMap String Expr :=
+    facts.eqs.foldl (fun m (nm, _, _, pf) => m.insert nm pf) {}
+  return { goalEq?, rules, hypProofs, neqs }
+
+/-- The `egrind` tactic. -/
 elab "egrind" : tactic => do
   let goal ← getMainGoal
   let target ← instantiateMVars (← goal.getType)
-  let some (_, lhs, rhs) := target.eq?
-    | throwError "egrind: goal is not an equality `a = b`\n  goal: {target}"
-  let (expl, sl, sr, rules) ← proveEq lhs rhs
-  trace[Egrind] "reified  LHS = {sl.render}   RHS = {sr.render}"
-  trace[Egrind] "egg: {rules.len} rules, proven={expl.proven} steps={expl.num_steps}"
-  unless expl.proven do
+  let r ← reifyGoal target
+  -- Path 1: an equality goal, closed directly by egg's derivation.
+  if let some (lhs, rhs, sl, sr) := r.goalEq? then
+    let expl := EggExpl.prove_with sl sr r.rules
+    trace[Egrind] "eq goal: {r.rules.len} rules, proven={expl.proven} steps={expl.num_steps}"
+    if expl.proven then
+      let (cur, proof) ← reconstruct lhs expl r.hypProofs
+      unless (← isDefEq cur rhs) do
+        throwError "egrind: reconstructed term does not match the goal RHS\n  got: {cur}\n  rhs: {rhs}"
+      goal.assign (← mkExpectedTypeHint proof target)
+      return
+  -- Path 2: refutation — a disequality hypothesis contradicted by egg (`a ≠ b` but `a = b`).
+  for (a, b, hproof, sa, sb) in r.neqs do
+    let expl := EggExpl.prove_with sa sb r.rules
+    if expl.proven then
+      let (cur, proof) ← reconstruct a expl r.hypProofs
+      unless (← isDefEq cur b) do continue
+      -- `hproof : a ≠ b` i.e. `(a = b) → False`; apply it to egg's proof of `a = b`.
+      let eqAB ← mkEq a b
+      let falseProof := mkApp hproof (← mkExpectedTypeHint proof eqAB)
+      trace[Egrind] "refuted `{a} ≠ {b}` via egg ({expl.num_steps} steps)"
+      if ← isDefEq target (mkConst ``False) then
+        goal.assign falseProof
+      else
+        goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
+      return
+  -- Nothing closed the goal.
+  match r.goalEq? with
+  | some (lhs, rhs, _, _) =>
     throwError "egrind: could not prove `{lhs} = {rhs}` (egg's e-graph left the sides in distinct e-classes)"
-  -- Replay egg's explanation onto the real `lhs` to get a checked proof `lhs = cur`.
-  let (cur, proof) ← reconstruct lhs expl
-  unless (← isDefEq cur rhs) do
-    throwError "egrind: reconstructed term does not match the goal RHS\n  got: {cur}\n  rhs: {rhs}"
-  goal.assign (← mkExpectedTypeHint proof target)
+  | none =>
+    throwError "egrind: goal is not an equality and no hypothesis contradiction was found\n  goal: {target}"
 
 initialize registerTraceClass `Egrind
 
