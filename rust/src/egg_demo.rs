@@ -75,7 +75,7 @@ impl Sexp {
 
 impl Sexp {
     /// Build an egg `RecExpr` from this s-expression (egg's bottom-up `add` API).
-    fn to_recexpr(&self) -> RecExpr<SymbolLang> {
+    pub(crate) fn to_recexpr(&self) -> RecExpr<SymbolLang> {
         fn go(s: &Sexp, expr: &mut RecExpr<SymbolLang>) -> Id {
             match s {
                 Sexp::Atom(a) => expr.add(SymbolLang::leaf(a.as_str())),
@@ -91,7 +91,7 @@ impl Sexp {
     }
 
     /// Read an egg `RecExpr` back into an s-expression (walking via egg's node API).
-    fn from_recexpr(expr: &RecExpr<SymbolLang>) -> Sexp {
+    pub(crate) fn from_recexpr(expr: &RecExpr<SymbolLang>) -> Sexp {
         fn go(nodes: &[SymbolLang], id: Id) -> Sexp {
             let n = &nodes[usize::from(id)];
             let op = n.op.to_string();
@@ -109,7 +109,7 @@ impl Sexp {
 /// The fixed arithmetic rewrite rule set, shared by extraction (`EggRun`) and proof
 /// (`EggProof`). Each `rw!` name is the label egg attaches to a rewrite step in an
 /// explanation, so these names are exactly what a Lean proof-reconstructor keys off.
-fn arith_rules() -> Vec<Rewrite<SymbolLang, ()>> {
+pub(crate) fn arith_rules() -> Vec<Rewrite<SymbolLang, ()>> {
     vec![
         rw!("commute-mul"; "(* ?a ?b)" => "(* ?b ?a)"),
         rw!("commute-add"; "(+ ?a ?b)" => "(+ ?b ?a)"),

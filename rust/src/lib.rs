@@ -170,6 +170,7 @@ pub mod kernel;
 pub mod handle;
 pub mod bindgen;
 pub mod egg_demo;
+pub mod egrind;
 pub mod egglog_demo;
 
 /// The raw Lean object pointer, re-exported so `#[derive(LeanType)]`-generated FFI
