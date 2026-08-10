@@ -23,7 +23,7 @@ namespace Egrind
 the constant `f`. This mirrors how grind indexes E-match patterns — by the head symbol of each
 application, *not* every constant — so a theorem is relevant to a goal when they share an
 application head (e.g. `HAdd.hAdd`), rather than merely a ubiquitous type constant like `Nat`. -/
-private partial def appHeads (e : Expr) : NameSet := go e {}
+partial def appHeads (e : Expr) : NameSet := go e {}
 where
   go (e : Expr) (acc : NameSet) : NameSet := Id.run do
     let mut acc := acc

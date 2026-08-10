@@ -36,6 +36,24 @@ impl Sexp {
     pub fn app2(op: String, a: &Sexp, b: &Sexp) -> Sexp {
         Sexp::App(op, vec![a.clone(), b.clone()])
     }
+    /// `Sexp.mk_app (op : String) : Sexp` — an application `(op)` with no arguments yet; grow it
+    /// with `push_arg`. Together they build an **n-ary** node (egg's `SymbolLang` is n-ary),
+    /// which the FFI's fixed-arity `app1`/`app2` can't express.
+    pub fn mk_app(op: String) -> Sexp {
+        Sexp::App(op, Vec::new())
+    }
+    /// `Sexp.push_arg (self : @& Sexp) (a : @& Sexp) : Sexp` — a copy with `a` appended as the
+    /// next argument (functional; leaves `self` untouched).
+    pub fn push_arg(&self, a: &Sexp) -> Sexp {
+        match self {
+            Sexp::App(op, args) => {
+                let mut args = args.clone();
+                args.push(a.clone());
+                Sexp::App(op.clone(), args)
+            }
+            Sexp::Atom(_) => self.clone(),
+        }
+    }
     /// `Sexp.is_atom (self : @& Sexp) : Bool`
     pub fn is_atom(&self) -> bool {
         matches!(self, Sexp::Atom(_))

@@ -3,6 +3,7 @@ import Sexp
 import EggExpl
 import Egrind.Reify
 import Egrind.Reconstruct
+import Egrind.Rules
 
 /-!
 # `egrind` tactic
@@ -21,13 +22,16 @@ open Lean Meta Elab Tactic
 
 namespace Egrind
 
-/-- Reify both sides of the goal onto one egg e-graph and ask egg for a structured proof. -/
-def proveEq (lhs rhs : Expr) : MetaM (EggExpl × Sexp × Sexp) := do
+/-- Reify both sides of the goal onto one egg e-graph and ask egg for a structured proof, using
+rewrite rules sourced from Lean equational theorems (built-ins + goal-relevant `@[grind]`). -/
+def proveEq (lhs rhs : Expr) : MetaM (EggExpl × Sexp × Sexp × RuleSet) := do
   let ((sl, sr), _st) ← ReifyM.run do
     let sl ← reify lhs
     let sr ← reify rhs
     pure (sl, sr)
-  return (EggExpl.prove sl sr, sl, sr)
+  let lemmas := builtinLemmas ++ (← gatherGrindEqLemmas lhs) ++ (← gatherGrindEqLemmas rhs)
+  let rules ← buildRuleSet lemmas.eraseDups
+  return (EggExpl.prove_with sl sr rules, sl, sr, rules)
 
 /-- The `egrind` tactic. Expects an equality goal, drives egg, and closes with a proof
 reconstructed from egg's explanation and checked by the kernel. -/
@@ -36,11 +40,11 @@ elab "egrind" : tactic => do
   let target ← instantiateMVars (← goal.getType)
   let some (_, lhs, rhs) := target.eq?
     | throwError "egrind: goal is not an equality `a = b`\n  goal: {target}"
-  let (expl, sl, sr) ← proveEq lhs rhs
+  let (expl, sl, sr, rules) ← proveEq lhs rhs
   trace[Egrind] "reified  LHS = {sl.render}   RHS = {sr.render}"
-  trace[Egrind] "egg: proven={expl.proven} steps={expl.num_steps}"
+  trace[Egrind] "egg: {rules.len} rules, proven={expl.proven} steps={expl.num_steps}"
   unless expl.proven do
-    throwError "egrind: egg could not prove the sides equal (distinct e-classes)\n  LHS = {sl.render}\n  RHS = {sr.render}"
+    throwError "egrind: could not prove `{lhs} = {rhs}` (egg's e-graph left the sides in distinct e-classes)"
   -- Replay egg's explanation onto the real `lhs` to get a checked proof `lhs = cur`.
   let (cur, proof) ← reconstruct lhs expl
   unless (← isDefEq cur rhs) do

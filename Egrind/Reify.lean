@@ -5,51 +5,48 @@ import Sexp
 # Egrind reifier: `Expr ↔ egg Symbol`
 
 egrind runs grind's saturation loop on a real egg e-graph (see `experiments/EGRIND_PLAN.md`).
-Every Lean subterm that enters the loop must first be **reified** into egg's `SymbolLang` — an
-untyped s-expression over symbols. This module owns that map and, crucially, its inverse.
+Every Lean subterm that enters the loop is **reified** into egg's `SymbolLang` — an untyped
+s-expression over symbols. This module owns that map for both the **goal** and the **rewrite
+patterns** reified from grind's equational theorems.
 
-egg's `SymbolLang` is untyped: two Lean terms that print the same but differ in type (an
-overloaded `+`, a polymorphic `id`) must map to *distinct* symbols, or egg would merge terms
-grind keeps apart. So the reifier is **typed by construction**: it interns each distinct
-head-with-its-instance/type context to a fresh symbol, and records the reverse mapping so
-proof reconstruction (M1) can turn an egg term back into the exact `Expr` it came from.
+The scheme is *content-derived*, so the goal reifier and the (separately-run) pattern reifiers
+agree on shared structure without sharing state:
 
-For M0 this is deliberately small — enough to reify the congruence-only goals the packaging
-acceptance needs — but the symbol-table structure is the one M1/M2 grow into.
+- an application `f a₁ … aₙ` → `(⟨sym f⟩ a₁' … aₙ')`, reifying **every** argument (type and
+  instance args included — that is what keeps overloads distinct, the typed-ness the plan asks
+  for, and it makes egg-child *i* line up 1:1 with Lean app-arg *i* for reconstruction);
+- a constant `c` → the symbol `c` (its name — globally unique, so patterns and goal agree);
+- a literal → `#⟨value⟩`;
+- a free variable → a **pattern variable** `?vᵢ` when it is one of a theorem's bound variables
+  (pattern mode), else an interned opaque atom `a⟨n⟩` (goal mode).
+
+Reconstruction never needs the inverse: it replays egg's steps onto the real goal `Expr`.
 -/
 
 open Lean Meta
 
 namespace Egrind
 
-/-- The reifier's state: a bidirectional intern table between Lean `Expr` atoms/heads and the
-egg symbol strings they map to. egg symbols are strings, but we never build them by *printing*
-an `Expr`; we intern each distinct atom to a stable, collision-free name and keep the `Expr`
-to rebuild it. -/
+/-- Build an n-ary egg node `(op c₀ c₁ …)` from a head symbol and its children (the FFI exposes
+only fixed-arity `app1`/`app2`, so we grow the node with `pushArg`). -/
+def Sexp.mk (op : String) (children : List Sexp) : Sexp :=
+  children.foldl (fun acc c => acc.push_arg c) (Sexp.mk_app op)
+
+/-- Reifier state: the intern table for goal-local opaque leaves (free variables and anything
+we don't structurally descend into). Content-derived symbols (constants, literals) need no
+state; only opaque leaves are interned, keyed by `Expr` so equal leaves share a symbol. -/
 structure ReifyState where
-  /-- Interned atoms/opaque leaves: symbol name → the `Expr` it stands for. The index into
-  this array is the identity of the symbol, so equal symbols ⇒ the *same* stored `Expr`. -/
-  atoms : Array Expr := #[]
-  /-- Reverse lookup keyed by a structural hash of the `Expr`, to reuse a symbol for a term
-  we have already interned (so `a` and `a` get one symbol, and egg can merge them). -/
+  atoms    : Array Expr := #[]
   interned : Std.HashMap Expr String := {}
   deriving Inhabited
 
-/-- Reification runs in `MetaM` with a `ReifyState` we thread for the intern table. -/
 abbrev ReifyM := StateRefT ReifyState MetaM
 
-namespace ReifyM
-
-/-- Run a reification, returning the value and the final intern table (needed for the inverse
-map during proof reconstruction). -/
-def run (x : ReifyM α) (s : ReifyState := {}) : MetaM (α × ReifyState) :=
+/-- Run a reification. -/
+def ReifyM.run (x : ReifyM α) (s : ReifyState := {}) : MetaM (α × ReifyState) :=
   StateRefT'.run x s
 
-end ReifyM
-
-/-- Intern `e` as an egg **atom** symbol, reusing an existing symbol if `e` was already seen.
-The symbol name is `a<n>` where `n` is the atom's slot — opaque and collision-free, never the
-term's pretty-print (two different terms could print identically). -/
+/-- Intern an opaque leaf `e` as a stable atom symbol `a⟨n⟩`, reusing it if seen before. -/
 def internAtom (e : Expr) : ReifyM String := do
   let e ← instantiateMVars e
   if let some sym := (← get).interned[e]? then
@@ -59,36 +56,50 @@ def internAtom (e : Expr) : ReifyM String := do
   set { s with atoms := s.atoms.push e, interned := s.interned.insert e sym }
   return sym
 
-/-- The reverse map for one symbol: the `Expr` an atom symbol stands for (M1 reconstruction
-turns egg terms back into `Expr`s through this). -/
-def ReifyState.atomExpr? (s : ReifyState) (sym : String) : Option Expr := do
-  guard (sym.startsWith "a")
-  let n ← sym.drop 1 |>.toNat?
-  s.atoms[n]?
+/-- Sanitize a Lean name into an egg symbol token (no whitespace / parens / leading `?`, which
+egg reserves for pattern variables). -/
+def symOfName (n : Name) : String :=
+  let s := n.toString
+  let s := s.map fun c => if c == ' ' || c == '(' || c == ')' then '_' else c
+  if s.startsWith "?" then "_" ++ s else s
 
-/-- A small, fixed table of *interpreted* binary heads whose egg operator we fix (so egg's
-congruence and the arithmetic rules can see through them). Everything else becomes an atom.
-The operator strings here are the ones the Rust rule set keys off. Typed-ness: we still fold
-the instance/type args into the recursion, but for M0's homogeneous arithmetic goals the head
-symbol alone suffices; M1 extends this to intern the instance so overloads stay distinct. -/
-def binHeads : List (Name × String) :=
-  [(``HMul.hMul, "*"), (``HDiv.hDiv, "/"), (``HAdd.hAdd, "+"), (``HSub.hSub, "-")]
-
-/-- Reify a Lean `Expr` into an egg `Sexp` handle (built over the FFI). Interpreted binary
-operators become `app2` nodes; `OfNat` literals become their numeral atom; everything else is
-interned as an opaque atom (a free variable, an unknown application, …). -/
-partial def reify (e : Expr) : ReifyM Sexp := do
+/-- Reify `e` into an egg `Sexp`. `patVar?` decides how a free variable is rendered: `some i`
+makes it the pattern variable `?vᵢ` (theorem-bound variables), `none` interns it as an opaque
+goal atom. The two modes share this one walk so the goal and a rewrite's patterns are reified
+identically. -/
+partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp := fun e => do
   let e ← instantiateMVars e
-  let fnArgs := e.getAppFnArgs
-  for (nm, op) in binHeads do
-    if fnArgs.1 == nm then
-      if let #[_, _, _, _, x, y] := fnArgs.2 then
-        return Sexp.app2 op (← reify x) (← reify y)
-  match fnArgs with
-  | (``OfNat.ofNat, #[_, n, _]) =>
-      match n with
-      | .lit (.natVal k) => return Sexp.atom (toString k)
+  match e with
+  | .mdata _ b => reifyWith patVar? b
+  | .lit (.natVal k) => return Sexp.atom s!"#{k}"
+  | .lit (.strVal s) => return Sexp.atom s!"#str:{s}"
+  | .fvar fid =>
+    match patVar? fid with
+    | some i => return Sexp.atom s!"?v{i}"
+    | none   => return Sexp.atom (← internAtom e)
+  | .const n _ => return Sexp.atom (symOfName n)
+  | _ =>
+    if e.isApp then
+      let fn := e.getAppFn
+      let args := e.getAppArgs
+      match fn with
+      | .const n _ =>
+        let children ← args.toList.mapM (reifyWith patVar?)
+        return Sexp.mk (symOfName n) children
+      | .fvar fid =>
+        match patVar? fid with
+        | some i =>
+          -- A higher-order pattern head: keep the variable as the operator symbol.
+          let children ← args.toList.mapM (reifyWith patVar?)
+          return Sexp.mk s!"?v{i}" children
+        | none => return Sexp.atom (← internAtom e)
       | _ => return Sexp.atom (← internAtom e)
-  | _ => return Sexp.atom (← internAtom e)
+    else
+      -- Sorts, binders, projections we don't descend into: opaque atoms.
+      return Sexp.atom (← internAtom e)
+
+/-- Reify a goal subterm: free variables become opaque atoms. -/
+def reify (e : Expr) : ReifyM Sexp :=
+  reifyWith (fun _ => none) e
 
 end Egrind

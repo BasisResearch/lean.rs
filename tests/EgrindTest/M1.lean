@@ -20,9 +20,28 @@ example (a b : Nat) : (a * 1) * (b + 0) = b * a := by egrind
 theorem egrind_comm_clean (p q : Nat) : (p + q) * 1 = q + p := by egrind
 #print axioms egrind_comm_clean
 
--- egg can *prove* `a * 2 / 2 = a` (rule `mul-div`), but that rule is conditional (`b ≠ 0`) and
--- has no unconditional Lean lemma yet, so egrind reports it cleanly rather than faking a proof.
--- Sourcing such rules (with their side conditions) from grind's DB is M1.C.
-/-- error: egrind reconstruct: no Lean lemma for egg rule `mul-div` (conditional/DB rules are M1.C) -/
+-- Goals needing a rule egrind hasn't sourced fail cleanly (no fake proof). `a * 2 / 2 = a` needs
+-- a division lemma (conditional: `b ≠ 0`), which egrind doesn't source for M1, so egg leaves the
+-- sides apart and egrind reports it.
+/-- error: egrind: could not prove `a * 2 / 2 = a` (egg's e-graph left the sides in distinct e-classes) -/
 #guard_msgs in
 example (a : Nat) : a * 2 / 2 = a := by egrind
+
+/-!
+## Sourcing a *user* `@[grind]` lemma (the M1.C payoff)
+
+egrind uses exactly the theorems the user tagged for grind — no `@[egg]` attribute. Here a
+user-defined `@[grind]` equation over arbitrary functions is reified into an egg rewrite,
+egg uses it, and reconstruction maps the step back to the user's theorem. -/
+def foo (n : Nat) := n + 1
+def bar (n : Nat) := n + 2
+
+@[grind] theorem foo_bar (n : Nat) : foo (bar n) = bar (foo n) := by
+  unfold foo bar; exact Nat.add_right_comm n 2 1
+
+-- egrind picks `foo_bar` out of grind's DB (goal-relevant), rewrites with it, and reconstructs.
+theorem egrind_uses_grind_lemma (x : Nat) : foo (bar x) = bar (foo x) := by egrind
+#print axioms egrind_uses_grind_lemma  -- clean but for `foo_bar`'s own (axiom-free) proof
+
+-- Two applications, at nested positions — egg finds them, reconstruction replays both.
+example (x : Nat) : foo (bar (foo (bar x))) = bar (foo (bar (foo x))) := by egrind

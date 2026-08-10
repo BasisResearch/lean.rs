@@ -24,36 +24,29 @@ open Lean Meta
 
 namespace Egrind
 
-/-- Map an egg rule name (from `arith_rules` in `rust/src/egg_demo.rs`) to the Lean lemma that
-justifies it. Only *unconditional* equations belong here; conditional rules are handled later.
-Goals are over `Nat` for M1's first slice, so we use the `Nat.*` lemmas. -/
-def ruleLemma? : String → Option Name
-  | "commute-mul" => some ``Nat.mul_comm
-  | "commute-add" => some ``Nat.add_comm
-  | "mul-1"       => some ``Nat.mul_one
-  | "add-0"       => some ``Nat.add_zero
-  | _             => none
+/-- Resolve an egg rule name to the Lean equational lemma that justifies it. Rules are named by
+their originating theorem's declaration (see `Egrind.reifyLemma`), so the rule name *is* the
+lemma's `Name`; we accept it when it resolves to a real constant. -/
+def ruleLemma? (rule : String) : MetaM (Option Name) := do
+  let n := rule.toName
+  if n.isAnonymous then return none
+  if (← getEnv).contains n then return some n else return none
 
-/-- The interpreted binary heads egg descends through (must match `Egrind.binHeads`); each is a
-6-argument application `H α α α inst x y`, so its two *explicit* children are the last two
-arguments. `interpChild? e i` returns the `i`-th such child (`i ∈ {0,1}`). -/
-def interpChild? (e : Expr) (i : Nat) : Option Expr := do
-  let n := e.getAppNumArgs
-  guard (n ≥ 2 && i < 2)
-  return e.getAppArgs[n - 2 + i]!
+/-- egg-child `i` is Lean app-arg `i` (the reifier maps `f a₀ … aₙ` → `(f a₀' … aₙ')` over
+*every* argument), so navigation and positional replacement are uniform over `getAppArgs`. -/
+def childAt? (e : Expr) (i : Nat) : Option Expr :=
+  e.getAppArgs[i]?
 
-/-- Replace the `i`-th explicit child of an interpreted binary application. -/
-def interpSetChild (e : Expr) (i : Nat) (c : Expr) : Expr :=
-  let args := e.getAppArgs
-  let n := args.size
-  mkAppN e.getAppFn (args.set! (n - 2 + i) c)
+/-- Replace the `i`-th argument of an application. -/
+def setChild (e : Expr) (i : Nat) (c : Expr) : Expr :=
+  mkAppN e.getAppFn (e.getAppArgs.set! i c)
 
 /-- Navigate `e` down `path` (egg child indices) to the subterm at the rewrite site. -/
 def navigate (e : Expr) : List Nat → MetaM Expr
   | [] => return e
   | i :: rest => do
-    let some c := interpChild? e i
-      | throwError "egrind reconstruct: path index {i} does not point at an interpreted child of{indentExpr e}"
+    let some c := childAt? e i
+      | throwError "egrind reconstruct: path index {i} out of range at{indentExpr e}"
     navigate c rest
 
 /-- Rebuild `e` with the subterm at `path` replaced by `repl` (positional — exactly the one
@@ -62,9 +55,9 @@ partial def replaceAtPath (e : Expr) (path : List Nat) (repl : Expr) : MetaM Exp
   match path with
   | [] => return repl
   | i :: rest => do
-    let some c := interpChild? e i
+    let some c := childAt? e i
       | throwError "egrind reconstruct: bad path at{indentExpr e}"
-    return interpSetChild e i (← replaceAtPath c rest repl)
+    return setChild e i (← replaceAtPath c rest repl)
 
 /-- Parse `"0/1/2"` (egg's `/`-joined child path) into `[0,1,2]`; `""` → `[]` (the root). -/
 def parsePath (s : String) : List Nat :=
@@ -75,8 +68,8 @@ site, and lift the site equality to the whole term. Returns the rewritten term a
 `cur = next`. -/
 def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat) :
     MetaM (Expr × Expr) := do
-  let some lemName := ruleLemma? rule
-    | throwError "egrind reconstruct: no Lean lemma for egg rule `{rule}` (conditional/DB rules are M1.C)"
+  let some lemName ← ruleLemma? rule
+    | throwError "egrind reconstruct: no Lean lemma for egg rule `{rule}`"
   let site ← navigate cur path
   -- Instantiate the lemma's binders with metavariables; `L = R` is its equation.
   let lem ← mkConstWithFreshMVarLevels lemName

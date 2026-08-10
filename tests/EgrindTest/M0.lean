@@ -31,8 +31,6 @@ theorem egrind_congr_clean (f : Nat → Nat) (x : Nat) : f x = f x := by egrind
 
 -- False goals fail cleanly (no crash, no unchecked close): egg puts the two sides in distinct
 -- e-classes and `egrind` reports that rather than closing. Asserted with `#guard_msgs`.
-/-- error: egrind: egg could not prove the sides equal (distinct e-classes)
-  LHS = 1
-  RHS = 2 -/
+/-- error: egrind: could not prove `1 = 2` (egg's e-graph left the sides in distinct e-classes) -/
 #guard_msgs in
 example : (1 : Nat) = 2 := by egrind

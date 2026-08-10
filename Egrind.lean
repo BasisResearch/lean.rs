@@ -2,5 +2,6 @@
 -- `experiments/EGRIND_PLAN.md`). This root re-exports the user-facing surface.
 import Egrind.Reify
 import Egrind.Reconstruct
+import Egrind.Rules
 import Egrind.Tactic
 import Egrind.Db
