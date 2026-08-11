@@ -3,6 +3,9 @@ import Egrind.Grind.AC.Eq
 import Egrind.Grind.AC.Internalize
 import Egrind.Grind.Arith.CommRing.EqCnstr
 import Egrind.Grind.Arith.CommRing.Internalize
+import Egrind.Grind.Arith.Linear.Search
+import Egrind.Grind.Arith.Linear.IneqCnstr
+import Egrind.Grind.Arith.Linear.Internalize
 import Egrind.Reify
 import Egrind.Reconstruct
 import EGraph
@@ -313,7 +316,7 @@ def collectACHyps : MetaM (Array ACHyp × Array ACHyp) := do
   return (eqs, diseqs)
 
 open Egrind.Grind.AC (internalize processNewEq processNewDiseq check)
-open Egrind.Grind (registerEqProof registerDiseqProof)
+open Egrind.Grind (registerEqProof registerDiseqProof registerFactTrue registerFactFalse)
 
 /-- Run grind's vendored AC completion in `GoalM`: internalize + feed every equality and
 disequality (registering each proof), then run `check` to fixpoint. Returns the solver's `False`
@@ -433,5 +436,87 @@ elab "egrind_ring" : tactic => do
   let goal ← Elab.Tactic.getMainGoal
   unless ← trySolveRing goal do
     throwError "egrind_ring: the CommRing solver derived no contradiction"
+
+/-!
+## M3 linarith driver — grind's vendored linear-arithmetic solver on the shim
+
+The linarith slice (`Egrind.Grind.Arith.Linear.*`) runs grind's **vendored, unchanged**
+Fourier–Motzkin search over ordered `IntModule`s/rings against the shim. The driver feeds ordering
+facts and refutes:
+
+- each ordering fact `a ≤ b` / `a < b` (or a negated one `¬(a ≤ b)`) is fed via `propagateIneq`,
+  which runs grind's own structure detection (`StructId` synthesizes the `OrderedAdd`/`IsPreorder`/…
+  instances for the operand type) and asserts the (reified) linear constraint;
+- **register the proof** of each fed fact — `h : e` for a true fact, `h : ¬e` for a false one — so
+  the search's proof core can read it back (`mkEqTrueProof`/`mkEqFalseProof`); the closing `False`
+  term is a Farkas-style nonnegative combination over `Init.Grind.Ordered` lemmas — no egg oracle;
+- **`check`** runs the search; on an unsatisfiable constraint set it calls `closeGoal`.
+
+**Scope (spike).** Linear-arithmetic goals over `Int` (and ordered comm rings): transitivity, bound
+combination, and refutation of an inconsistent ordering-hypothesis set. -/
+
+/-- One ordering fact fed to linarith: the ordering term `e` (`a ≤ b`/`a < b`), whether it is fed as
+true (`eqTrue`) or false, and its proof (`h : e` if `eqTrue`, else `h : ¬e`). -/
+structure OrdFact where
+  e      : Expr
+  eqTrue : Bool
+  h      : Expr
+
+/-- Collect ordering facts from the local context: `a ≤ b`/`a < b` hypotheses (true) and their
+negations `¬(a ≤ b)` (false). -/
+def collectOrdFacts : MetaM (Array OrdFact) := do
+  let mut out : Array OrdFact := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if (parseOrderCnstr? ty).isSome then
+      out := out.push { e := ty, eqTrue := true, h := ldecl.toExpr }
+    else if ty.isAppOfArity ``Not 1 then
+      let inner := ty.appArg!
+      if (parseOrderCnstr? inner).isSome then
+        out := out.push { e := inner, eqTrue := false, h := ldecl.toExpr }
+  return out
+
+open Egrind.Grind.Arith.Linear (propagateIneq) in
+/-- Run grind's vendored linarith search in `GoalM`: register each fed fact's proof, assert it via
+`propagateIneq`, then run `check`. Returns the search's `False` proof if the set was unsatisfiable. -/
+def runLinarithSolver (facts : Array OrdFact) : GoalM (Option Expr) := do
+  for f in facts do
+    if f.eqTrue then registerFactTrue f.e f.h else registerFactFalse f.e f.h
+    propagateIneq f.e f.eqTrue
+  discard <| Egrind.Grind.Arith.Linear.check
+  return (← get).falseProof?
+
+/-- Try to close `goal` with grind's vendored linarith solver on the shim. An ordering goal `a ⋈ b`
+is proved by refuting its negation (fed as a false fact); otherwise the context's ordering facts are
+refuted directly. -/
+def trySolveLinarith (goal : MVarId) : MetaM Bool := goal.withContext do
+  let facts ← collectOrdFacts
+  let target ← instantiateMVars (← goal.getType)
+  if (parseOrderCnstr? target).isSome then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let facts' := facts.push { e := target, eqTrue := false, h := hfv }
+      let (fp?, _) ← (runLinarithSolver facts').run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)
+      | none    => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  if facts.isEmpty then return false
+  let (fp?, _) ← (runLinarithSolver facts).run
+  let some falseProof := fp? | return false
+  if ← isDefEq target (mkConst ``False) then
+    goal.assign (← mkExpectedTypeHint falseProof target)
+  else
+    goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
+  return true
+
+/-- Spike tactic: close a goal with grind's vendored linarith theory solver on the egg-backed shim. -/
+elab "egrind_linarith" : tactic => do
+  let goal ← Elab.Tactic.getMainGoal
+  unless ← trySolveLinarith goal do
+    throwError "egrind_linarith: the linarith solver derived no contradiction"
 
 end Egrind

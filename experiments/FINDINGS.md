@@ -516,13 +516,32 @@ rather than closing a false goal. The recurring engineering trap (M2 **and** M3)
 per-goal state must not leak between goals — M2 fixed it with an `IO` constructor, M3 by carrying
 solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fresh.
 
+- **M3-E (linarith solver), landed.** grind's **vendored, unchanged** linear-arithmetic solver
+  (Fourier–Motzkin search over ordered `IntModule`s/rings, ~3.3K lines, 22 files) now runs on the
+  same shim and closes linear-arithmetic goals over `Int` — transitivity (`a ≤ b, b ≤ c ⊢ a ≤ c`),
+  strict/chained bounds, and refutation of inconsistent ordering-hypothesis sets — all `#print
+  axioms`-clean (a Farkas combination over `Init.Grind.Ordered`, no egg oracle), integrated into
+  `egrind`; soundness tests pass. It reuses the now-landed CommRing (`RingM`/`SafePoly`/`Reify`/…).
+  Two new reusable findings, both confirming the design still holds:
+  - **New shim surface, all mechanical:** `Config.linarith`/`lia` flags; `preprocess` (returns a
+    `Simp.Result`, distinct from `preprocessLight`); `addNewRawFact`; `mkEqTrueProof`/`mkEqFalseProof`
+    (the linarith analog of `mkEqProof` — a `.core` proof step asks core for `e = True`/`= False`,
+    which the shim answers from a driver-registered fact proof `h : e` / `h : ¬e`); a vendored
+    `OrderInsts` (Order-instance synthesizers) and a `Cutsat.isSupportedType := false` stub (so
+    structure detection keeps integer types in linarith rather than deferring to the unwired cutsat).
+  - **The `ptrEq`→structural fix recurs, in `isInstOf`.** Like CommRing's `isMulInst`, linarith's
+    `isInstOf` compared the struct's synthesized order instance against the goal term's by `ptrEq`
+    and silently dropped every constraint under identity `canon`; structural `==` fixes it. This is
+    now a *known pattern* to watch for in every vendored solver: any `isSameExpr` on a
+    *synthesized* (non-goal) instance must become `==`/`isDefEq`.
+
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
 CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
-then **linarith + cutsat** (the rest of the arith trio; cutsat wraps the now-landed CommRing) on the
-same shim; performance (the batched handle is in place — now measure), elab-time panic-safety, and a
-grind test-suite port (M4). Four solvers (Order, AC, **CommRing**) now run vendored-unchanged on the
-one shim — the "reuse grind's solvers" thesis is demonstrated across graph-, completion-, and
-Gröbner-style engines.
+then **cutsat** (the last arith-trio solver; it wraps the now-landed CommRing) on the same shim;
+performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
+test-suite port (M4). **Four solvers (Order, AC, CommRing, linarith) now run vendored-unchanged on
+the one shim** — the "reuse grind's solvers" thesis is demonstrated across graph-, completion-,
+Gröbner-, and Fourier–Motzkin-style engines, with no fundamental design change at any point.

@@ -63,6 +63,11 @@ structure Goal where
   eqProofReg     : Array (Expr × Expr × Expr) := #[]
   /-- Disequality proofs the driver registered: `(a, b, h : a ≠ b)`. Read back by `mkDiseqProof`. -/
   diseqProofReg  : Array (Expr × Expr × Expr) := #[]
+  /-- Proofs of *facts* the driver registered as true: `(e, h : e)`. Read back by `mkEqTrueProof`
+  (the linarith solver's `.core` proof step asks core for `e = True`). -/
+  factTrueReg    : Array (Expr × Expr) := #[]
+  /-- Proofs of facts registered as false: `(e, h : ¬e)`. Read back by `mkEqFalseProof`. -/
+  factFalseReg   : Array (Expr × Expr) := #[]
   deriving Inhabited
 
 /-- grind's `GoalM` is `StateRefT Goal GrindM`; the shim collapses `GrindM` to `MetaM` (the solver
@@ -218,6 +223,11 @@ structure Config where
   ringSteps : Nat := 100000
   /-- Exponent threshold for numeric evaluation (grind's `exp`). -/
   exp : Nat := 256
+  /-- Is the linear-arithmetic (linarith) solver enabled? Enabled: linarith's `StructId` gates on it. -/
+  linarith : Bool := true
+  /-- Is the linear-integer-arithmetic (cutsat/`lia`) solver enabled? egrind's linarith slice leaves
+  this `false` so linarith's structure detection does not defer integer types to cutsat. -/
+  lia : Bool := false
 
 def getConfig : GoalM Config :=
   return {}
@@ -246,6 +256,19 @@ def internalize (_e : Expr) (_generation : Nat) (_parent? : Option Expr := none)
 element; identity is sound for the spike (the neutral is already a normal form in our tests). -/
 def preprocessLight (e : Expr) : GoalM Expr :=
   return e
+
+/-- grind's full `simp`-preprocessing of a term (core, returns a `Simp.Result`). linarith's
+`OfNatModule` applies it while building auxiliary terms; the identity result (`{ expr := e }`, no
+rewrite proof) is a sound approximation for the spike (it can only reduce normalization). -/
+def preprocess (e : Expr) : GoalM Meta.Simp.Result :=
+  return { expr := e }
+
+/-- grind's `addNewRawFact`: hand a freshly-derived fact (proof + prop) to the core loop with a
+generation and split source. egrind's driver is the loop; the shim records nothing (only linarith's
+`OfNatModule`/`Reify` auxiliary-fact paths call it, which the linarith slice does not exercise). -/
+def addNewRawFact (_proof _prop : Expr) (_generation : Nat)
+    (_splitSource : Lean.Meta.Grind.SplitSource) : GoalM Unit :=
+  return ()
 
 /-- Debug-invariant checks are off in egrind. -/
 def isDebugEnabled : GoalM Bool :=
@@ -284,6 +307,27 @@ def mkDiseqProof (a b : Expr) : GoalM Expr := do
     if x == b && y == a then return (← mkAppM ``Ne.symm #[h])
   throwError "egrind AC shim: no registered disequality proof for{indentExpr a}\nand{indentExpr b}"
 
+/-- Register the proof `h : e` of a fact the driver feeds as true (e.g. an ordering hypothesis). -/
+def registerFactTrue (e h : Expr) : GoalM Unit :=
+  modify fun g => { g with factTrueReg := g.factTrueReg.push (e, h) }
+
+/-- Register the proof `h : ¬e` of a fact the driver feeds as false (e.g. a negated goal). -/
+def registerFactFalse (e h : Expr) : GoalM Unit :=
+  modify fun g => { g with factFalseReg := g.factFalseReg.push (e, h) }
+
+/-- A proof of `e = True`, from the driver-registered fact proof `h : e` (see `registerFactTrue`).
+This is what grind's core returns from its e-graph; the shim answers from the hypothesis. -/
+def mkEqTrueProof (e : Expr) : GoalM Expr := do
+  for (x, h) in (← get).factTrueReg do
+    if x == e then return (← mkEqTrue h)
+  throwError "egrind shim: no registered true-fact proof for{indentExpr e}"
+
+/-- A proof of `e = False`, from the driver-registered fact proof `h : ¬e` (see `registerFactFalse`). -/
+def mkEqFalseProof (e : Expr) : GoalM Expr := do
+  for (x, h) in (← get).factFalseReg do
+    if x == e then return (← mkEqFalse h)
+  throwError "egrind shim: no registered false-fact proof for{indentExpr e}"
+
 /-- Vendored verbatim from grind's `ProofUtil.lean` (`mkLetOfMap`): wraps `e` in `let`-bindings for
 each `(key, fvar)` in `m`, abstracting the fvars. Used by AC's proof-context builder. -/
 def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Expr)
@@ -300,3 +344,15 @@ def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Exp
     return e
 
 end Egrind.Grind
+
+/-! ## Cutsat stub
+
+linarith's structure detection (`StructId`) asks `Cutsat.isSupportedType` whether an integer-like
+type should be routed to the cutsat (`lia`) solver instead of linarith. egrind's linarith slice does
+not wire cutsat, so this returns `false` — linarith handles every detected ordered structure. -/
+namespace Egrind.Grind.Arith.Cutsat
+open Lean Egrind.Grind
+
+def isSupportedType (_type : Expr) : GoalM Bool := return false
+
+end Egrind.Grind.Arith.Cutsat
