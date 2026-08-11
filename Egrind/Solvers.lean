@@ -579,20 +579,43 @@ def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp) :
     return (ords, eqs, diseqs)
   go.run
 
+/-- Convert an `Int` strict `<` ordering fact to an equivalent non-strict `≤` fact, so cutsat's
+`Int`-direct `≤` path (`propagateIntLe`, which egrind wired to close on the shim) handles it —
+cutsat's own `propagateLt` routes through the `ToInt` machinery, which egrind does not provide for
+`Int`. `a < b ↦ a + 1 ≤ b` (true), `¬(a < b) ↦ b ≤ a` (also a true `≤` fact). Non-`Int`/non-`<`
+facts pass through. -/
+def cutsatConvertLt (o : OrdFact) : MetaM OrdFact := do
+  let some (.lt, a, b) := parseOrderCnstr? o.e | return o
+  unless ← isDefEq (← inferType a) (mkConst ``Int) do return o
+  if o.eqTrue then
+    let a1 ← mkAppM ``HAdd.hAdd #[a, mkIntLit 1]
+    return { e := (← mkAppM ``LE.le #[a1, b]), eqTrue := true, h := (← mkAppM ``Int.add_one_le_of_lt #[o.h]) }
+  else
+    let iff ← mkAppOptM ``Int.not_lt #[some a, some b]
+    return { e := (← mkAppM ``LE.le #[b, a]), eqTrue := true, h := (← mkAppM ``Iff.mp #[iff, o.h]) }
+
 /-- Run grind's vendored cutsat search in `GoalM`: feed ordering facts (`propagateLe`/`propagateLt`),
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
 def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM (Option Expr) := do
-  -- Hash-cons fed terms so a variable shared across hypotheses is one canonical pointer (cutsat's
-  -- ptr-keyed `varMap`). No ineq pre-normalization is needed: egrind's `propagateIntLe` reifies raw
-  -- `a ≤ b` via `toLinearExpr` + the `.coreExpr` (`le_norm_expr`) reflection bridge.
-  let (ords, eqs, diseqs) := canonCutsatFacts ords1 eqs1 diseqs1
+  -- Convert `Int` strict `<` facts to `≤` (cutsat's `<` path needs `ToInt`; the `≤` path closes on
+  -- the shim), then hash-cons fed terms so a variable shared across hypotheses is one canonical
+  -- pointer (cutsat's ptr-keyed `varMap`). No ineq pre-normalization is needed: `propagateIntLe`
+  -- reifies raw `a ≤ b` via `toLinearExpr` + the `.coreExpr` (`le_norm_expr`) reflection bridge.
+  let ords2 ← ords1.mapM fun o => cutsatConvertLt o
+  let (ords, eqs, diseqs) := canonCutsatFacts ords2 eqs1 diseqs1
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
     if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
       Egrind.Grind.Arith.Cutsat.propagateLt o.e o.eqTrue
     else
       Egrind.Grind.Arith.Cutsat.propagateLe o.e o.eqTrue
+  -- cutsat's `processNewEq`/`processNewDiseq` gate on `isIntTerm` = `hasVar` (grind internalizes
+  -- terms in its main loop first); the egrind driver internalizes the equality/disequality sides here
+  -- so they have cutsat variables before being fed.
+  for c in eqs ++ diseqs do
+    Egrind.Grind.Arith.Cutsat.internalize c.a none
+    Egrind.Grind.Arith.Cutsat.internalize c.b none
   for e in eqs do
     registerEqProof e.a e.b e.h
     Egrind.Grind.Arith.Cutsat.processNewEq e.a e.b

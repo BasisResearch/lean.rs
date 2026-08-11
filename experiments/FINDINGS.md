@@ -591,18 +591,21 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     close through them), but cutsat demands materially more shim fidelity than the others — real
     hash-consing *and* grind's arithmetic normalization carried through to its reifier — so it is a
     focused, multi-step follow-up rather than a one-line fix.
-  - **Cutsat now CLOSES goals on the shim (≤-fragment), axiom-clean.** The final proof-leaf alignment
-    was solved: an egrind `LeCnstrProof.coreExpr` case reifies both sides with `toLinearExpr` and
-    bridges to the poly with `Int.Linear.le_norm_expr` / `not_le_norm_expr` (reflection lemmas whose
-    `lhs.denote ctx` is defeq to the raw `a`, so `h : a ≤ b` fits with **no** `ToInt` cast and **no**
-    grind pre-normalizer). `egrind_cutsat` now closes bound conflicts (`1 ≤ x, x ≤ 0 ⊢ False`),
-    transitive chains, and ordering goals (via `not_le_norm_expr` + `byContradiction`) over `Int`, all
-    `#print axioms`-clean (`[propext, Quot.sound]`), integrated into `egrind`, with soundness tests.
-    **All five theory solvers now run vendored-unchanged on the one shim and close goals.** Extending
-    cutsat to strict `<` (`propagateLt`, currently routed through the `ToInt` machinery — needs the
-    same `.coreExpr`-style path or an `a < b ↦ a+1 ≤ b` rewrite) and to equalities (`processNewEq`'s
-    `EqCnstr.core` — the same reflection bridge for `eq_norm_expr`) is a bounded follow-up of the
-    identical pattern; that unlocks cutsat's integer-unique goals like `2*x = 1 ⊢ False`.
+  - **Cutsat is COMPLETE on the shim — `≤`, `<`, `=`, ordering goals, and the integer-unique fragment,
+    all axiom-clean.** The proof-leaf alignment was solved with an egrind `LeCnstrProof.coreExpr` case
+    that reifies both sides with `toLinearExpr` and bridges to the poly via `Int.Linear.le_norm_expr` /
+    `not_le_norm_expr` (reflection lemmas whose `lhs.denote ctx` is defeq to the raw `a`, so `h : a ≤ b`
+    fits with **no** `ToInt` cast and **no** grind pre-normalizer). Three further pieces completed the
+    solver: (a) **equalities** — the driver internalizes the eq/diseq sides first (cutsat's
+    `processNewEq` gates on `isIntTerm = hasVar`, which grind's main loop satisfies), so `2*x = 1 ⊢
+    False` — an *integer-unique* refutation linarith-over-ℚ cannot do — closes via the divisibility
+    search; (b) **strict `<`** — a driver-side `a < b ↦ a+1 ≤ b` / `¬(a<b) ↦ b ≤ a` conversion
+    (`Int.add_one_le_of_lt`, `Int.not_lt`) routes it through the working `≤` path (cutsat's own
+    `propagateLt` needs `ToInt`, unwired for `Int`); (c) **wiring** `trySolveCutsat` into `egrindCore`.
+    `egrind_cutsat` and integrated `egrind` now close bound conflicts, chains, `<`/`=` refutations,
+    `2*x=1`, and ordering goals over `Int`, all `#print axioms`-clean, with soundness tests. **All five
+    theory solvers now run vendored-unchanged on the one shim and fully close goals — M3's solver
+    integration is complete.**
   - **(Historical, now resolved) Cutsat's search closed end-to-end before proof alignment.** Pointing
     egrind's `toPolyLe?` at `toLinearExpr` (which reifies `HSub`/`Neg`, vs `toPoly` which needs grind's
     add-normal form) makes cutsat *assert the constraints correctly, run the integer search, detect the
@@ -657,11 +660,10 @@ against egg-derived terms, i.e. the inverse-reification extension) beyond the so
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
 CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
-then **cutsat's `<`/`=` extension** (the `≤`-fragment closes goals axiom-clean; strict `<` and
-equalities need the same `.coreExpr`/reflection bridge applied to `Lt`/`EqCnstr`, unlocking
-integer-unique goals like `2*x = 1 ⊢ False`); performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
+performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
 test-suite port (M4). **All five theory solvers (Order, AC, CommRing, linarith, cutsat) now run
 vendored-unchanged on the one shim and close goals** — the "reuse grind's solvers" thesis is
-demonstrated across graph-, completion-, Gröbner-, Fourier–Motzkin-, and integer-LP engines, with no
-fundamental design change at any point (cutsat's `≤`-fragment closes axiom-clean; its `<`/`=`
-extension is a bounded follow-up of the same reflection pattern).
+demonstrated **fully** across graph-, completion-, Gröbner-, Fourier–Motzkin-, and integer-LP engines,
+with no fundamental design change at any point. **M3 (all grind theory solvers, reused unchanged on
+egg's core, closing goals with kernel-checked egg-oracle-free proofs) is complete**; M4 (performance,
+elab-time panic-safety, grind test-suite port) is the remaining plan work.
