@@ -86,7 +86,7 @@ process (or corrupts the heap mid-`dec`).
 **Acceptance:** a Lean test catches a Rust panic via `try … catch`, and an `Err`
 roundtrips as `Except.error` with the display string intact.
 
-## M3 — Marshalling breadth ✅ landed (1–5; stretch 6 pending)
+## M3 — Marshalling breadth ✅ landed
 
 > **As landed:** `Option`/`Vec`/`&str`/tuples (arity 2–4, right-nested `Prod`) are plain
 > trait impls in `marshal.rs`; compound Lean names come from `lean_name()`/`imports()`
@@ -94,8 +94,9 @@ roundtrips as `Except.error` with the display string intact.
 > `#[derive(FromLean)]` lives on the reflect side (`object::typed`): it generates a
 > checked reader that verifies the `#derive_repr_def` descriptor against the mirror's
 > compiled-in expectation before touching memory (mismatch = `Err`, not a garbage read),
-> plus a `marshal::FromLean` impl (enum inductives cross unboxed as `uintN`). The
-> `Display → ToString` stretch rides with M6 docs.
+> plus a `marshal::FromLean` impl (enum inductives cross unboxed as `uintN`). The `Display → ToString`
+> stretch landed with M6: a `to_string(&self) -> String` member (the conventional
+> export of a `Display` impl) becomes a `ToString` instance in the generated `.olean`.
 
 All trait impls on the M1 core, no macro changes:
 
@@ -150,7 +151,7 @@ PyO3's failure modes are almost uniformly an exception; lean.rs has two UB-shape
 2. **Typed eval.** `k.eval::<T>("name")` via the M1 trait, parity with PyO3's
    `.extract::<T>()`; `eval_string`/`eval_raw` remain as the escape hatch.
 
-## M6 — Build polish and docs ✅ landed (except the `ToString` stretch)
+## M6 — Build polish and docs ✅ landed
 
 > **As landed:** (1) incremental bindgen — the rendered source is snapshotted next to
 > each `.olean` (`<T>.olean.src`) and byte-identical schemas skip elaboration
@@ -160,8 +161,7 @@ PyO3's failure modes are almost uniformly an exception; lean.rs has two UB-shape
 > `apt install libgmp-dev`). (3) The Verso manual gained the conversion table and an
 > "Errors that don't abort" chapter; kernel/eval/reflect sections updated for
 > M2–M5; the rustdoc crate tour matches. (4) Randomized boundary roundtrip property
-> tests cover the M3 impls (scalars, strings, containers, nested tuples). The M3
-> `Display → ToString` stretch remains open.
+> tests cover the M3 impls (scalars, strings, containers, nested tuples).
 
 1. **Incremental bindgen.** Hash each type's rendered Lean source next to its `.olean`;
    unchanged schema → skip elaboration. Reuse one kernel across types in `generate_all`

@@ -107,6 +107,19 @@ impl HandleSchema {
                 name = m.lean_name,
             ));
         }
+        // The `__repr__` parity move: a `to_string (self : @& T) : String` member (the
+        // conventional export of a Rust `Display` impl) becomes the Lean `ToString`
+        // instance, so `toString h` and string interpolation work on the handle.
+        let has_to_string = self.members.iter().any(|m| {
+            m.lean_name == "to_string"
+                && m.takes_self
+                && m.params.is_empty()
+                && m.ret_lean == "String"
+                && !m.io
+        });
+        if has_to_string {
+            s.push_str(&format!("instance : ToString {ty} := ⟨{ty}.to_string⟩\n\n"));
+        }
         s
     }
 

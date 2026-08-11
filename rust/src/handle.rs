@@ -339,6 +339,18 @@ impl Stack {
     pub fn describe(&self, name: &str) -> String {
         format!("{name}: {:?}", self.items)
     }
+    /// `Stack.to_string (self : @& Stack) : String` — the conventional export of the
+    /// `Display` impl below; the generated `.olean` turns it into a `ToString Stack`
+    /// instance (the `__repr__` analogue), so `toString s` works in Lean.
+    pub fn to_string(&self) -> String {
+        format!("{self}") // via `Display` (the inherent name does not shadow `format!`)
+    }
+}
+
+impl std::fmt::Display for Stack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Stack{:?}", self.items)
+    }
 }
 
 /// A `RefCell`-backed handle with **effectful** (`IO`) methods: real interior mutation of

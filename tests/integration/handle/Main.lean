@@ -51,6 +51,8 @@ def main : IO Unit := do
   check "empty Stack top = none" ((Stack.empty ()).top == none)
   check "Stack.len_sum = (3, 42)" (s.len_sum == (3, 42))
   check "Stack.describe (a zero-copy &str param)" (s.describe "st" == "st: [10, 20, 12]")
+  -- The Rust `Display` impl surfaces as a Lean `ToString` instance (the `__repr__` move).
+  check "toString via the Rust Display impl" (toString s == "Stack[10, 20, 12]")
 
   -- A RefCell-backed object with effectful (IO) methods — real Rust-side mutation.
   let c := Counter.new 100
