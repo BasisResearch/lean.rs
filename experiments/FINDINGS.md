@@ -1073,3 +1073,35 @@ closed). Landed in this milestone so far, ordered by measured frequency:
 - **Performance holds through all of it**: the 48-goal paired benchmark reads egrind ≈ 0.10 s
   over the import floor vs grind ≈ 0.21 s after the full M5–M9 stack (normalization, bridge,
   splits, stored-pattern matching, truth propagation).
+
+### M9 continued — Bool/propositional breadth, ctor distinctness, Iff rules
+
+Corpus: **48 (M4) → 59 (M5–M8) → 64 → 66 → 69 PASS**, monotone (no losses), plus 33
+`#guard_msgs`-text-only failures (the plan's acceptance excludes those — they pin grind's
+*messages*, not reasoning) — effectively **102/341**. Landed in this slice:
+
+- **`Bool` truth propagation.** The `Bool` mirror of M8: connective collapse rules
+  (`Bool.false_and`, …), the eq-decomposition equations (`Bool.and_eq_true : ((a && b) = true)
+  = (a = true ∧ b = true)`, `not_eq_true'`, …), plus **downward `∧`-propagation**: egg's own
+  `search_pattern` finds `∧`-e-nodes (including ones that exist only in-graph, produced by the
+  decomposition rules), and any conjunction egg has proven `= True` yields its components as
+  facts (`of_eq_true` + `And.left/right`) — whose equality parts land as ground rewrites, so
+  congruence sees them. Two mechanism findings: the *equality hypotheses' prop terms* must be
+  seeded as graph nodes (`(a && b) = c` never existed as a term before — sides only), and
+  egg's substitution fields come in sorted-`Var` order, so reassembling `And A B` must key by
+  variable *name* or the children swap and miss the node.
+- **Constructor distinctness.** `noConfusion`-backed disequalities between differently-headed
+  constructor terms in the goal/context (`true ≠ false`, `[] ≠ x :: xs`) — the refutation
+  shape when hypotheses/derived facts merge them. grind gets this from `reduceCtorEqCheap` and
+  its propagators; egrind pairs known constructor terms per inductive (capped) with real
+  proofs. This became *necessary* the moment the normalizer rewrote `¬(a = true)` to
+  `a = false` — refutation had to happen at the `Bool`-value level.
+- **`↔`-stated lemmas as egg rules.** `reifyEqType` accepts `Iff` conclusions and
+  reconstruction converts via `propext` — one small pair of edits that opens the very large
+  `↔`-stated simp/grind lemma space to the egg path.
+- **Egg-backed premise discharge.** `dischargePrem` can now ask the e-graph itself: a premise
+  equality that holds only in-graph (`(a && b) = true` through `a && b ~ c ~ true`) discharges
+  with a reconstructed, kernel-checked proof — grind's "facts live in the e-graph" property.
+- **Cost.** The per-round rule refresh re-scanned the ~10K-theorem DB once *per known term*;
+  a single scan over the union of heads cut a 39-goal `Bool` file from 60 s+ (timeout) to
+  ~12 s. Benchmark stays at grind parity (~0.10 s over floor for both).
