@@ -251,9 +251,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if let some (nctx, nprocs) := p.norm? then
     let images ← goal.withContext do
       let natTy := mkConst ``Nat
-      let hasBad (e : Expr) : Bool :=   -- truncated Nat ops: the homomorphism doesn't lift them
-        Option.isSome <| e.find? fun s =>
-          s.isAppOf ``HSub.hSub || s.isAppOf ``HDiv.hDiv || s.isAppOf ``HMod.hMod
+      let hasBad (e : Expr) : Bool :=   -- truncated `Nat` subtraction: the homomorphism
+        Option.isSome <| e.find? (·.isAppOf ``HSub.hSub)   -- doesn't lift it (`/`/`%` do lift)
       let mkIff (lem : Name) (pf : Expr) (ty : Expr) : MetaM (Option Expr) := do
         let iff ← mkConstWithFreshMVarLevels lem
         let (args, _, iffTy) ← forallMetaTelescope (← inferType iff)
@@ -307,6 +306,68 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       let mut goal := goal
       for (img, ity) in images do
         goal ← goal.assert `hint ity img
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
+  -- 2a″ (M9). **Div/mod elimination**: every `Int`-typed `t % k` / `t / k` with a positive
+  -- literal divisor in a hypothesis gets its defining constraints asserted —
+  -- `t % k + k * (t / k) = t`, `0 ≤ t % k`, `t % k < k` — the omega encoding. The integer
+  -- solvers then treat `%`/`/` as constrained atoms (grind's cutsat internalizes them the
+  -- same way). New-fact gating terminates the recursion as usual.
+  do
+    let dm ← goal.withContext do
+      let posLit? (e : Expr) : Option Nat := match e.getAppFnArgs with
+        | (``OfNat.ofNat, #[_, n, _]) => n.rawNatLit?.bind fun n => if n > 0 then some n else none
+        | _ => none
+      let mut tys : Array Expr := #[]
+      let mut sites : Array (Expr × Expr) := #[]   -- (t, k) with k a positive literal
+      let mut seenSites : Std.HashSet Expr := {}
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        tys := tys.push ty
+        for sub in collectSubterms #[ty] do
+          let args := sub.getAppArgs
+          if (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``HDiv.hDiv 6) &&
+              !seenSites.contains sub then
+            seenSites := seenSites.insert sub
+            let t := args[4]!
+            let k := args[5]!
+            if (← inferType t).isConstOf ``Int && (posLit? k).isSome then
+              sites := sites.push (t, k)
+      let mut fresh : Array (Expr × Expr) := #[]
+      for (t, k) in sites do
+        let facts? ← try
+          let pf1 ← mkAppM ``Int.emod_add_ediv #[t, k]
+          let hkNe ← mkDecideProof (← mkAppM ``Ne #[k, mkIntLit 0])
+          let pf2 ← mkAppM ``Int.emod_nonneg #[t, hkNe]
+          let hkPos ← mkDecideProof (← mkAppM ``LT.lt #[mkIntLit 0, k])
+          let pf3 ← mkAppM ``Int.emod_lt_of_pos #[t, hkPos]
+          pure (some #[pf1, pf2, pf3])
+        catch _ => pure none
+        let some facts := facts? | continue
+        for pf in facts do
+          let mut pf := pf
+          let mut fty ← inferType pf
+          -- Normalize like the M6 pass will, so the presence check matches the *asserted*
+          -- (normalized) forms — a raw-form check would re-assert every recursion, looping.
+          if let some (nctx', nprocs') := p.norm? then
+            unless fty.isAppOfArity ``LE.le 4 || fty.isAppOfArity ``LT.lt 4 do
+              let (r, _) ← Meta.simp fty nctx' nprocs'
+              if let some rp := r.proof? then
+                if r.expr != fty then
+                  pf ← mkAppM ``Eq.mp #[rp, pf]
+                  fty := r.expr
+          if fty.isConstOf ``True then continue
+          unless tys.contains fty || (fresh.map (·.2)).contains fty do
+            fresh := fresh.push (pf, fty)
+      pure fresh
+    if dm.size > 0 then
+      trace[Egrind] "asserting {dm.size} div/mod defining fact(s): {dm.map (·.2)}"
+      let mut goal := goal
+      for (pf, fty) in dm do
+        goal ← goal.assert `hdm fty pf
         let (_, g) ← goal.intro1P
         goal := g
       egrindCore goal p splits resolved

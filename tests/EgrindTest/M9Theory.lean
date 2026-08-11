@@ -33,6 +33,22 @@ theorem m9_nat_sub (a b : Nat) (ha : 1 ≤ a) : (a - 1 + 1) * b = a * b := by
 theorem m9_fin_bound (n : Nat) (i : Fin n) (h : n ≤ i.val) : False := by
   egrind
 
+/-! ## Structure projections through in-graph rewrites (`Prod.fst_swap` + proj-of-ctor) -/
+
+theorem m9_prod_fst_swap (p : Nat × Bool) : (Prod.swap p).1 = p.2 := by
+  egrind
+
+theorem m9_prod_snd_swap (p : Nat × Bool) : (Prod.swap p).2 = p.1 := by
+  egrind
+
+/-! ## Div/mod via the omega-style defining constraints -/
+
+theorem m9_mod_conflict (x : Int) (h : x % 2 = 1) (h2 : x = 4) : False := by
+  egrind
+
+theorem m9_mod_parity (n : Int) (h : n % 2 = 0) (h2 : n % 2 = 1) : False := by
+  egrind
+
 /-! ## Axiom cleanliness -/
 
 /-- info: 'm9_nat_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/

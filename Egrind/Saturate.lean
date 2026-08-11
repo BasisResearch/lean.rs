@@ -704,6 +704,60 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas knownHeads)
       ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
+  -- M9: **projection-of-constructor** rules for the structures the goal/hypotheses use, at
+  -- their *observed* universe instantiations — `S.f (S.mk …) ⇝ …`, proved by a closed `rfl`
+  -- term carried on the hypRules/hypProofs path. (No new declarations: the async elaborator
+  -- seals the environment against `addDecl` from inside a tactic, so the naive
+  -- synthesize-a-theorem route works interpreted but silently fails under `lake build`.)
+  -- These reduce a constructor produced by an *in-graph* rewrite under its projections —
+  -- simp can reduce a visible `(⟨a,b⟩).1`, but not one that exists only inside an e-class.
+  let mut seenStructs : Std.HashSet Expr := {}
+  let mut pri := 0
+  let env ← getEnv
+  for sub in known do
+    let .const n lvls := sub.getAppFn | continue
+    let sInfo? : Option Name :=
+      if let some pinfo := env.getProjectionFnInfo? n then
+        match env.find? pinfo.ctorName with
+        | some (.ctorInfo ci) => some ci.induct
+        | _ => none
+      else match env.find? n with
+        | some (.ctorInfo ci) => if isStructure env ci.induct then some ci.induct else none
+        | _ => none
+    let some sName := sInfo? | continue
+    let key := mkConst sName lvls
+    if seenStructs.contains key then continue
+    seenStructs := seenStructs.insert key
+    let some (.inductInfo info) := env.find? sName | continue
+    if info.isRec then continue
+    let ctor := getStructureCtor env sName
+    let ctorInfo ← getConstInfo ctor.name
+    unless ctorInfo.levelParams.length == lvls.length do continue
+    let ctorType := ctorInfo.type.instantiateLevelParams ctorInfo.levelParams lvls
+    let fields := getStructureFields env sName
+    let pairs ← try
+      forallTelescope ctorType fun xs _ => do
+        let inst := mkAppN (mkConst ctor.name lvls) xs
+        let params := xs[0:info.numParams].toArray
+        let mut pairs : Array (Expr × Expr) := #[]
+        for i in [0:fields.size] do
+          let some projFn := getProjFnForField? env sName fields[i]! | continue
+          if info.numParams + i < xs.size then
+            let lhs := mkAppN (mkConst projFn lvls) (params.push inst)
+            let rhs := xs[info.numParams + i]!
+            let ty ← mkForallFVars xs (← mkEq lhs rhs)
+            let pf ← mkLambdaFVars xs (← mkEqRefl lhs)
+            pairs := pairs.push (ty, pf)
+        pure pairs
+    catch _ => pure #[]
+    for (ty, pf) in pairs do
+      let nm := s!"projrule{pri}"
+      let (rule?, rstate') ← reifyEqType nm ty rstate
+      rstate := rstate'
+      if let some r := rule? then
+        hypRules := hypRules.push r
+        hypProofs := hypProofs.insert nm pf
+        pri := pri + 1
   -- DB theorems for **stored-pattern** matching (M7b), activated grind-style: every pattern
   -- symbol occurs among the goal/hypothesis application heads. Suppressed under `only`.
   let stored ← if onlyLocal then pure #[] else
