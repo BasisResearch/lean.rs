@@ -577,12 +577,21 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     `isMulInst`), rather than splitting them into `±x + const`. So cutsat's non-closure is a **cascade**
     of shim-fidelity gaps, each deeper than the last: (1) ineq pre-normalization [fixed via
     `normOrdFact`], (2) `@[extern]`/`@[export]` C-symbol clashes [fixed via renaming], (3) hash-consed
-    variable identity [driver `ShareCommon` pass added], and (4) reify instance-recognition in `toPoly`
-    [outstanding — needs the `ptrEq`/structural-instance treatment applied through cutsat's reifier, as
-    was done for CommRing/linarith]. **Still no architectural fork** (the shim's `closeGoal`/state are
-    wired; the other four solvers close through them), but cutsat demands materially more shim fidelity
-    than the others — real hash-consing and structural instance handling carried all the way through
-    its reifier and search — so it is a focused, multi-step follow-up rather than a one-line fix.
+    variable identity [driver `ShareCommon` pass added], and (4) cutsat's `toPoly` expects
+    **add-normalized** input. `isInstHSubInt` is actually *structural* (it works); the real issue is
+    that `toPoly` splits `HAdd`/`HMul`/numerals but treats `HSub` (`1 - x`, `x - 0`) as an **opaque
+    variable** — grind's `Simp.Arith.Int` normalizer rewrites `a - b` into `a + (-b)`/canonical
+    `Int.Linear` form *before* the solver sees it, and egrind stubs that normalizer (`preprocess :=
+    identity`). So the deepest cutsat dependency is grind's **normalization pipeline** itself, which
+    the self-normalizing solvers (CommRing/linarith reify both sides and subtract in their own poly
+    algebra) never needed. The fix: either wire grind's real `Simp.Arith.Int` normalizer into the
+    shim's `preprocess` (it *is* importable — cutsat's `Search` already imports
+    `Lean.Meta.Tactic.Simp.Arith.Int.Simp`), or have the driver emit add-normal `Int.Linear` form.
+    **Still no architectural fork** (the shim's `closeGoal`/state are wired; the other four solvers
+    close through them), but cutsat demands materially more shim fidelity than the others — real
+    hash-consing *and* grind's arithmetic normalization carried through to its reifier — so it is a
+    focused, multi-step follow-up rather than a one-line fix. The full cascade (all four layers, three
+    fixed) is the reusable finding.
   - **Earlier layer, also fixed: cutsat's Int-direct path assumes grind's ineq
     pre-normalization.** With everything building, the driver feeds facts and runs `check` but goals
     don't yet close. The exact reason: cutsat's `toPolyLe?` (the `Int`-direct `propagateIntLe` path)
