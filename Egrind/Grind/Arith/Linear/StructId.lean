@@ -1,9 +1,10 @@
 /-
 Vendored from Lean toolchain v4.29.1: Lean/Meta/Tactic/Grind/Arith/Linear/StructId.lean
 Copyright (c) 2025 Amazon.com, Inc. All Rights Reserved. Apache 2.0. Authors: Leonardo de Moura.
-egrind M3 vendoring (linarith). vendored; namespace -> Egrind.Grind.Arith.Linear; traces -> pure (); clashing methods renamed; shim core hooks.
+egrind M3 vendoring (linarith). linarith StructId; imports real cutsat ToInt for isSupportedType.
 -/
 import Egrind.Grind.OrderInsts
+import Egrind.Grind.Arith.Cutsat.ToInt
 import Egrind.Grind.Arith.CommRing.RingId
 import Egrind.Grind.Arith.Linear.Var
 import Egrind.Grind.Arith.Insts

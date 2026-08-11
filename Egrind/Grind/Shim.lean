@@ -225,9 +225,12 @@ structure Config where
   exp : Nat := 256
   /-- Is the linear-arithmetic (linarith) solver enabled? Enabled: linarith's `StructId` gates on it. -/
   linarith : Bool := true
-  /-- Is the linear-integer-arithmetic (cutsat/`lia`) solver enabled? egrind's linarith slice leaves
-  this `false` so linarith's structure detection does not defer integer types to cutsat. -/
+  /-- Is the linear-integer-arithmetic (cutsat/`lia`) solver enabled? The cutsat driver reads it; the
+  linarith slice reads it too and leaves it `false` there so linarith does not defer to cutsat. -/
   lia : Bool := false
+  /-- Accept rational models in cutsat's search (grind's `qlia`). egrind's cutsat driver leaves this
+  `false` (integer models only). -/
+  qlia : Bool := false
 
 def getConfig : GoalM Config :=
   return {}
@@ -345,16 +348,4 @@ def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Exp
 
 end Egrind.Grind
 
-/-! ## Cutsat stub
-
-linarith's structure detection (`StructId`) asks `Cutsat.isSupportedType` whether an integer-like
-type should be routed to the cutsat (`lia`) solver instead of linarith. egrind's linarith slice does
-not wire cutsat, so this returns `false` — linarith handles every detected ordered structure. (When
-the cutsat solver is vendored, its `ToInt` defines the real `isSupportedType`, superseding this.) -/
-namespace Egrind.Grind.Arith.Cutsat
-open Lean Egrind.Grind
-
-def isSupportedType (_type : Expr) : GoalM Bool := return false
-
-end Egrind.Grind.Arith.Cutsat
 
