@@ -168,7 +168,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     e.isAppOf ``HAdd.hAdd || e.isAppOf ``HSub.hSub || e.isAppOf ``HMul.hMul ||
     e.isAppOf ``HDiv.hDiv || e.isAppOf ``HMod.hMod || e.isAppOf ``HPow.hPow ||
     e.isAppOf ``Neg.neg || e.isAppOf ``OfNat.ofNat || e.isAppOf ``Nat.cast ||
-    e.isAppOf ``Int.ofNat || e.isRawNatLit
+    e.isAppOf ``NatCast.natCast || e.isAppOf ``IntCast.intCast ||
+    e.isAppOf ``Int.cast || e.isAppOf ``Int.ofNat || e.isRawNatLit
   let keepShape : Expr → Bool := fun ty =>
     isOrderShaped ty ||
     (match ty.eq? with

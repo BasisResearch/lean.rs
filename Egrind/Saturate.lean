@@ -85,9 +85,13 @@ require every non-`Prop` pattern variable to be assigned — synthesizing **clas
 (`Decidable`, `Inhabited`, arithmetic classes, …) for those left free, as grind's theorem
 instantiation does. `false` if any premise can't be discharged or a pattern variable stays free
 (the instance would be too general). -/
-def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr))
-    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM Bool := do
+def dischargeAll' (mvars : Array Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
+    MetaM (Option (Array Expr)) := do
   -- Pass 1: discharge premises; matching a premise against a fact binds its pattern variables.
+  -- Premises that cannot be discharged are *collected* (the caller may assert a partial
+  -- instance, M10) rather than failing outright.
+  let mut remaining : Array Expr := #[]
   for mv in mvars do
     let mid := mv.mvarId!
     if ← mid.isAssigned then continue
@@ -95,7 +99,7 @@ def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr))
     if ← isProp ty then
       match ← dischargePrem ty derived eqProver? with
       | some p => mid.assign p
-      | none   => return false
+      | none   => remaining := remaining.push mv
   -- Pass 2: every non-`Prop` pattern variable must now be pinned down (classes by synthesis).
   for mv in mvars do
     let mid := mv.mvarId!
@@ -105,9 +109,16 @@ def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr))
         if (← isClass? ty).isSome then
           match ← trySynthInstance ty with
           | .some inst => mid.assign inst
-          | _ => return false
-        else return false
-  return true
+          | _ => return none
+        else return none
+  return some remaining
+
+@[inherit_doc dischargeAll']
+def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM Bool := do
+  match ← dischargeAll' mvars derived eqProver? with
+  | some remaining => return remaining.isEmpty
+  | none => return false
 
 /-- An E-match source: a proof term and its (∀/→-structured) type. Either a DB theorem
 (`pf` a constant) or a **local hypothesis** (`pf` an fvar) — M7(a): `h : ∀ x, x ∈ s → P x`
@@ -259,19 +270,42 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
   if mvars.size < thm.numParams then return #[]
   let pats ← thm.patterns.mapM (openPattern mvars thm.numParams)
   let emit : MetaM (Option MatchInst) := do
-    unless ← dischargeAll mvars derived eqProver? do return none
-    let pf := mkAppN proof mvars
-    match body.eq? with
-    | some (_, l, r) =>
-      return some { lhs := ← instantiateMVars l, rhs := (← instantiateMVars r).headBeta,
-                    eqProof := ← instantiateMVars pf }
-    | none =>
-      let body ← instantiateMVars body
-      if body.heq?.isSome then return none
-      unless ← isProp body do return none
-      let pf ← instantiateMVars pf
-      return some { lhs := body, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
-                    fact? := some (body, pf) }
+    let some remaining ← dischargeAll' mvars derived eqProver? | return none
+    if remaining.isEmpty then
+      let pf := mkAppN proof mvars
+      match body.eq? with
+      | some (_, l, r) =>
+        return some { lhs := ← instantiateMVars l, rhs := (← instantiateMVars r).headBeta,
+                      eqProof := ← instantiateMVars pf }
+      | none =>
+        let body ← instantiateMVars body
+        if body.heq?.isSome then return none
+        unless ← isProp body do return none
+        let pf ← instantiateMVars pf
+        return some { lhs := body, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                      fact? := some (body, pf) }
+    -- **Partial instance** (M10): grind asserts a not-fully-discharged instance as the
+    -- implication `H₁' → … → concl` and lets propagation/splitting finish it. Abstract the
+    -- undischarged premise metavariables into lambda binders (assign each to a fresh local),
+    -- and seed the implication as a `= True` fact — the M8 machinery and `splitImp` take over.
+    else if remaining.size ≤ 2 then
+      let tys ← remaining.mapM fun mv => do instantiateMVars (← inferType mv)
+      if tys.any (·.hasExprMVar) then return none   -- premise depends on an unbound pattern var
+      let decls : Array (Name × (Array Expr → MetaM Expr)) :=
+        tys.map fun ty => (`hprem, fun _ => pure ty)
+      withLocalDeclsD decls fun fvars => do
+        for mv in remaining, fv in fvars do
+          mv.mvarId!.assign fv
+        let pf ← instantiateMVars (mkAppN proof mvars)
+        let body ← instantiateMVars body
+        if body.heq?.isSome || body.eq?.isSome then return none
+        unless ← isProp body do return none
+        let lam ← mkLambdaFVars fvars pf
+        let implTy ← mkForallFVars fvars body
+        if implTy.hasExprMVar then return none
+        return some { lhs := implTy, rhs := mkConst ``True, eqProof := ← mkEqTrue lam,
+                      fact? := some (implTy, lam) }
+    else return none
   let rec search (ps : List Expr) : MetaM (Array MatchInst) := do
     match ps with
     | [] => return match ← emit with | some i => #[i] | none => #[]
