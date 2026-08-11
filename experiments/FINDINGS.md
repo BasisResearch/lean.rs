@@ -570,9 +570,19 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     fix is a real (but bounded) shim enhancement: make `shareCommon`/`canon` perform actual
     hash-consing via a persistent `Lean.ShareCommon` state carried in the shim `Goal` (this is exactly
     what grind's `shareCommon` does), so equal terms across hypotheses share a canonical pointer and
-    `varMap` unifies them. **Still no design fork** — the shim already *has* a `canon`/`shareCommon`
-    seam (used as identity); this upgrades it to grind's real behavior. This is the single remaining
-    blocker; with it, cutsat should close (constraints already assert onto the shim state correctly).
+    `varMap` unifies them. A driver-side persistent `ShareCommon` pass (`canonCutsatFacts`) is now in
+    place — but the diagnostic still shows `vars=2` with **both** bounds in `uppers`, which reveals a
+    *further* layer: `toPoly` treats `1-x` and `x-0` as **opaque variables** (its `isSub?`/`isInstHSubInt`
+    reification-instance recognition fails under identity canon — the same class as CommRing's
+    `isMulInst`), rather than splitting them into `±x + const`. So cutsat's non-closure is a **cascade**
+    of shim-fidelity gaps, each deeper than the last: (1) ineq pre-normalization [fixed via
+    `normOrdFact`], (2) `@[extern]`/`@[export]` C-symbol clashes [fixed via renaming], (3) hash-consed
+    variable identity [driver `ShareCommon` pass added], and (4) reify instance-recognition in `toPoly`
+    [outstanding — needs the `ptrEq`/structural-instance treatment applied through cutsat's reifier, as
+    was done for CommRing/linarith]. **Still no architectural fork** (the shim's `closeGoal`/state are
+    wired; the other four solvers close through them), but cutsat demands materially more shim fidelity
+    than the others — real hash-consing and structural instance handling carried all the way through
+    its reifier and search — so it is a focused, multi-step follow-up rather than a one-line fix.
   - **Earlier layer, also fixed: cutsat's Int-direct path assumes grind's ineq
     pre-normalization.** With everything building, the driver feeds facts and runs `check` but goals
     don't yet close. The exact reason: cutsat's `toPolyLe?` (the `Int`-direct `propagateIntLe` path)

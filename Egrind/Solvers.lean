@@ -556,10 +556,34 @@ def normOrdFact (o : OrdFact) : MetaM OrdFact := do
       mkLambdaFVars #[hn] (mkApp o.h back)
   return { e := e', eqTrue := o.eqTrue, h := h' }
 
+/-- Hash-cons the fed fact **terms** through one persistent `ShareCommon` pass, so a variable that
+occurs in several hypotheses (e.g. `x` in both `1 ≤ x` and `x ≤ 0`) becomes a single canonical
+`Expr` **pointer**. cutsat's `mkVar` keys `varMap` on pointer identity (relying on grind's
+`shareCommon`, which egrind's identity `canon` omits) and does *not* canonicalize itself — so without
+this, the same logical variable from different hypotheses would get distinct cutsat vars and the
+search would miss the conflict. Proofs are left as-is: a shared term is *structurally equal* to the
+original, so a proof of `a ⋈ b` still checks against the canonicalized `a ⋈ b` (defeq). -/
+def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp) :
+    Array OrdFact × Array ACHyp × Array ACHyp := Id.run do
+  let sc (e : Expr) : Lean.ShareCommon.PShareCommonM Expr :=
+    Lean.ShareCommon.PShareCommonT.withShareCommon e
+  let go : Lean.ShareCommon.PShareCommonM (Array OrdFact × Array ACHyp × Array ACHyp) := do
+    let ords ← ords.mapM fun (o : OrdFact) => do
+      return { o with e := (← sc o.e) }
+    let eqs ← eqs.mapM fun (c : ACHyp) => do
+      let a ← sc c.a; let b ← sc c.b
+      return { c with a, b }
+    let diseqs ← diseqs.mapM fun (c : ACHyp) => do
+      let a ← sc c.a; let b ← sc c.b
+      return { c with a, b }
+    return (ords, eqs, diseqs)
+  go.run
+
 /-- Run grind's vendored cutsat search in `GoalM`: feed ordering facts (`propagateLe`/`propagateLt`),
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
-def runCutsatSolver (ords0 : Array OrdFact) (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM (Option Expr) := do
+  let (ords0, eqs, diseqs) := canonCutsatFacts ords1 eqs1 diseqs1
   let ords ← ords0.mapM fun o => normOrdFact o
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
