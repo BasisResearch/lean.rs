@@ -877,12 +877,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     eg.add sp
     eg.assert nm sp (if isNeg then sFalse else sTrue)
     hypProofs := hypProofs.insert nm pfEq
-  if let some (_, _, sl, sr) := goalEq? then eg.add sl; eg.add sr
-  if let some (_, sprop) := goalProp? then eg.add sprop
-  for (nm, _, _, pf, sa, sb) in hypInfos do
-    eg.add sa; eg.add sb; eg.assert nm sa sb
-    hypProofs := hypProofs.insert nm pf
-  for (_, _, _, sa, sb) in neqs do eg.add sa; eg.add sb
   -- Initial E-match search space and candidate theorems. Propositional hypotheses are part of
   -- it (grind internalizes every fact): stored-pattern matching (M7b) finds its triggers among
   -- them — `Rel b c` in the context must be matchable, not just the goal's own subterms.
@@ -891,6 +885,46 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   for (a, b, _, _, _) in neqs do searchSpace := (searchSpace.push a).push b
   for (ty, _) in ← propHyps do searchSpace := searchSpace.push ty
   let known := collectSubterms searchSpace
+  -- M10: **instance-projection unfolding** — a term headed by a *class* projection
+  -- (`NatCast.natCast (instNatCast …) n`) is definitionally its whnf; when that whnf is
+  -- constructor-headed (an instance literal reduced away, `⟨n, 0⟩`), assert the rfl-backed
+  -- equality so egg sees through the instance (grind's canonicalizer equivalence). Operator
+  -- applications (`HAdd.hAdd …`) whnf to non-constructor heads and stay untouched — the rule
+  -- set speaks their surface symbols.
+  let mut unfoldFacts : Array (Expr × Expr) := #[]
+  do
+    let env ← getEnv
+    for sub in known do
+      if let .const h _ := sub.getAppFn then
+        if let some pinfo := env.getProjectionFnInfo? h then
+          if pinfo.fromClass then
+            let w ← try whnf sub catch _ => pure sub
+            if w != sub then
+              let ctorHeaded := match w.getAppFn with
+                | .const n _ => match env.find? n with
+                  | some (.ctorInfo _) => true
+                  | _ => false
+                | _ => w.isRawNatLit
+              if ctorHeaded then
+                unfoldFacts := unfoldFacts.push (sub, w)
+  let mut ufi := 0
+  let mut extraKnown : Array Expr := #[]
+  for (sub, w) in unfoldFacts do
+    let nm := s!"unfold{ufi}"
+    ufi := ufi + 1
+    let (ssub, rstate') ← ReifyM.run (Egrind.reify sub) rstate
+    let (sw, rstate'') ← ReifyM.run (Egrind.reify w) rstate'
+    rstate := rstate''
+    eg.add ssub; eg.add sw; eg.assert nm ssub sw
+    hypProofs := hypProofs.insert nm
+      (← mkExpectedTypeHint (← mkEqRefl sub) (← mkEq sub w))
+    extraKnown := extraKnown.push w
+  if let some (_, _, sl, sr) := goalEq? then eg.add sl; eg.add sr
+  if let some (_, sprop) := goalProp? then eg.add sprop
+  for (nm, _, _, pf, sa, sb) in hypInfos do
+    eg.add sa; eg.add sb; eg.assert nm sa sb
+    hypProofs := hypProofs.insert nm pf
+  for (_, _, _, sa, sb) in neqs do eg.add sa; eg.add sb
   -- `match` applications contribute their congruence equations (grind's `addMatchEqns`):
   -- conditional lemmas whose `discr = pattern` premises a split branch's equalities discharge,
   -- reducing the `match` to the selected alternative (M5).
@@ -968,6 +1002,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     (·.filter fun t => match t.origin with
         | .decl d => !erased.contains d
         | _ => true) <$> gatherStoredThms knownHeads
+  let known := known ++ collectSubterms extraKnown
   let st : Loop := {
     eg, rstate, hypProofs, known, stored, maxInstances,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
