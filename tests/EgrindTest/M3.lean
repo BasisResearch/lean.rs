@@ -51,3 +51,15 @@ theorem m3_trans_via_egrind (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ 
   egrind
 
 #print axioms m3_via_egrind
+
+/-! ## Soundness: satisfiable goals fail cleanly (the solver closes only real cycles). -/
+
+/-- error: egrind_order: the Order solver derived no contradiction -/
+#guard_msgs in
+example (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : False := by
+  egrind_order
+
+/-- error: egrind_order: the Order solver derived no contradiction -/
+#guard_msgs in
+example (a b c : Int) (h1 : a ≤ b) : a ≤ c := by
+  egrind_order
