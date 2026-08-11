@@ -70,6 +70,32 @@ def gatherGrindEqLemmas (goal : Expr) : MetaM (List Name) := do
             seen := seen.insert d
   return out.toList
 
+/-- Goal-relevant `@[grind]` theorems the **egg-rewrite** path *can't* take — i.e. conditional
+equations (`H → l = r`) and forward rules (`→`) — to be E-matched in Lean by the saturation loop
+(`Egrind.Saturate`). A theorem qualifies when its kind is equational or forward, it shares an
+application head with the goal, and it does **not** reify to a plain unconditional rewrite
+(`reifyLemma = none`, i.e. it has a premise or a non-equational conclusion). -/
+def gatherGrindMatchLemmas (goalSyms : NameSet) : MetaM (List Name) := do
+  let thms ← allEMatchTheorems
+  let mut out : Array Name := #[]
+  let mut seen : NameSet := {}
+  for (origin, thm) in thms do
+    -- Equational, forward, or grind's `default`/`user` pattern kinds — the `reifyLemma = none`
+    -- gate below keeps only those the egg-rewrite path can't take (a premise or non-eq
+    -- conclusion). `default` is what a bare `@[grind]` on an implication registers as.
+    let relevantKind := match thm.kind with
+      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd | .fwd | .default _ | .user => true
+      | _ => false
+    if relevantKind then
+      if let .decl d := origin then
+        unless seen.contains d do
+          let patSyms := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
+          if patSyms.any (goalSyms.contains ·) then
+            if (← reifyLemma d).isNone then
+              out := out.push d
+              seen := seen.insert d
+  return out.toList
+
 /-- Build an egg `RuleSet` by reifying each lemma, skipping those that don't fit egg's
 static-rewrite model. -/
 def buildRuleSet (lemmas : List Name) : MetaM RuleSet := do
@@ -89,10 +115,10 @@ structure LocalFacts where
   /-- `(a, b, proof : a ≠ b)` — a contradiction if egg makes `a` and `b` equal. -/
   neqs : Array (Expr × Expr × Expr) := #[]
 
-/-- Conditional equational theorems: `∀ xs, H → lhs = rhs`, whose side condition `H` egg cannot
-discharge, so we instantiate them **in Lean** (one round of E-matching against the goal's
-subterms) and inject the resulting ground equation as a fact. A small built-in set for now;
-`@[grind]` conditional theorems join here once their triggers are read. -/
+/-- Built-in conditional equational theorems `∀ xs, H → lhs = rhs`, whose side condition `H` egg
+cannot discharge. The saturation loop (`Egrind.Saturate`) E-matches these in Lean each round,
+discharging `H` and injecting the ground equation as a fact; goal-relevant `@[grind]` conditional
+and forward theorems join them via `gatherGrindMatchLemmas`. -/
 def conditionalLemmas : List Name :=
   [``Nat.mul_div_cancel, ``Nat.mul_div_cancel_left, ``Nat.div_mul_cancel]
 
@@ -114,47 +140,6 @@ partial def collectSubterms (es : Array Expr) : Array Expr := Id.run do
     let (acc', seen') := go e acc seen
     acc := acc'; seen := seen'
   return acc
-
-/-- Try to prove the side condition `ty`: an available hypothesis, or a decidable truth. -/
-def dischargeCond (ty : Expr) : MetaM (Option Expr) := do
-  for ldecl in (← getLCtx) do
-    if ldecl.isImplementationDetail then continue
-    if ← isDefEq ldecl.type ty then return some ldecl.toExpr
-  try return some (← mkDecideProof ty) catch _ => return none
-
-/-- One round of E-matching the conditional lemmas against `subterms`: on a match with a
-dischargeable side condition, produce a ground equational fact `(ruleName, lhs, rhs, proof)`. -/
-def gatherConditionalInstances (subterms : Array Expr) :
-    MetaM (Array (String × Expr × Expr × Expr)) := do
-  let mut out : Array (String × Expr × Expr × Expr) := #[]
-  let mut seen : Std.HashSet Expr := {}
-  let mut i := 0
-  for thm in conditionalLemmas do
-    for sub in subterms do
-      if !sub.isApp then continue
-      let thmC ← mkConstWithFreshMVarLevels thm
-      let (mvars, _, body) ← forallMetaTelescope (← inferType thmC)
-      let some (_, lhsPat, rhsPat) := body.eq? | continue
-      if !(← isDefEq lhsPat sub) then continue
-      -- Discharge any remaining (Prop) binders; a leftover non-Prop mvar means too-general.
-      let mut ok := true
-      for mv in mvars do
-        if ← mv.mvarId!.isAssigned then continue
-        let mvTy ← inferType mv
-        if ← Meta.isProp mvTy then
-          match ← dischargeCond (← instantiateMVars mvTy) with
-          | some p => mv.mvarId!.assign p
-          | none   => ok := false
-        else ok := false
-        unless ok do break
-      unless ok do continue
-      let lhsInst ← instantiateMVars lhsPat
-      let rhsInst ← instantiateMVars rhsPat
-      if seen.contains lhsInst then continue
-      seen := seen.insert lhsInst
-      out := out.push (s!"inst{i}", lhsInst, rhsInst, ← instantiateMVars (mkAppN thmC mvars))
-      i := i + 1
-  return out
 
 /-- Collect equality and disequality hypotheses from the local context. -/
 def gatherLocalFacts : MetaM LocalFacts := do

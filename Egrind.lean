@@ -3,5 +3,6 @@
 import Egrind.Reify
 import Egrind.Reconstruct
 import Egrind.Rules
+import Egrind.Saturate
 import Egrind.Tactic
 import Egrind.Db

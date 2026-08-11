@@ -10,7 +10,9 @@
 //! congruence-addressed, kernel-checked rewrite at the site and compose the chain with
 //! `Eq.trans` — the soundness path FINDINGS/E3 anticipated.
 
-use egg::{Pattern, Rewrite, Runner, SymbolLang};
+use std::cell::RefCell;
+
+use egg::{EGraph as EggEGraph, Explanation, Pattern, Rewrite, Runner, SymbolLang};
 
 use crate::egg_demo::{arith_rules, Sexp};
 
@@ -112,6 +114,20 @@ fn find_site(ft: &egg::FlatTerm<SymbolLang>) -> Option<(Vec<usize>, String, bool
     go(ft, &mut path)
 }
 
+/// Turn egg's `Explanation` into our structured `Step` chain: one entry per flat step, each
+/// carrying the full term, the rule that rewrote the previous step, its direction, and the path
+/// to the rewrite site. Shared by the one-shot `prove_with_rules` and the incremental `EGraph`.
+fn steps_of_explanation(expl: &mut Explanation<SymbolLang>) -> Vec<Step> {
+    expl.make_flat_explanation()
+        .iter()
+        .map(|ft| {
+            let (path, rule, forward) =
+                find_site(ft).unwrap_or_else(|| (Vec::new(), String::new(), true));
+            Step { term: flat_to_sexp(ft), rule, forward, path }
+        })
+        .collect()
+}
+
 /// Add both sides to one e-graph, saturate with `rules`, and extract egg's structured
 /// explanation of why they are equal (empty if egg can't prove it).
 fn prove_with_rules(lhs: &Sexp, rhs: &Sexp, rules: &[Rewrite<SymbolLang, ()>]) -> EggExpl {
@@ -125,16 +141,7 @@ fn prove_with_rules(lhs: &Sexp, rhs: &Sexp, rules: &[Rewrite<SymbolLang, ()>]) -
         return EggExpl { equal: false, steps: Vec::new() };
     }
     let mut expl = runner.explain_equivalence(&a, &b);
-    let steps = expl
-        .make_flat_explanation()
-        .iter()
-        .map(|ft| {
-            let (path, rule, forward) =
-                find_site(ft).unwrap_or_else(|| (Vec::new(), String::new(), true));
-            Step { term: flat_to_sexp(ft), rule, forward, path }
-        })
-        .collect();
-    EggExpl { equal, steps }
+    EggExpl { equal, steps: steps_of_explanation(&mut expl) }
 }
 
 #[crate::lean_export]
@@ -186,5 +193,129 @@ impl EggExpl {
             .get(i as usize)
             .map(|s| s.path.iter().map(|n| n.to_string()).collect::<Vec<_>>().join("/"))
             .unwrap_or_default()
+    }
+}
+
+/// An **incremental, driveable e-graph** (`experiments/EGRIND_PLAN.md`, M1's "incremental
+/// e-graph handle", the substrate M2's saturating in-loop E-matching plugs into). Where
+/// `EggExpl::prove_with` is one-shot — build a fresh e-graph from two terms, saturate, read the
+/// answer — this handle persists across the Lean saturation loop: the loop adds terms, asserts
+/// named ground facts (each backed by a real Lean proof), saturates with the static equational
+/// rules, tests e-class equality to decide closure and to fire the next round's matches, and
+/// pulls a structured explanation for any proven pair.
+///
+/// Held by Lean as a handle with **interior mutability** (`#[lean_io]` methods over a `RefCell`):
+/// the elaborator is single-threaded and every FFI call borrows for its own duration, so the
+/// e-graph is mutated in place without a functional copy per operation (that coarse-grained,
+/// batch-friendly interface is also what M4 needs for FFI-hot-path performance).
+#[derive(crate::LeanType)]
+pub struct EGraph {
+    inner: RefCell<EGraphInner>,
+}
+
+struct EGraphInner {
+    egraph: EggEGraph<SymbolLang, ()>,
+    /// Static equational rewrites (grind's equational theorems, reified), applied by `saturate`.
+    rules: Vec<Rewrite<SymbolLang, ()>>,
+    /// Ground **fact** rewrites (`name: lhs => rhs`, no variables) from hypotheses and E-match
+    /// instances. Kept apart from `rules` so `set_rules` can refresh the static set without
+    /// dropping the accumulated facts. Expressed as directed ground rewrites rather than
+    /// `union_trusted`, so their explanation steps reconstruct on the proven M1 rule path (a
+    /// `union_trusted` jump has no single rewrite site for reconstruction to replay).
+    facts: Vec<Rewrite<SymbolLang, ()>>,
+}
+
+impl EGraphInner {
+    fn fresh_egraph() -> EggEGraph<SymbolLang, ()> {
+        EggEGraph::new(()).with_explanations_enabled()
+    }
+}
+
+#[crate::lean_export]
+impl EGraph {
+    /// `EGraph.new : IO EGraph` — a fresh e-graph, explanations enabled (required for proof
+    /// reconstruction), no rules yet. **Effectful on purpose:** the handle owns mutable interior
+    /// state, so the constructor must run per call — a pure nullary constructor would be floated
+    /// to a shared CAF and every `EGraph.new` would alias one e-graph.
+    #[lean_io]
+    pub fn new() -> EGraph {
+        EGraph {
+            inner: RefCell::new(EGraphInner {
+                egraph: EGraphInner::fresh_egraph(),
+                rules: Vec::new(),
+                facts: Vec::new(),
+            }),
+        }
+    }
+
+    /// Set the static equational rewrite set (reified grind/`@[grind]` equations). Replaces any
+    /// prior set; `saturate` runs exactly these to fixpoint.
+    #[lean_io]
+    pub fn set_rules(&self, rules: &RuleSet) {
+        self.inner.borrow_mut().rules = rules.to_rewrites();
+    }
+
+    /// Add a term to the e-graph so the rules can rewrite it and equalities can be read off it.
+    /// Idempotent (egg deduplicates by e-node).
+    #[lean_io]
+    pub fn add(&self, e: &Sexp) {
+        self.inner.borrow_mut().egraph.add_expr(&e.to_recexpr());
+    }
+
+    /// Assert a **named ground fact** `lhs = rhs` (a hypothesis or an E-match instance) as a
+    /// directed ground rewrite `name: lhs => rhs`. The `name` is the rule label egg echoes in
+    /// explanations, so reconstruction maps the step back to that fact's Lean proof. A fact that
+    /// fails to parse as a ground pattern is dropped (fewer facts is sound — egrind proves fewer
+    /// goals, never a wrong one).
+    #[lean_io]
+    pub fn assert(&self, name: String, lhs: &Sexp, rhs: &Sexp) {
+        let mut inner = self.inner.borrow_mut();
+        inner.egraph.add_expr(&lhs.to_recexpr());
+        let lp: Result<Pattern<SymbolLang>, _> = lhs.render().parse();
+        let rp: Result<Pattern<SymbolLang>, _> = rhs.render().parse();
+        if let (Ok(lp), Ok(rp)) = (lp, rp) {
+            if let Ok(rw) = Rewrite::new(name, lp, rp) {
+                inner.facts.push(rw);
+            }
+        }
+    }
+
+    /// Run the static equational rules **and** the accumulated ground facts to fixpoint (or egg's
+    /// default iteration/node/time caps — the M4 runaway guards) on the current e-graph, in place.
+    #[lean_io]
+    pub fn saturate(&self) {
+        let mut inner = self.inner.borrow_mut();
+        let EGraphInner { egraph, rules, facts } = &mut *inner;
+        let taken = std::mem::replace(egraph, EGraphInner::fresh_egraph());
+        let runner = Runner::default().with_egraph(taken).run(rules.iter().chain(facts.iter()));
+        *egraph = runner.egraph;
+    }
+
+    /// Are `a` and `b` in the same e-class now? Adds them if absent and rebuilds congruence
+    /// first, so it is safe to call after a batch of `assert`s without a `saturate`.
+    #[lean_io]
+    pub fn are_equal(&self, a: &Sexp, b: &Sexp) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let ia = inner.egraph.add_expr(&a.to_recexpr());
+        let ib = inner.egraph.add_expr(&b.to_recexpr());
+        inner.egraph.rebuild();
+        inner.egraph.find(ia) == inner.egraph.find(ib)
+    }
+
+    /// egg's structured explanation of why `a = b` (empty/`equal=false` if they are not in the
+    /// same e-class). The Lean reconstructor replays it onto the real goal term.
+    #[lean_io]
+    pub fn explain(&self, a: &Sexp, b: &Sexp) -> EggExpl {
+        let mut inner = self.inner.borrow_mut();
+        let ra = a.to_recexpr();
+        let rb = b.to_recexpr();
+        let ia = inner.egraph.add_expr(&ra);
+        let ib = inner.egraph.add_expr(&rb);
+        inner.egraph.rebuild();
+        if inner.egraph.find(ia) != inner.egraph.find(ib) {
+            return EggExpl { equal: false, steps: Vec::new() };
+        }
+        let mut expl = inner.egraph.explain_equivalence(&ra, &rb);
+        EggExpl { equal: true, steps: steps_of_explanation(&mut expl) }
     }
 }

@@ -202,22 +202,81 @@ carries a real proof). `a*n/n = a` closes and composes with hypotheses. This is 
 one-round subset of grind's *saturating* E-matching; the fixpoint version wants the incremental
 handle.
 
+## M2 remainder — incremental e-graph handle + saturating E-matching + forward rules, landed
+
+egrind now *saturates* the way grind does: a persistent, driveable e-graph plus a multi-round
+Lean E-match loop that feeds it, replacing M1's single-shot close. All proofs stay
+kernel-checked; `#print axioms` shows no egg oracle.
+
+**The incremental e-graph handle (`EGraph`, `rust/src/egrind.rs`).** The "incremental e-graph
+handle" M1 deferred: a `RefCell`-backed egg `EGraph` exposed to Lean via `#[lean_io]` methods —
+`new`, `set_rules`, `add`, `assert`, `saturate`, `are_equal`, `explain`. The elaborator is
+single-threaded and each FFI call borrows for its own duration, so interior mutation is safe and
+the interface is coarse-grained (batch asserts, one saturate, read back) — the shape M4's
+FFI-hot-path performance also needs. Explanation extraction (`explain`) reuses M1's structured
+`FlatTerm` walk, so reconstruction is unchanged.
+
+Findings / gotchas that cost real time:
+
+- **A pure nullary handle constructor is a soundness-breaking footgun.** `EGraph.new () : EGraph`
+  (pure, no real args) returning a *mutable* handle got floated by Lean's compiler to a shared
+  CAF: every `EGraph.new` in the module aliased **one** e-graph, so a later goal's explanation
+  referenced an earlier goal's `hyp0`. It reproduced only in *compiled* (precompiled-module) code,
+  not the interpreter — exactly the gap between a hand-run `lean --load-dynlib` probe and `lake
+  build`. Fix: make the constructor **`IO`** (`EGraph.new : IO EGraph`) so it re-runs per call.
+  Rule: **any handle with interior mutability must have an effectful constructor.**
+- **Ground rewrites, not `union_trusted`, for facts.** Asserting a fact as egg's `union_trusted`
+  produced explanations whose steps don't correspond to a single rewrite site, so M1's
+  path-addressed reconstruction failed ("rule `hyp0` RHS does not match the site"). Expressing
+  each fact as a directed ground rewrite `name: lhs => rhs` (the M1.D choice) keeps reconstruction
+  on the proven rule path. `set_rules` (static equations) and `assert` (ground facts) write
+  *separate* rule vectors so refreshing the static set never drops accumulated facts.
+
+**Saturating loop (`Egrind/Saturate.lean`).** Reify goal + hypotheses + disequalities onto one
+`EGraph`; set the static equational rules (egg saturates those, incl. congruence, itself); then
+loop: `saturate`; test closure; else run **one Lean E-match round** for the theorems egg's
+static-rewrite model can't take — conditional equations and forward rules — asserting each ground
+instance (with its real proof) and recursing until closure or a fixpoint. The saturation payoff
+over M1's single round: an instance's RHS/derived fact triggers further matches next round.
+
+- **Forward rules (`→`) + multi-pattern, landed.** A forward theorem's premises are matched
+  against the local hypotheses *and* earlier rounds' derived facts, **enumerated** over each
+  candidate (not greedy) so shared pattern variables bind across several premises (multi-pattern)
+  and a fact derived in round *k* becomes a trigger in round *k+1* (chaining). `rel_trans`-style
+  transitivity of an abstract `@[grind]` relation closes `Rel a c` from `Rel a b`, `Rel b c`, and
+  chains to `Rel a d`.
+- **Forward-to-`True` closure.** A forward conclusion is asserted as `concl = True`; a bare
+  propositional goal closes via `of_eq_true (egg-proof : goal = True)`. This pulls in `propext`
+  (via `eq_true`/`of_eq_true`) — a core Lean axiom grind uses too, **not** an egg oracle.
+- **`@[grind]` sourcing.** A bare `@[grind]` on an implication registers as kind `.default`, not
+  `.fwd`; `gatherGrindMatchLemmas` selects relevant theorems by kind (equational/forward/default/
+  user) **and** `reifyLemma = none` (has a premise or non-eq conclusion → the egg-rewrite path
+  can't take it), so exactly the conditional/forward theorems reach the Lean matcher.
+- **Design boundary (honest scope).** Matching is done in Lean against real `Expr`s (goal /
+  hypothesis subterms + instance RHSs + derived facts), so **no e-class→`Expr` inversion is
+  needed** and every instance carries a real proof. Matching against egg-*derived* terms (terms
+  that exist only as an e-class after saturation) — full e-class E-matching — remains the
+  inverse-reification extension, still deferred. No fundamental design change was required.
+
 ## Status (this session)
 
 Implemented and tested, all `#print axioms`-clean (no egg oracle):
 - **M0** — packaging (`by egrind` under `lake build`), grind DB read, vendoring audit.
 - **M1** — egg-backed refutation core: structured-explanation FFI, reconstruction by replay,
   rules sourced from Lean/`@[grind]` equational theorems, hypotheses + refutation-to-`False`.
-- **M2 (part)** — case splitting on disjunction hypotheses; conditional rewriting via one-round
-  E-matching.
+- **M2** — case splitting on disjunction hypotheses; the **incremental e-graph handle**; the
+  **saturating** Lean E-match loop (conditional equations + forward rules, to fixpoint) that
+  drives it; forward-to-`True` closure and multi-pattern/chaining forward triggers.
 
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
-needed** at any milestone. egg's API (`union_trusted` with named justifications, `Pattern`/
-`Rewrite` at runtime, `Pattern::search`, structured `FlatTerm` explanations) supports the whole
+needed** at any milestone, M2 included. egg's API (`union_trusted`, ground `Rewrite`s at runtime,
+`with_egraph` for incremental saturation, structured `FlatTerm` explanations) supports the whole
 design, and imprecise reification stays *sound* because a wrong egg proof fails reconstruction
-rather than closing a false goal.
+rather than closing a false goal. The two M2 traps were engineering, not design: a mutable handle
+needs an **`IO` constructor** (else it's shared as a CAF), and facts must be **ground rewrites**
+(not `union_trusted`) to stay on the reconstructable rule path.
 
-Remaining (well-scoped engineering, not design risk): full saturating E-matching with the
-incremental e-graph handle + forward-to-`True` propagation and multi-pattern triggers (M2
-remainder); grind's theory solvers, vendored per `VENDORING_AUDIT.md` (M3); performance
-(batched handle), elab-time panic-safety, and a grind test-suite port (M4).
+Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
+against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
+subset; grind's theory solvers, vendored per `VENDORING_AUDIT.md` (M3); performance (the batched
+handle is in place — now measure), elab-time panic-safety, and a grind test-suite port (M4).
