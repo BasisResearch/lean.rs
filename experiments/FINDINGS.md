@@ -1033,3 +1033,43 @@ Both recorded M4Parity gaps close (`tests/EgrindTest/M8Prop.lean`); the mileston
   drivers already consume the goal context, and equality *facts* flow to them through the
   context (including M8's derived-equality assertions). What remains theory-specific (Nat
   offsets, `Module` scalars, `Field` inverses) is M9's per-domain tail.
+
+## M9 — theory breadth + the long tail (in progress; measured per sweep)
+
+Corpus trajectory (341 toolchain grind tests, full-surface swap, per-milestone clean sweeps):
+**48 PASS at the M4 exit → 59 after M5–M8 → 64 after M9's first slice** — every gain with zero
+lost files (one transient loss, `grind_prod`, was a structure-projection gap the next slice
+closed). Landed in this milestone so far, ordered by measured frequency:
+
+- **The Nat→Int bridge (grind's `toInt` route), nearly free.** Every `Nat` arithmetic fact
+  (`≤`/`<`/`=`/`≠`, no truncated `-`) is mirrored into `Int` (`Int.ofNat_le`/`ofNat_lt`/
+  `congrArg`/constructor injectivity) and — the key observation — **grind's own normalizer
+  pushes the casts**: `Meta.simp` with `Grind.getSimpContext` turns `↑(a+1) ≤ ↑b` into
+  `↑a + -1*↑b + 1 ≤ 0` and lifts `↑(a % 2)` to `↑a % 2`, so the images arrive in exactly the
+  linear normal form cutsat/linarith consume, with `↑a` atoms shared across facts. `Nat`
+  bounds reasoning now happens where the integer solvers live; `Fin` follows via structure-eta
+  (`i : Fin n` destructures to `val`/`isLt`, and the bound crosses the bridge).
+- **Div/mod as omega constraints.** Every `Int`-typed `t % k`/`t / k` (positive literal `k`)
+  in a hypothesis gets its defining facts asserted — `t % k + k * (t / k) = t`, `0 ≤ t % k`,
+  `t % k < k` — and the solvers treat `%`/`/` as constrained atoms (grind's cutsat
+  internalization, done at the driver level). A termination subtlety: the presence check for
+  "already asserted" must compare the **normalized** forms (the M6 pass rewrites the asserted
+  facts on re-entry, so a raw-form check re-asserts forever).
+- **Truncated `Nat` subtraction** rides on the conditional-lemma path (`Nat.sub_add_cancel`,
+  `Nat.succ_pred_eq_of_pos` + the unconditional `add_sub_cancel` pair as egg rules): the
+  bridge skips `-`-containing facts (the homomorphism doesn't lift them), and the side
+  conditions discharge from context facts.
+- **Structure eta, two halves.** (1) A variable of a single-constructor non-recursive
+  non-class structure that the goal/context *projects* is destructured by `cases` (single-case
+  → free under the budget rule); simp then reduces the visible projections. (2) For
+  projections of constructors that exist only **inside the e-graph** (produced by an in-graph
+  rewrite like `Prod.fst_swap`), per-structure `S.f (S.mk …) ⇝ …` rules are synthesized at the
+  *observed universe instantiation* with closed `rfl` proof terms on the hypRules/hypProofs
+  path. A load-bearing discovery: the naive route — `addDecl` a synthesized `rfl` theorem from
+  inside the tactic — **works interpreted but silently fails under `lake build`**: the async
+  elaborator seals the environment, the `addDecl` throws, and the catch turns it into "no
+  rules". Proof-term-carrying rules (the M4 hyprule mechanism) avoid environment mutation
+  entirely.
+- **Performance holds through all of it**: the 48-goal paired benchmark reads egrind ≈ 0.10 s
+  over the import floor vs grind ≈ 0.21 s after the full M5–M9 stack (normalization, bridge,
+  splits, stored-pattern matching, truth propagation).
