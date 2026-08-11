@@ -1211,3 +1211,14 @@ end-to-end, and ground decision (closed decidable class reprs) covers the `≤`-
 The M11 mechanism set is now: Lean-side higher-order matching, e-class triggers, ite
 instance-erasure + `ite_congr` lifting, graph-cond splits, ground decision — the sequence
 files convert goal-by-goal from here (measured per-file error counts dropping each slice).
+
+### M12 — fixed-width bridge landed
+
+`UInt8/16/32/64/USize` facts now mirror through `toNat` (the `le/lt_iff_toNat_le/lt`
+`.rfl`-iffs; `congrArg toNat` for `=`; `toNat_inj.mp` under a binder for `≠`), normalized and
+asserted like the Nat→Int images; the `toNat_add/mul/…` homomorphism equations rewrite the
+images into `… % 2^w` form in-graph, and the div/mod + Int machinery finishes. UInt bound
+conflicts (`a ≤ b, b < a` and literal bounds) close through the integer solvers. Corpus v24
+holds at **74 strict**, zero regressions across 24 sweeps. Remaining per plan: M13 BitVec
+(`toNat` tier + `testBit` pointwise), M14 user-DB fidelity (`ext`/`funCC`/pattern modifiers),
+M15's remaining cost work, M16 last mile.
