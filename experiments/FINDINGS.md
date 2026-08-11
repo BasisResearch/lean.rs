@@ -1196,3 +1196,10 @@ because the instance argument mentions the abstracted subterm. Corpus v22 holds 
 zero regressions across seven consecutive sweeps; the per-file error counts inside the
 sequence files are dropping (whole-file flips are lumpy since every goal in a file must
 close).
+
+**Open debugging thread (M11, exact state):** graph-derived `ite`-condition split candidates
+are threaded out of `trySaturateClose` via an `IO.Ref`, but the ref comes back empty on the
+`filter_cons` exemplar (`/tmp/ztf.lean`) — either the `filter_cons` Lean-side instance never
+asserts (check `ematchEqCond` on it), or the `(ITE ?v0 ?v1 ?v2)` search finds no nodes (check
+`class_reprs` for `ITE` after a failed run), or `graphIteConds` parsing drops the conditions.
+The ground-decision mechanism (closed decidable reprs decide in-loop) landed and is green.
