@@ -1163,3 +1163,18 @@ become ground merges) close the `==`-to-`=` chains. Corpus v17–v19 hold at **7
 zero regressions; the remaining sequence-library files are TIMEOUT-bound, so their conversion
 is the M15 cost work (the class-binder unlock widens the gathered rule set, which sharpens
 that trade-off).
+
+### M11 — the SymbolLang representation finding
+
+A load-bearing discovery from the sequence-library class: **egg's `SymbolLang` cannot express
+variable-headed applications** — in a pattern like `map_cons`'s RHS `?f ?a`, egg parses `?f`
+in operator position as a *constant symbol literally named "?v0"*, so the rule "installs",
+never fires, and (because `reifyLemma` reported success) the lemma was also excluded from the
+Lean-side matchers: silently dead on both paths. Higher-order-ish equations (`map_cons`,
+`countP_cons`, most `List.*` structural lemmas — a large fraction of the sequence library) were
+all in this hole. The fix makes pattern-mode reification **fail loudly** on a variable-headed
+application, so `reifyLemma` returns `none` and those lemmas route to stored-pattern/
+conditional Lean-side matching, whose ground instances reify fine. All reify call sites are
+now exception-safe. Corpus v21 holds at **73 strict** with zero regressions; the remaining
+sequence-file work is making the Lean-side instances close the newly-routed lemma class
+(next debugging target recorded: the `countP_cons` instance chain in `/tmp/ztc4.lean`).
