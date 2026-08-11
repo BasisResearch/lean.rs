@@ -329,6 +329,83 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         goal := g
       egrindCore goal p splits resolved
       return
+  -- 2a‴ (M12). **Fixed-width → Nat bridge**: `UIntN`/`USize` facts mirror through `toNat`
+  -- (`le_iff_toNat_le`/`lt_iff_toNat_lt` are `.rfl`-iffs; `toNat_inj` carries `=`/`≠`), the
+  -- `toNat_add/mul/…` homomorphism rules rewrite the images into `… % 2^w` form, and the
+  -- div/mod + Nat→Int machinery finishes in the integer solvers. New-fact gating terminates.
+  if let some (nctx2, nprocs2) := p.norm? then
+    let uimages ← goal.withContext do
+      let uintTys : List (Name × Name) :=   -- (type, toNat-namespace)
+        [(``UInt8, ``UInt8), (``UInt16, ``UInt16), (``UInt32, ``UInt32),
+         (``UInt64, ``UInt64), (``USize, ``USize)]
+      let mkIff2 (lem : Name) (pf : Expr) (ty : Expr) : MetaM (Option Expr) := do
+        let iff ← mkConstWithFreshMVarLevels lem
+        let (args, _, iffTy) ← forallMetaTelescope (← inferType iff)
+        let some (lhs, _) := iffTy.iff? | return none
+        unless ← isDefEq lhs ty do return none
+        try pure (some (← mkAppM ``Iff.mp #[← instantiateMVars (mkAppN iff args), pf]))
+        catch _ => pure none
+      let mut tys : Array Expr := #[]
+      let mut cands : Array Expr := #[]
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        tys := tys.push ty
+        let pf := ldecl.toExpr
+        let sideTy? : Option (Expr × Nat) := match ty.getAppFnArgs with
+          | (``LE.le, #[t, _, _, _]) => some (t, 0)
+          | (``LT.lt, #[t, _, _, _]) => some (t, 1)
+          | (``Eq, #[t, _, _]) => some (t, 2)
+          | (``Ne, #[t, a, b]) => some (t, 3) |>.map fun x => (x.1, x.2)
+          | _ => none
+        let some (t, k) := sideTy? | continue
+        let .const tn _ := t | continue
+        let some (_, ns) := uintTys.find? (·.1 == tn) | continue
+        let img? ← match k with
+          | 0 => mkIff2 (ns ++ `le_iff_toNat_le) pf ty
+          | 1 => mkIff2 (ns ++ `lt_iff_toNat_lt) pf ty
+          | 2 => try pure (some (← mkAppM ``congrArg #[mkConst (ns ++ `toNat), pf]))
+                 catch _ => pure none
+          | _ => (do   -- `a ≠ b` via `toNat_inj.mp`
+              match ty.getAppFnArgs with
+              | (``Ne, #[_, a, b]) =>
+                try
+                  let toNat := mkConst (ns ++ `toNat)
+                  let eqN ← mkEq (mkApp toNat a) (mkApp toNat b)
+                  let lam ← withLocalDeclD `h eqN fun h => do
+                    let inj ← mkConstWithFreshMVarLevels (ns ++ `toNat_inj)
+                    let (iargs, _, iTy) ← forallMetaTelescope (← inferType inj)
+                    let some (lhsI, _) := iTy.iff? | throwError "egrind: no iff"
+                    unless ← isDefEq lhsI eqN do throwError "egrind: no unify"
+                    let ab ← mkAppM ``Iff.mp #[← instantiateMVars (mkAppN inj iargs), h]
+                    mkLambdaFVars #[h] (mkApp pf ab)
+                  pure (some lam)
+                catch _ => pure none
+              | _ => pure none)
+        let some img := img? | continue
+        cands := cands.push img
+      let mut fresh : Array (Expr × Expr) := #[]
+      for img in cands do
+        let ity ← inferType img
+        let (r, _) ← Meta.simp ity nctx2 nprocs2
+        let (img, ity) ← match r.proof? with
+          | some rp =>
+            if r.expr == ity then pure (img, ity)
+            else pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
+          | none => pure (img, ity)
+        if r.expr.isConstOf ``True then continue
+        unless tys.contains ity || (fresh.map (·.2)).contains ity do
+          fresh := fresh.push (img, ity)
+      pure fresh
+    if uimages.size > 0 then
+      trace[Egrind] "asserting {uimages.size} UInt→Nat image fact(s)"
+      let mut goal := goal
+      for (img, ity) in uimages do
+        goal ← goal.assert `hu ity img
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2a″ (M9). **Div/mod elimination**: every `Int`-typed `t % k` / `t / k` with a positive
   -- literal divisor in a hypothesis gets its defining constraints asserted —
   -- `t % k + k * (t / k) = t`, `0 ≤ t % k`, `t % k < k` — the omega encoding. The integer
