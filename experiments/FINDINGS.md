@@ -1203,3 +1203,11 @@ are threaded out of `trySaturateClose` via an `IO.Ref`, but the ref comes back e
 asserts (check `ematchEqCond` on it), or the `(ITE ?v0 ?v1 ?v2)` search finds no nodes (check
 `class_reprs` for `ITE` after a failed run), or `graphIteConds` parsing drops the conditions.
 The ground-decision mechanism (closed decidable reprs decide in-loop) landed and is green.
+
+Corpus v23: **74/341 strict** (+33 message-only ≈ 107 effective). Graph-derived ite-condition
+splits landed (the conds must be captured *inside* `satLoop` with the live atom table — the
+caller's pre-loop table cannot parse atoms interned mid-loop); the `filter_cons` chain closes
+end-to-end, and ground decision (closed decidable class reprs) covers the `≤`-over-nil class.
+The M11 mechanism set is now: Lean-side higher-order matching, e-class triggers, ite
+instance-erasure + `ite_congr` lifting, graph-cond splits, ground decision — the sequence
+files convert goal-by-goal from here (measured per-file error counts dropping each slice).
