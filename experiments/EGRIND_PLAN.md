@@ -249,3 +249,117 @@ full-mathlib swap build — the phase-2 exit criterion.
 Standing constraints for every milestone: kernel-checked proofs only (no oracle, no grind
 fallback), `#print axioms` pinned to the standard set, vendoring pinned + drift-checked, suite
 green (`lake build`, 253+ jobs) after each step.
+
+---
+
+# Phase 3 — the road to 100% (M10–M16)
+
+Standing: M5–M8 complete; M9 has landed its integer/Bool/structure slice. Measured now:
+**69/341 strict corpus passes (+33 message-text-only) and 120/1,039 mathlib files**, from
+48 and 92 at the phase-2 start. The remaining coverage mass, by census of the 203 corpus
+coverage failures: ~105 mixed propositional/equational goals needing deeper instantiation,
+~42 List/Array/Vector library reasoning, ~17 user-`@[grind]`-driven files, ~14 match-heavy,
+~11 `Fin`, ~9 `UInt*`, ~5 `BitVec`. The phase-2 exit criterion is unchanged and **not
+downscoped**: 341/341 (modulo `#guard_msgs` texts, which pin grind's *messages*) and a green
+full-mathlib swap. Each milestone below names its mechanism, its measured target class, and
+its acceptance; after each, re-run the corpus sweep and record the delta in FINDINGS, with the
+mathlib sweep re-run every second milestone.
+
+## M10 — Instantiation depth parity (the ~105-file mixed class)
+
+The modal remaining failure is not a missing theory: it is grind finding an instance chain
+egrind's matcher does not. Close the four measured gaps between egrind's E-matcher and grind's:
+
+- **Conditional instances with undischargeable premises.** grind asserts a *partially*
+  instantiated theorem (`H' → concl`) as a fact and lets truth propagation/splitting finish it;
+  egrind requires full discharge and silently drops the instance. Assert the partial instance:
+  abstract the undischarged premise metavariables into a lambda (`fun h : H' => proof … h …`),
+  seed `(H' → concl) = True`, and let the M8 propagation + `splitImp` machinery work on it.
+- **Instance budget + generation tracking.** grind bounds instantiation by generation
+  (`gen(instance) = 1 + max gen(trigger)`) and `Config.instances`/`Config.gen`; egrind's
+  fixpoint rounds are budget-blind, which is where the 18 corpus timeouts and the ~181 mathlib
+  heartbeat cases come from. Track generations on `MatchInst`, honor `(instances := n)`
+  `(gen := n)`, and default-match grind's budgets. Acceptance: timeout/heartbeat buckets ≤
+  grind's own on the same files.
+- **`Grind.MatchCond` semantics.** grind wraps match-overlap conditions in `MatchCond` and has
+  dedicated propagators proving them false-by-`noConfusion` per branch; egrind treats them as
+  ordinary premises. Port the `MatchCond` discharge (the constructor-conflict prover over the
+  branch's discriminant equalities) into `dischargePrem`.
+- **Backward (`←`) theorems on goals.** egrind refutes, so `←` theorems should E-match against
+  the *negated goal* hypothesis with conclusion-first triggering. Wire `.bwd` kinds through the
+  stored-pattern path with the by_contra hypothesis as the match target.
+
+Acceptance: the MISC census bucket halves (≥ 50 of the ~105 close); no timeout regressions.
+
+## M11 — Sequence library reasoning (List/Array/Vector, ~42 files)
+
+These fail on chains through the List/Array `@[grind]` lemma space (`getElem`, `append`,
+`map`, `count`, `Sublist`, …). Mechanism work, in order:
+
+- **Indexed-access triggers**: `xs[i]`/`getElem` patterns carry `Decidable`/bound side
+  conditions — extend premise discharge to bound facts from the Nat→Int bridge (the bound is
+  usually a hypothesis or derivable by cutsat; wire a cutsat callback as an `eqProver`-style
+  premise oracle for `≤`/`<` premises, not just equalities).
+- **Structural induction avoidance**: grind does not induct, and neither will egrind — the
+  target list files all close by instantiation + splitting on `casesTypes`-tagged list shapes.
+  Verify the M5 splitter accepts `List`-typed hypotheses when tagged, and that `cons`/`nil`
+  branch facts reach the matcher (they do for `match` splits; add for plain `cases`).
+- **BEq/LawfulBEq bridging**: `(as == bs) = true ↔ as = bs` under `LawfulBEq` — admit the
+  `beq_iff_eq` family as conditional rules with instance-synthesis discharge (works after M7's
+  `trySynthInstance` pass; verify and add the `==`-normalization lemmas to the builtin set).
+
+Acceptance: ≥ 30 of the 42 SEQ files close; `grind_list*.lean` all strict-pass.
+
+## M12 — Fixed-width integers via `toNat`/`toInt` homomorphisms (Fin/UInt/Char, ~20 files)
+
+The M9 structure-eta + Nat→Int bridge already carries `Fin` bounds; what remains is the
+*operation* homomorphisms: `(a + b).toNat = (a.toNat + b.toNat) % 2^w` and friends for
+`UInt8/16/32/64/USize/Char/Fin n`. Mechanism: a per-type fact generator (like the div/mod
+step) that, for every `UIntW`-typed operation term in the context, asserts its `toNat` image
+with the core `UIntW.toNat_add/mul/sub/…` lemmas; the `% 2^w` lands in the (already working)
+div/mod omega encoding, and cutsat finishes. `Fin n` uses `Fin.val_add` (mod `n`) identically.
+Acceptance: the UINT + FIN census buckets close except files needing bit-level reasoning
+(those move to M13).
+
+## M13 — BitVec (bit-blasting floor, ~5 corpus files + the mathlib BitVec tail)
+
+grind's BitVec power is `toInt`/`toNat` bridging plus `bv_decide`-adjacent normalization; the
+corpus files in this bucket use shifts/testBit/masks. Two tiers, both needed for 100%:
+(1) the `BitVec.toNat` homomorphism generator (same shape as M12; `toNat_shiftLeft`,
+`toNat_and`, … with `% 2^w`), which closes arithmetic-flavored BitVec goals through cutsat;
+(2) for genuinely boolean-structure goals (`testBit`, masks), admit the `testBit`
+pointwise lemmas as conditional rules and split on bit indices under the M5 budget — the
+corpus files are small-width, so this is bounded. Acceptance: the BITVEC bucket closes.
+
+## M14 — User-DB fidelity (the ~17 `@[grind]`-annotation-driven files)
+
+Files that tag their own theorems exercise modifier semantics egrind still approximates:
+`ext` (extensionality: admit tagged ext lemmas as goal-side ∧-splitting rules the way grind's
+`Ext.lean` does), `funCC` (function-congruence-up-to-unfolding: reify tagged functions'
+equation lemmas into egg), `symbol prio`/`!` pattern modifiers (respect stored-pattern
+priority order in the match loop), and `grind_pattern` user patterns (already stored — verify
+end-to-end). Acceptance: every corpus file whose only egrind-relevant tags are these closes.
+
+## M15 — Cost parity at scale (the mathlib heartbeat tail, ~181 files)
+
+egrind must *fail fast* on goals it cannot close, like grind does. Mechanisms: the M10
+budgets; memoize the DB gathering per environment fingerprint (one scan per module, not per
+goal); cap `search_pattern`/e-class scans per round; short-circuit the by_contra retry when
+the negated attempt made no progress (no new facts/instances — currently it re-runs the whole
+pipeline). Acceptance: mathlib sweep with zero egrind-side heartbeat failures on files grind
+elaborates, and whole-file elaboration time within 1.5× grind's on the passing set.
+
+## M16 — The last mile to 341/341 + green mathlib
+
+Whatever the M10–M15 sweeps leave: fix per-file, in corpus order, keeping the standing
+constraints (kernel-checked proofs only, no grind fallback, axiom set pinned, suite green,
+vendoring drift-checked). Re-run the full mathlib swap after each batch; the phase ends when
+the corpus is 341/341 modulo `#guard_msgs` texts and the mathlib swap builds green. Track the
+per-batch deltas in FINDINGS so the trajectory stays measured, monotone, and honest.
+
+Risks carried forward (none are design forks): instance-budget tuning is behavior-sensitive
+(every budget change re-runs both sweeps); partial-instance assertion grows the e-graph
+(guard with the M10 budgets); `MatchCond` discharge must reproduce grind's overlap semantics
+exactly (port it from `MatchCond.lean` rather than re-deriving). The M3 shim and the egg core
+have absorbed five solvers, three propagator families, and two bridges without a fundamental
+design change — the remaining work is breadth on those same seams.
