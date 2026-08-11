@@ -33,7 +33,7 @@ def main : IO Unit := do
   let s := ((Stack.empty ()).push 10 |>.push 20 |>.push 12)
   check "Stack.len = 3" (s.len == 3)
   check "Stack.sum = 42" (s.sum == 42)
-  check "Stack.peek = 12" (s.peek == 12)
+  check "Stack.peek = ok 12" (match s.peek with | .ok v => v == 12 | .error _ => false)
   -- a RefCell-backed handle with IO methods mutating live Rust state
   let c := Counter.new 100
   c.incr

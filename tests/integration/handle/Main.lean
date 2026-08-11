@@ -38,8 +38,11 @@ def main : IO Unit := do
   let s := ((Stack.empty ()).push 10 |>.push 20 |>.push 12)
   check "Stack length = 3" (s.len == 3)
   check "Stack sum = 42" (s.sum == 42)
-  check "Stack peek = 12" (s.peek == 12)
+  check "Stack peek = ok 12" (match s.peek with | .ok v => v == 12 | .error _ => false)
   check "Stack.empty.len = 0" ((Stack.empty ()).len == 0)
+  -- A pure `Result` return: `Err` roundtrips as `Except.error` with its display string.
+  check "empty Stack peek = Except.error"
+    (match (Stack.empty ()).peek with | .error m => m == "peek: empty stack" | .ok _ => false)
 
   -- A RefCell-backed object with effectful (IO) methods — real Rust-side mutation.
   let c := Counter.new 100
@@ -48,6 +51,21 @@ def main : IO Unit := do
   c.incr
   c.add 10
   check "Counter after incr,incr,add 10 = 112" ((← c.get) == 112)
+
+  -- An `IO` method returning `Result`: `Ok` is the value, `Err` a catchable IO.Error.
+  check "Counter.withdraw 12 = 100" ((← c.withdraw 12) == 100)
+  let caughtErr ← try
+      let _ ← c.withdraw 100000
+      pure false
+    catch e => pure (toString e == "insufficient count: have 100, need 100000")
+  check "Err surfaces as catchable IO.Error with the message intact" caughtErr
+  -- A Rust panic is caught at the boundary and surfaces as a catchable IO.Error.
+  let bad := Counter.new (-5)
+  let caughtPanic ← try
+      bad.assert_positive
+      pure false
+    catch e => pure ((toString e).startsWith "count must be positive, got -5")
+  check "a Rust panic is caught via try/catch" caughtPanic
 
   -- An *enum* handle (`#[derive(LeanType)] enum Json`), constructed + queried via methods.
   let n := Json.num 3.5

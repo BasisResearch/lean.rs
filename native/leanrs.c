@@ -976,6 +976,8 @@ lean_obj_res lrs_io_result_take_value(lean_obj_arg r) { return lean_io_result_ta
 
 lean_obj_res lrs_io_result_mk_ok(lean_obj_arg a) { return lean_io_result_mk_ok(a); }
 lean_obj_res lrs_io_result_mk_error(lean_obj_arg e) { return lean_io_result_mk_error(e); }
+/* IO.Error.userError of a message string (for Err returns / caught panics). */
+lean_obj_res lrs_mk_io_user_error(lean_obj_arg str) { return lean_mk_io_user_error(str); }
 
 /* pointer address unsafe primitive  */
 size_t lrs_ptr_addr(b_lean_obj_arg a) { return lean_ptr_addr(a); }

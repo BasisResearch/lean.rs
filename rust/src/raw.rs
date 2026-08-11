@@ -152,6 +152,10 @@ unsafe extern "C" {
     // --- IO ---------------------------------------------------------------------
     pub fn lrs_io_mk_world() -> Obj;
     pub fn lrs_io_result_mk_ok(a: Obj) -> Obj;
+    /// Wrap an `IO.Error` as the `error` case of an `IO α` result. Consumes `e`.
+    pub fn lrs_io_result_mk_error(e: Obj) -> Obj;
+    /// `IO.Error.userError` of a message `String`. Consumes `str`.
+    pub fn lrs_mk_io_user_error(str: Obj) -> Obj;
     /// Is an `IO α` result `ok`? Borrowed arg.
     pub fn lrs_io_result_is_ok(r: Obj) -> bool;
     /// Take the value out of an `ok` IO result (owned, inc'd). Borrowed arg.

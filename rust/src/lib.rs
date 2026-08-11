@@ -168,6 +168,7 @@ mod raw;
 
 pub mod kernel;
 pub mod handle;
+pub mod marshal;
 pub mod bindgen;
 pub mod egg_demo;
 pub mod egrind;

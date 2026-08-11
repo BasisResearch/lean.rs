@@ -102,6 +102,60 @@ pub fn io_ok_u64(v: u64) -> Obj {
 }
 
 // ---------------------------------------------------------------------------------
+// Error results (the M2 story): `Err` and caught panics surface as catchable Lean
+// errors — `IO.Error.userError` under `#[lean_io]`, `Except.error` for pure methods —
+// instead of aborting the process.
+// ---------------------------------------------------------------------------------
+
+/// `IO.Error.userError msg` wrapped as the `error` case of an `IO α` result — what an
+/// `@[extern] : IO α` symbol returns on failure (`Err` of a `Result` / a caught panic).
+pub fn io_err_string(msg: &str) -> Obj {
+    unsafe { raw::lrs_io_result_mk_error(raw::lrs_mk_io_user_error(box_string(msg))) }
+}
+
+/// `Except.ok payload` (constructor tag 1, one object field). Consumes `payload`.
+pub fn except_ok(payload: Obj) -> Obj {
+    unsafe {
+        let o = raw::lrs_alloc_ctor(1, 1, 0);
+        raw::lrs_ctor_set(o, 0, payload);
+        o
+    }
+}
+
+/// `Except.error msg` for an `Except String α` return (constructor tag 0).
+pub fn except_err_string(msg: &str) -> Obj {
+    unsafe {
+        let o = raw::lrs_alloc_ctor(0, 1, 0);
+        raw::lrs_ctor_set(o, 0, box_string(msg));
+        o
+    }
+}
+
+/// The boxed `Unit.unit` (also `PUnit`/trivial ctor payloads).
+pub fn box_unit() -> Obj {
+    unsafe { raw::lrs_box(0) }
+}
+
+/// The message a panic payload carries (`panic!("…")` yields `&str` or `String`).
+pub fn panic_message(p: Box<dyn std::any::Any + Send>) -> String {
+    match p.downcast::<String>() {
+        Ok(s) => *s,
+        Err(p) => match p.downcast::<&'static str>() {
+            Ok(s) => (*s).to_string(),
+            Err(_) => "Rust panic with a non-string payload".to_string(),
+        },
+    }
+}
+
+/// A caught panic in a **pure, non-`Result`** extern has no error channel to surface
+/// through, and unwinding into Lean's frames is UB — abort cleanly, message first.
+pub fn abort_on_panic(p: Box<dyn std::any::Any + Send>, symbol: &str) -> ! {
+    eprintln!("fatal: Rust panic in `{symbol}` (a pure `@[extern]` binding): {}", panic_message(p));
+    eprintln!("note: return `Result<T, E>` from methods that can panic, so the error becomes catchable in Lean");
+    std::process::abort()
+}
+
+// ---------------------------------------------------------------------------------
 // Box/unbox conversions for the interpreter's fully-boxed calling convention. The
 // macro-generated `l_*___boxed` wrappers use these: `take_*` unboxes an *owned* boxed
 // argument and releases it; `box_*` boxes a return value. Scalars cross unboxed at the
@@ -228,9 +282,10 @@ impl Stack {
     pub fn sum(&self) -> i64 {
         self.items.iter().sum()
     }
-    /// `Stack.peek (self : @& Stack) : Int64` — top element, or 0 if empty.
-    pub fn peek(&self) -> i64 {
-        *self.items.last().unwrap_or(&0)
+    /// `Stack.peek (self : @& Stack) : Except String Int64` — top element, or
+    /// `Except.error` when empty (a pure `Result` return maps to `Except String`).
+    pub fn peek(&self) -> Result<i64, String> {
+        self.items.last().copied().ok_or_else(|| "peek: empty stack".to_string())
     }
 }
 
@@ -261,6 +316,26 @@ impl Counter {
     #[lean_io]
     pub fn get(&self) -> i64 {
         *self.count.borrow()
+    }
+    /// `Counter.withdraw (self : @& Counter) (n : Int64) : IO Int64` — an `IO` method
+    /// whose `Err` surfaces as a catchable `IO.Error.userError`.
+    #[lean_io]
+    pub fn withdraw(&self, n: i64) -> Result<i64, String> {
+        let mut c = self.count.borrow_mut();
+        if *c < n {
+            return Err(format!("insufficient count: have {}, need {n}", *c));
+        }
+        *c -= n;
+        Ok(*c)
+    }
+    /// `Counter.assert_positive (self : @& Counter) : IO Unit` — *panics* when the count
+    /// is ≤ 0; the panic is caught at the boundary and surfaces as a catchable `IO.Error`.
+    #[lean_io]
+    pub fn assert_positive(&self) {
+        let c = *self.count.borrow();
+        if c <= 0 {
+            panic!("count must be positive, got {c}");
+        }
     }
 }
 

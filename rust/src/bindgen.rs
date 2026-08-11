@@ -11,16 +11,7 @@
 //! methods (which may take `&self`, return the handle type or a scalar, and be `IO`).
 
 use crate::kernel::Kernel;
-
-/// Is this a built-in Lean type (so a member using it needs no extra `import`)?
-fn is_builtin_lean(t: &str) -> bool {
-    matches!(
-        t,
-        "Int8" | "Int16" | "Int32" | "Int64"
-            | "UInt8" | "UInt16" | "UInt32" | "UInt64"
-            | "Bool" | "Float" | "String" | "Unit" | "Nat" | "Int"
-    )
-}
+use crate::marshal::paren;
 
 /// A non-`self` parameter of an exposed member: Lean name and Lean type.
 #[derive(Clone)]
@@ -29,6 +20,9 @@ pub struct Param {
     pub lean_type: String,
     /// Passed by borrow (`@&`) — true for handle parameters (another opaque type).
     pub borrowed: bool,
+    /// Modules the binding must `import` to name `lean_type` (from the marshal trait's
+    /// `IMPORTS`; empty for builtins).
+    pub imports: Vec<String>,
 }
 
 /// One exposed member of a handle type — a constructor, accessor, or method.
@@ -44,6 +38,8 @@ pub struct Member {
     pub params: Vec<Param>,
     /// The Lean return type (without any `IO` wrapper), e.g. `Stack`, `Int64`, `Unit`.
     pub ret_lean: String,
+    /// Modules the binding must `import` to name `ret_lean` (see [`Param::imports`]).
+    pub ret_imports: Vec<String>,
     /// Whether the member is effectful (mutates/reads interior state) → wrapped in `IO`.
     pub io: bool,
 }
@@ -67,13 +63,13 @@ impl HandleSchema {
         self
     }
 
-    /// Other handle types this type's members refer to (param or return types that aren't
-    /// builtins or this type itself) — its olean must `import` them.
+    /// Other modules this type's members refer to (each param/return type's declared
+    /// `IMPORTS`, minus this type itself) — its olean must `import` them.
     pub fn referenced_handles(&self) -> std::collections::BTreeSet<String> {
         let mut refs = std::collections::BTreeSet::new();
         for m in &self.members {
-            for t in std::iter::once(&m.ret_lean).chain(m.params.iter().map(|p| &p.lean_type)) {
-                if !is_builtin_lean(t) && *t != self.type_name {
+            for t in m.ret_imports.iter().chain(m.params.iter().flat_map(|p| p.imports.iter())) {
+                if *t != self.type_name {
                     refs.insert(t.clone());
                 }
             }
@@ -102,9 +98,9 @@ impl HandleSchema {
             }
             for p in &m.params {
                 let amp = if p.borrowed { "@& " } else { "" };
-                sig.push_str(&format!("({} : {}{}) ", p.name, amp, p.lean_type));
+                sig.push_str(&format!("({} : {}{}) ", p.name, amp, paren(&p.lean_type)));
             }
-            let ret = if m.io { format!("IO {}", m.ret_lean) } else { m.ret_lean.clone() };
+            let ret = if m.io { format!("IO {}", paren(&m.ret_lean)) } else { m.ret_lean.clone() };
             s.push_str(&format!(
                 "@[extern \"{sym}\"]\nopaque {ty}.{name} {sig}: {ret}\n\n",
                 sym = m.extern_symbol,
