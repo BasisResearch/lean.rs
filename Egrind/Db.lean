@@ -52,13 +52,23 @@ private def kindStr : EMatchTheoremKind → String
   | .default _ => "default"
   | .user      => "grind_pattern"
 
+/-- Cache for `allEMatchTheorems`, keyed by the environment's constant count — the DB scan
+walks ~10K entries and runs per goal; within one module elaboration the key changes only when
+declarations land, exactly when the DB may have changed (M15). -/
+initialize ematchDbCache :
+    IO.Ref (Option (Nat × Array (Grind.Origin × EMatchTheorem))) ← IO.mkRef none
+
 /-- Enumerate every `@[grind]` E-match theorem, newest origin first, as `(origin, theorem)`. -/
 def allEMatchTheorems : MetaM (Array (Grind.Origin × EMatchTheorem)) := do
+  let key := (← getEnv).header.moduleNames.size + (← getEnv).constants.map₂.toList.length
+  if let some (k, cached) := ← ematchDbCache.get then
+    if k == key then return cached
   let s := grindExt.getState (← getEnv)
   let mut out := #[]
   for origin in s.ematch.getOrigins do
     for thm in s.ematch.find origin do
       out := out.push (origin, thm)
+  ematchDbCache.set (some (key, out))
   return out
 
 /-- Print the grind E-match patterns for the current goal: every tagged theorem whose pattern

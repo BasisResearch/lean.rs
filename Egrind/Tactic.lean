@@ -548,9 +548,11 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       collectSplitCandidates goal resolved p.splitIte p.splitImp p.splitIndPred
     -- M11: `ite` conditions that exist only inside the e-graph (from rule instances the
     -- subterm scan cannot see) are split candidates too.
-    if p.splitIte then
+    if p.splitIte && cands.isEmpty then
+      -- Only when nothing else splits, and capped: each graph-cond branch re-runs the whole
+      -- pipeline, and unclosable goals otherwise explore an expensive tree (M15).
       let mut idx := cands.size
-      let gcs ← graphConds.get
+      let gcs := (← graphConds.get).extract 0 2
       unless gcs.isEmpty do trace[Egrind] "graph-derived ite conditions: {gcs}"
       for c in gcs do
         if !c.hasLooseBVars && !(← goal.withContext (isDecidedCond c)) then
