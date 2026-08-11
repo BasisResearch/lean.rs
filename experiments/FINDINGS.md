@@ -1178,3 +1178,21 @@ conditional Lean-side matching, whose ground instances reify fine. All reify cal
 now exception-safe. Corpus v21 holds at **73 strict** with zero regressions; the remaining
 sequence-file work is making the Lean-side instances close the newly-routed lemma class
 (next debugging target recorded: the `countP_cons` instance chain in `/tmp/ztc4.lean`).
+
+### M11 — sequence-chain machinery complete on the exemplar
+
+The full countP/map/comp chain (`countP p (map f (a::as)) = countP (p∘f) (a::as)` with the
+inductive hypothesis) closes kernel-clean, exercising every new mechanism at once:
+variable-headed lemmas (`map_cons`, `countP_cons`, `comp_apply`) Lean-side matched into ground
+instances; e-class matching finding the graph-only `countP p (f a :: map f as)` trigger; and —
+the deep one — **dependent-argument congruence through `ite` conditions**. Two representation/
+replay changes carry it: `ite`/`dite` reify *without* their type/`Decidable` children (a
+rewrite inside the instance argument is ill-typed until the condition catches up, so egg must
+not see the instance), and proof lifting is now a **path fold** that wraps each ite-condition
+boundary with `ite_congr` — old and new `Decidable` instances supplied explicitly (the
+old-side one is a strict implicit nothing else forces), the new one re-synthesized. The
+positional-motive approach is provably insufficient there: the motive itself is ill-typed
+because the instance argument mentions the abstracted subterm. Corpus v22 holds at 73 strict,
+zero regressions across seven consecutive sweeps; the per-file error counts inside the
+sequence files are dropping (whole-file flips are lumpy since every goal in a file must
+close).
