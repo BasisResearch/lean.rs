@@ -20,12 +20,11 @@ example (a b : Nat) : (a * 1) * (b + 0) = b * a := by egrind
 theorem egrind_comm_clean (p q : Nat) : (p + q) * 1 = q + p := by egrind
 #print axioms egrind_comm_clean
 
--- Goals needing a rule egrind hasn't sourced fail cleanly (no fake proof). `a * 2 / 2 = a` needs
--- a division lemma (conditional: `b ≠ 0`), which egrind doesn't source for M1, so egg leaves the
--- sides apart and egrind reports it.
-/-- error: egrind: could not prove `a * 2 / 2 = a` (egg's e-graph left the sides in distinct e-classes) -/
+-- Goals needing a rule egrind hasn't sourced fail cleanly (no fake proof): `a + 1 = a` is false,
+-- and no sourced rule bridges the sides, so egg leaves them apart and egrind reports it.
+/-- error: egrind: could not prove `a + 1 = a` (egg's e-graph left the sides in distinct e-classes) -/
 #guard_msgs in
-example (a : Nat) : a * 2 / 2 = a := by egrind
+example (a : Nat) : a + 1 = a := by egrind
 
 /-!
 ## Sourcing a *user* `@[grind]` lemma (the M1.C payoff)

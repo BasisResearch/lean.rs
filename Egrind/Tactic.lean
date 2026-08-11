@@ -41,9 +41,16 @@ across every ground term. Global lemma rules use pattern variables and content-d
 so they are reified independently (they never reference goal atoms). -/
 def reifyGoal (target : Expr) : MetaM Reified := do
   let facts ← gatherLocalFacts
+  -- One round of conditional-lemma E-matching against the goal + hypothesis subterms; each
+  -- match yields a ground equational fact, handled just like an equality hypothesis.
+  let mut searchSpace : Array Expr := #[target]
+  for (_, a, b, _) in facts.eqs do searchSpace := (searchSpace.push a).push b
+  for (a, b, _) in facts.neqs do searchSpace := (searchSpace.push a).push b
+  let condInsts ← gatherConditionalInstances (collectSubterms searchSpace)
+  let eqFacts := facts.eqs ++ condInsts
   -- Candidate global lemmas: built-ins + goal/hypothesis-relevant `@[grind]` equations.
   let mut relevantOn : Array Expr := #[target]
-  for (_, a, b, _) in facts.eqs do relevantOn := (relevantOn.push a).push b
+  for (_, a, b, _) in eqFacts do relevantOn := (relevantOn.push a).push b
   let mut lemmas := builtinLemmas
   for e in relevantOn do lemmas := lemmas ++ (← gatherGrindEqLemmas e)
   let rules0 ← buildRuleSet lemmas.eraseDups
@@ -53,12 +60,12 @@ def reifyGoal (target : Expr) : MetaM Reified := do
       | some (_, l, r) => do pure (some (l, r, ← reify l, ← reify r))
       | none => pure none
     let mut rules := rules0
-    for (nm, a, b, _) in facts.eqs do
+    for (nm, a, b, _) in eqFacts do
       rules := rules.push nm (← reify a).render (← reify b).render
     let neqs ← facts.neqs.mapM fun (a, b, pf) => do pure (a, b, pf, ← reify a, ← reify b)
     pure (goalEq?, rules, neqs)
   let hypProofs : Std.HashMap String Expr :=
-    facts.eqs.foldl (fun m (nm, _, _, pf) => m.insert nm pf) {}
+    eqFacts.foldl (fun m (nm, _, _, pf) => m.insert nm pf) {}
   return { goalEq?, rules, hypProofs, neqs }
 
 /-- The first local hypothesis whose type is a disjunction `A ∨ B`, for case splitting. -/

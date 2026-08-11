@@ -50,3 +50,13 @@ example (g : Nat → Nat → Nat) (x y a b : Nat)
 theorem egrind_split_clean (f : Nat → Nat) (a b c : Nat)
     (h : a = b ∨ a = c) (h1 : f a ≠ f b) (h2 : f a ≠ f c) : False := by egrind
 #print axioms egrind_split_clean
+
+/-! ## Conditional rewriting via one-round E-matching (M2)
+
+egg alone can't apply a *conditional* rewrite (its side condition is opaque to the e-graph).
+egrind instead E-matches conditional lemmas against the goal's subterms in Lean, discharges the
+side condition (`decide`/assumption), and injects the resulting ground equality as a fact — so
+`a * n / n = a` closes via `Nat.mul_div_cancel` with `0 < n` discharged. -/
+example (a : Nat) : a * 2 / 2 = a := by egrind
+example (a : Nat) : a * 5 / 5 = a := by egrind
+example (a b : Nat) (h : a = b) : a * 3 / 3 = b := by egrind   -- condition + hypothesis together
