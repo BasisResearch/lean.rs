@@ -57,7 +57,9 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
 rhsPat)`. Returns `none` if the theorem is not an unconditional equation or does not reify. -/
 def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
   let info ← getConstInfo name
-  return (← reifyEqType name.toString info.type {}).1
+  try
+    return (← reifyEqType name.toString info.type {}).1
+  catch _ => return none   -- e.g. a variable-headed application: not egg-expressible
 
 /-- A small built-in set of unconditional `Nat` identities, so the common arithmetic goals close
 even before any `@[grind]` lemma is consulted. These are ordinary theorems, reified exactly like

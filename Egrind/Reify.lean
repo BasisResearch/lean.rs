@@ -108,9 +108,13 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
       | .fvar fid =>
         -- A free-variable head (e.g. a hypothesis's function `f` in `f a`): reify structurally
         -- with the variable's *own* symbol as the operator, so `f a` exposes its argument `a`
-        -- and congruence over a hypothesis `a = b` can fire. A theorem-bound head is `?vᵢ`.
+        -- and congruence over a hypothesis `a = b` can fire. A theorem-bound head must FAIL:
+        -- egg's `SymbolLang` has no variable-headed operators — `(?f ?a)` silently fails to
+        -- parse as a rewrite, so a lemma like `map_cons` (RHS applies `?f`) would be counted
+        -- an egg rule yet never fire *and* be excluded from the Lean-side matchers. Failing
+        -- here routes it to stored-pattern/conditional matching instead.
         let head ← match patVar? fid with
-          | some i => pure s!"?v{i}"
+          | some _ => throwError "egrind reify: variable-headed application (not egg-expressible)"
           | none   => internAtom (mkFVar fid)
         let children ← args.toList.mapM (reifyWith patVar?)
         return Sexp.mk head children

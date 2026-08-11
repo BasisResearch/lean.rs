@@ -488,13 +488,15 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
     (derived : Array (Expr × Expr))
     (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
     MetaM (Array MatchInst × ReifyState) := do
-  let (patStr?, rstate) ← forallTelescope src.ty fun xs body => do
-    let some (_, lhs, _) := body.eq? | return (none, rstate)
-    unless lhs.isApp do return (none, rstate)
-    let idxOf : Std.HashMap FVarId Nat :=
-      xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
-    let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) lhs) rstate
-    return (some p.render, rstate)
+  let (patStr?, rstate) ← try
+      forallTelescope src.ty fun xs body => do
+        let some (_, lhs, _) := body.eq? | return (none, rstate)
+        unless lhs.isApp do return (none, rstate)
+        let idxOf : Std.HashMap FVarId Nat :=
+          xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
+        let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) lhs) rstate
+        return (some p.render, rstate)
+    catch _ => pure (none, rstate)
   let some patStr := patStr? | return (#[], rstate)
   let lines ← eg.search_pattern patStr
   let attemptLine (line : String) : MetaM (Option MatchInst) := do
@@ -908,7 +910,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     let ty ← instantiateMVars ldecl.type
     if ty.isForall then
       let nm := s!"hyprule{hri}"
-      let (rule?, rstate') ← reifyEqType nm ty rstate
+      let (rule?, rstate') ← try reifyEqType nm ty rstate catch _ => pure (none, rstate)
       rstate := rstate'
       if let some r := rule? then
         hypRules := hypRules.push r
@@ -1058,7 +1060,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     catch _ => pure #[]
     for (ty, pf) in pairs do
       let nm := s!"projrule{pri}"
-      let (rule?, rstate') ← reifyEqType nm ty rstate
+      let (rule?, rstate') ← try reifyEqType nm ty rstate catch _ => pure (none, rstate)
       rstate := rstate'
       if let some r := rule? then
         hypRules := hypRules.push r
