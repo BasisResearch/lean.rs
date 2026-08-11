@@ -1056,7 +1056,15 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   -- forward chains the stored trigger would miss. `seen` dedups shared instances.
   -- One DB scan yields all three relevance sets (M15).
   let (dbEqs, dbConds, dbStored) ← gatherAllRelevant knownHeads
-  let lemmas := (conditionalLemmas ++ extras ++ dbConds ++ (← gatherMatchEqns known))
+  -- M14: `@[grind funCC]`-tagged functions applied in the goal/context contribute their
+  -- equation lemmas (function congruence up to unfolding).
+  let funCCSet := (Lean.Meta.Grind.grindExt.getState (← getEnv)).funCC
+  let mut funCCEqns : List Name := []
+  for h in knownHeads.toList do
+    if funCCSet.contains h then
+      if let some eqns ← getEqnsFor? h then
+        for e in eqns do funCCEqns := e :: funCCEqns
+  let lemmas := (conditionalLemmas ++ extras ++ dbConds ++ funCCEqns ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
   -- M9: **projection-of-constructor** rules for the structures the goal/hypotheses use, at
   -- their *observed* universe instantiations — `S.f (S.mk …) ⇝ …`, proved by a closed `rfl`
