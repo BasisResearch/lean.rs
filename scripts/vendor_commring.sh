@@ -5,6 +5,7 @@ awk '!/^module$/ && !/^prelude$/ && !/^public section$/' "$src" \
  | perl -pe '
    s/^public import /import /;
    s/Lean\.Meta\.Tactic\.Grind\.Arith\.CommRing/Egrind.Grind.Arith.CommRing/g;
+   s/Lean\.Meta\.Tactic\.Grind\.Arith\.Linear/Egrind.Grind.Arith.Linear/g;
    s/Lean\.Meta\.Tactic\.Grind\.Arith\.Util/Egrind.Grind.Arith.Util/g;
    s/Lean\.Meta\.Tactic\.Grind\.Arith\.EvalNum/Egrind.Grind.Arith.EvalNum/g;
    s/Lean\.Meta\.Tactic\.Grind\.Arith\.Insts/Egrind.Grind.Arith.Insts/g;
