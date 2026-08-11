@@ -295,8 +295,16 @@ a mechanical vendoring step:
   grind's solvers," per-theory.
 
 M0–M2 needed **no** fundamental design change (the recurring finding above). M3 is the first
-milestone that does: it requires choosing A/B/C before implementation. **Stopping here per the
-session goal** ("implement … or stop when we need a fundamental change in the design").
+milestone that does: it requires choosing A/B/C before implementation.
+
+**Decision: B (the `Goal`-over-egg shim).** Design captured in `M3_SHIM_DESIGN.md`, with the Order
+solver's exact interface surface (monad stack, ~20 core functions, the self-contained
+`Order/Proof.lean` proof production — the soundness win). One scope reality the interface analysis
+surfaced: `Order/Types.lean` **`public import`s all of grind's `Types.lean`** (2092 lines, with
+its own closure — `Sym.SymM`, `Canon`, …), so the shim must reproduce a sizeable slice of grind's
+core API (or vendor `Types.lean` and surgically egg-back its e-graph internals). M3-B is therefore
+a substantial multi-file build, spiked first on Order (negative-cycle refutation) before the other
+four solvers — the next milestone, cleanly scoped, no further design fork in sight.
 
 ## Status (this session)
 
