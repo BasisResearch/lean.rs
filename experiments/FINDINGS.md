@@ -569,9 +569,16 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     whereas cutsat's `Int`-direct path offloads normalization to grind's core.) The fix is a focused
     driver step: normalize each fed ordering fact to `p ≤ 0` (or `p < 0`) with a proof
     (`Int.sub_nonpos_of_le`-style) before feeding — or route `Int` through the self-normalizing
-    `toLinearExpr`-based assertion. The equality path (`processNewIntEq`, which self-normalizes via
-    `exprAsPoly`) needs a parallel check. **No design fork** — a bounded normalization pass in the
-    cutsat driver is the last mile.
+    `toLinearExpr`-based assertion. **This normalization is now implemented** (`normOrdFact` in the
+    driver, via `Int.sub_nonpos_of_le`/`sub_neg_of_lt` + contrapositives) and it works: feeding
+    `1 ≤ x`, `x ≤ 0` now *asserts* both constraints (a `Var` is created — `hasAssignment` is `false`,
+    so `check` runs the search). **But the search still doesn't close** the trivial bound conflict
+    `x ≥ 1 ∧ x ≤ 0`, and the equality path (`2*x = 1`) creates no `Var` (`isIntTerm`/`processNewIntEq`
+    bails before `toPoly`). So the real last mile is a **cutsat search-internals debugging pass** —
+    bound-propagation → conflict → `closeGoal` on the `searchAssignment`/`findCase` path, plus the
+    `Int`-equality reification gate — one layer deeper than fact-feeding. Still **no design fork**:
+    the shim's `closeGoal`/state are wired (the other four solvers close through them); cutsat's
+    search loop just needs the reify/propagation debugging carried one level further.
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`

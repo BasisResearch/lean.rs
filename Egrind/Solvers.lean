@@ -531,10 +531,36 @@ Unlike linarith (rational Fourier–Motzkin), cutsat is complete for `Int`: it r
 `2*x = 1` that have no *integer* solution. The driver feeds ordering + equality/disequality facts
 (registering each proof for `mkEqTrueProof`/`mkEqFalseProof`/`mkEqProof`), then runs `check`. -/
 
+/-- Normalize an `Int` ordering fact `a ⋈ b` to cutsat's expected `(a - b) ⋈ 0` form, carrying the
+proof through (`Int.sub_nonpos_of_le`/`sub_neg_of_lt` for a true fact; the contrapositive via
+`Int.le_of_sub_nonpos`/`lt_of_sub_neg` for a false one). grind's core normalizer does this before a
+fact reaches cutsat's `Int`-direct propagator (`toPolyLe?` requires the RHS to be the literal `0`);
+egrind's shim stubs that normalizer, so the driver does it. Non-`Int` facts pass through unchanged. -/
+def normOrdFact (o : OrdFact) : MetaM OrdFact := do
+  let some (kind, a, b) := parseOrderCnstr? o.e | return o
+  unless ← isDefEq (← inferType a) (mkConst ``Int) do return o
+  let ab ← mkAppM ``HSub.hSub #[a, b]
+  let zero := mkIntLit 0
+  let e' ← match kind with
+    | .le => mkAppM ``LE.le #[ab, zero]
+    | .lt => mkAppM ``LT.lt #[ab, zero]
+  let h' ← if o.eqTrue then
+    match kind with
+    | .le => mkAppM ``Int.sub_nonpos_of_le #[o.h]
+    | .lt => mkAppM ``Int.sub_neg_of_lt #[o.h]
+  else
+    withLocalDeclD `hn e' fun hn => do
+      let back ← match kind with
+        | .le => mkAppM ``Int.le_of_sub_nonpos #[hn]
+        | .lt => mkAppM ``Int.lt_of_sub_neg #[hn]
+      mkLambdaFVars #[hn] (mkApp o.h back)
+  return { e := e', eqTrue := o.eqTrue, h := h' }
+
 /-- Run grind's vendored cutsat search in `GoalM`: feed ordering facts (`propagateLe`/`propagateLt`),
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
-def runCutsatSolver (ords : Array OrdFact) (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+def runCutsatSolver (ords0 : Array OrdFact) (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+  let ords ← ords0.mapM fun o => normOrdFact o
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
     if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
