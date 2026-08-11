@@ -392,12 +392,14 @@ Implemented and tested, all `#print axioms`-clean (no egg oracle):
 - **M2** — case splitting on disjunction hypotheses; the **incremental e-graph handle**; the
   **saturating** Lean E-match loop (conditional equations + forward rules, to fixpoint) that
   drives it; forward-to-`True` closure and multi-pattern/chaining forward triggers.
-- **M3-B (Order spike)** — grind's **vendored, unchanged** Order theory solver runs on the
-  `Goal`-over-egg **shim** (`Egrind/Grind/Shim.lean` + `Egrind/Grind/Order/*` + `Egrind/Solvers.lean`),
-  closing negative-cycle refutations and transitive positive goals over `Int`, integrated into the
-  `egrind` tactic. The shim is ~180 lines (not the thousands the design doc feared): the Order
-  algorithm touches a ~15-symbol slice of `GoalM`/`Goal`, and grind's 2092-line `Types.lean`
-  closure is pulled only by the *structure detection* the driver bypasses.
+- **M3-B (Order solver + equality exchange)** — grind's **vendored, unchanged** Order theory solver
+  runs on the `Goal`-over-egg **shim** (`Egrind/Grind/Shim.lean` + `Egrind/Grind/Order/*` +
+  `Egrind/Solvers.lean`), closing negative-cycle refutations, transitive positive goals, and
+  refutations that route through **egg's congruence closure** (the egg↔solver equality exchange),
+  all over `Int` and integrated into the `egrind` tactic. The shim is ~180 lines (not the thousands
+  the design doc feared): the Order algorithm touches a ~15-symbol slice of `GoalM`/`Goal`, and
+  grind's 2092-line `Types.lean` closure is pulled only by the *structure detection* the driver
+  bypasses. Satisfiable goals fail cleanly (soundness tests).
 
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
 needed** at any milestone — including M3, the one that surfaced a design *fork*. The fork (grind's
