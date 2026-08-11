@@ -159,6 +159,12 @@ def pushEqTrue (e h : Expr) : GoalM Unit :=
 def pushEqFalse (e h : Expr) : GoalM Unit :=
   modify fun g => { g with pushedEqFalses := g.pushedEqFalses.push (e, h) }
 
+/-- grind's `pushNewFact`: hand a freshly-derived fact (a proof of some `Prop`) back to the core
+loop. egrind's driver is the loop and asserts the facts it needs directly, so the shim records
+nothing here — only CommRing's field/inverse path calls it, which the ring slice does not exercise. -/
+def pushNewFact (_h : Expr) : GoalM Unit :=
+  return ()
+
 /-- Is `e` a term the core has seen? (Gates propagation only.) The spike treats every term the
 solver asks about as internalized; egg-backing this is the deeper equality-exchange step. -/
 def alreadyInternalized (_e : Expr) : GoalM Bool :=
@@ -202,13 +208,16 @@ Order solver did. This section supplies that slice over the shim:
 structure Config where
   /-- Is the AC solver enabled? (Always yes in egrind's AC driver.) -/
   ac      : Bool := true
-  /-- Is the ring solver enabled? egrind does not wire CommRing into the AC slice, so this stays
-  `false`; it gates only AC's "is this op already owned by an arith module?" filter. -/
-  ring    : Bool := false
+  /-- Is the ring solver enabled? Enabled: the CommRing driver's `internalize` gates on it. AC's
+  "is this op already owned by an arith module?" filter also reads it but egrind stubs that to
+  `false` regardless, so enabling `ring` does not perturb the AC slice. -/
+  ring    : Bool := true
   /-- Completion-step budget (grind's `acSteps`). Large enough that the tests never hit it. -/
   acSteps : Nat := 100000
   /-- Buchberger-step budget (grind's `ringSteps`). Large enough that the tests never hit it. -/
   ringSteps : Nat := 100000
+  /-- Exponent threshold for numeric evaluation (grind's `exp`). -/
+  exp : Nat := 256
 
 def getConfig : GoalM Config :=
   return {}
@@ -227,10 +236,10 @@ macro (priority := high) "reportDbgIssue!" _s:(interpolatedStr(term) <|> term) :
 def getGeneration (_e : Expr) : GoalM Nat :=
   return 0
 
-/-- Core internalization (grind's `internalize (e) (generation)`). AC calls this on a discovered
-neutral element to register it with core; the egrind driver internalizes the terms it cares about
-itself, so a no-op is sound. -/
-def internalize (_e : Expr) (_generation : Nat) : GoalM Unit :=
+/-- Core internalization (grind's `internalize (e) (generation) (parent? := none)`). AC and CommRing
+call this on newly-built terms (neutral elements, ring inverses, …) to register them with core; the
+egrind driver internalizes the terms it cares about itself, so a no-op is sound. -/
+def internalize (_e : Expr) (_generation : Nat) (_parent? : Option Expr := none) : GoalM Unit :=
   return ()
 
 /-- grind's light preprocessing of a term before internalizing. AC applies it to the neutral
@@ -241,6 +250,16 @@ def preprocessLight (e : Expr) : GoalM Expr :=
 /-- Debug-invariant checks are off in egrind. -/
 def isDebugEnabled : GoalM Bool :=
   return false
+
+/-- grind's e-graph canonicalizer, as identity. grind canonicalizes to maximize structural sharing
+and hit e-graph lookups; egrind's solvers key terms structurally regardless, so identity is sound
+(the `MonadCanon` docstring confirms the `MetaM` instance is the identity). -/
+def canon (e : Expr) : GoalM Expr :=
+  return e
+
+/-- grind's hash-consing (`shareCommon`), as identity. Only affects sharing, never soundness. -/
+def shareCommon (e : Expr) : GoalM Expr :=
+  return e
 
 /-- Register the proof of an equality `a = b` the driver is about to feed a solver. -/
 def registerEqProof (a b h : Expr) : GoalM Unit :=
@@ -281,17 +300,3 @@ def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Exp
     return e
 
 end Egrind.Grind
-
-/-! ## CommRing stubs
-
-AC's operator filter (`isArithOpInOtherModules`) asks whether the operand type is already a
-`CommRing`/`CommSemiring` owned by grind's ring modules — but only when `Config.ring` is set, which
-egrind's AC slice leaves `false`, so these are never reached at runtime. They exist only so the
-vendored filter typechecks without pulling grind's CommRing closure. -/
-namespace Egrind.Grind.Arith.CommRing
-open Lean Meta Egrind.Grind
-
-def getCommRingId? (_ : Expr) : GoalM (Option Nat) := return none
-def getCommSemiringId? (_ : Expr) : GoalM (Option Nat) := return none
-
-end Egrind.Grind.Arith.CommRing

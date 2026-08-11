@@ -1,6 +1,8 @@
 import Egrind.Grind.Order.Assert
 import Egrind.Grind.AC.Eq
 import Egrind.Grind.AC.Internalize
+import Egrind.Grind.Arith.CommRing.EqCnstr
+import Egrind.Grind.Arith.CommRing.Internalize
 import Egrind.Reify
 import Egrind.Reconstruct
 import EGraph
@@ -364,5 +366,72 @@ elab "egrind_ac" : tactic => do
   let goal ← Elab.Tactic.getMainGoal
   unless ← trySolveAC goal do
     throwError "egrind_ac: the AC solver derived no contradiction"
+
+/-!
+## M3 CommRing driver — grind's vendored commutative-ring solver on the shim
+
+The ring slice (`Egrind.Grind.Arith.CommRing.*`) runs grind's **vendored, unchanged** Gröbner/
+Buchberger completion core against the shim. The driver is the AC one, adapted to the ring API:
+
+- **internalize** each side of the fed (dis)equalities. CommRing's `internalize` runs grind's own
+  structure detection (`RingId`): it synthesizes the `CommRing`/`Ring`/`Semiring`/`IsCharP`/… instances
+  for the operand type (`Int`, `Rat`, any `CommRing`) and reifies the term into a `Poly`. (Unlike
+  Order, the driver does *not* hand-build the structure — the vendored detection works over the shim.)
+- **register the proof** of each fed fact, then feed it via `processNewEq`/`processNewDiseq`. The
+  proof-certificate core (`Proof`) closes a `.core` step by asking the shim for that fed proof back
+  (`mkEqProof`/`mkDiseqProof`), so the final `False` term is built from `Init.Grind.Ring` lemmas +
+  the polynomial certificate — **no egg oracle**.
+- **`check`** runs completion to fixpoint (orient equations into a Gröbner basis by superposition,
+  reduce disequalities against it) and calls `closeGoal` when a disequality's `lhs - rhs` polynomial
+  reduces to `0`.
+
+**Scope (spike).** Commutative-ring equalities provable by polynomial identity — distributivity,
+factoring, `(a+b)^2 = a^2+2ab+b^2`, and rewriting from ring-equation hypotheses — over `Int` (and any
+`CommRing`). Field/inverse reasoning is vendored but not exercised (its `pushNewFact` path is stubbed). -/
+
+/-- Run grind's vendored CommRing completion in `GoalM`: internalize + feed every equality and
+disequality (registering each proof), then run `check` to fixpoint. Returns the solver's `False`
+proof if the goal closed by refutation. -/
+def runRingSolver (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+  for p in eqs ++ diseqs do
+    Egrind.Grind.Arith.CommRing.internalize p.a none
+    Egrind.Grind.Arith.CommRing.internalize p.b none
+  for e in eqs do
+    registerEqProof e.a e.b e.h
+    Egrind.Grind.Arith.CommRing.processNewEq e.a e.b
+  for d in diseqs do
+    registerDiseqProof d.a d.b d.h
+    Egrind.Grind.Arith.CommRing.processNewDiseq d.a d.b
+  discard <| Egrind.Grind.Arith.CommRing.check
+  return (← get).falseProof?
+
+/-- Try to close `goal` with grind's vendored CommRing solver on the shim (same two shapes as the AC
+driver: an equality goal is proved by refuting its negation; otherwise refute directly). -/
+def trySolveRing (goal : MVarId) : MetaM Bool := goal.withContext do
+  let (eqs, diseqs) ← collectACHyps
+  let target ← instantiateMVars (← goal.getType)
+  if let some (_, a, b) := target.eq? then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let (fp?, _) ← (runRingSolver eqs (diseqs.push { a, b, h := hfv })).run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)
+      | none    => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  let (fp?, _) ← (runRingSolver eqs diseqs).run
+  let some falseProof := fp? | return false
+  if ← isDefEq target (mkConst ``False) then
+    goal.assign (← mkExpectedTypeHint falseProof target)
+  else
+    goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
+  return true
+
+/-- Spike tactic: close a goal with grind's vendored CommRing theory solver on the egg-backed shim. -/
+elab "egrind_ring" : tactic => do
+  let goal ← Elab.Tactic.getMainGoal
+  unless ← trySolveRing goal do
+    throwError "egrind_ring: the CommRing solver derived no contradiction"
 
 end Egrind

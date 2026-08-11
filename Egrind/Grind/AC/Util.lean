@@ -80,15 +80,12 @@ private def notAssoc : Std.HashSet Name :=
 Returns `true` if `op` is an arithmetic operator supported in other modules.
 Remark: `f == op.getAppFn!`
 -/
-private def isArithOpInOtherModules (op : Expr) (f : Expr) : GoalM Bool := do
+private def isArithOpInOtherModules (_op : Expr) (_f : Expr) : GoalM Bool := do
+  -- egrind's AC slice leaves `Config.ring := false`, so grind's "is this op already owned by a ring
+  -- module?" filter is always short-circuited. The upstream body called
+  -- `Arith.CommRing.getCommRingId?`/`getCommSemiringId?`; egrind now vendors the *real* CommRing
+  -- detection under those names, and AC never needs it, so this filter is simplified to `false`.
   unless (← getConfig).ring do return false
-  -- Remark: if `ring` is disabled we could check whether `cutsat` is enabled and discard `+` and `-`, but this is just a filter.
-  let .const declName _ := f | return false
-  if declName == ``HAdd.hAdd || declName == ``HMul.hMul || declName == ``HSub.hSub || declName == ``HDiv.hDiv || declName == ``HPow.hPow then
-    if op.getAppNumArgs == 4 then
-      let α := op.appFn!.appFn!.appArg!
-      if (← Arith.CommRing.getCommRingId? α).isSome then return true
-      if (← Arith.CommRing.getCommSemiringId? α).isSome then return true
   return false
 
 def getTermOpIds (e : Expr) : GoalM (List Nat) := do

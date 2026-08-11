@@ -473,24 +473,37 @@ Implemented and tested, all `#print axioms`-clean (no egg oracle):
   are imported straight from the loaded grind. The shim gained one `Config` slice, four sound stubs,
   and `mkEqProof`/`mkDiseqProof` (the AC↔core proof exchange, from driver-registered provenance).
 
-- **M3-D (CommRing solver) — foundation vendored, core in progress.** The commutative-ring
-  Buchberger engine (grind's largest solver, ~3.4K lines) is underway on the same shim. Vendored and
-  **building**: the data model (`Types`), the 4-monad hierarchy (`MonadCanon`/`MonadRing`/
-  `MonadSemiring` + `RingM`/`SemiringM`/`NonCommRingM`/`NonCommSemiringM`), operator construction
-  (`Functions`), denotation (`DenoteExpr`), and invariants (`Inv`). Shim additions: `Config.ringSteps`,
-  a no-op `reportIssue!`/`reportDbgIssue!` macro (at higher `priority` so it wins the parse over
-  grind's identically-named macros, also in scope via `import Lean`). The core (`Reify`/`SafePoly`/
-  `EqCnstr`/`Proof`/`Internalize`) + the Groebner driver remain. Two findings already surfaced, both
-  confirming the design holds (no fork) but raising the *vendoring-hygiene* cost:
-  - **`MonadCanon` is grind's own `GoalM`-decoupling seam** — its docstring says the `MetaM` instance
-    "is just the identity function", which is exactly what the shim uses (`canonExpr e := return e`,
-    `synthInstance? := Meta.synthInstance?`). Canonicalization is a sharing optimization; identity is
-    sound (the ring keys terms structurally regardless). So CommRing needs **no fundamental change**.
-  - **Public-name clashes are pervasive here, unlike AC.** grind scattered ~16 *public* helper
-    extension methods into the shared `Lean.Grind.CommRing.*` namespace (`Poly.mulM`/`combineM`/
-    `spolM`/`findSimp?`/`Expr.denoteExpr`/…), all loaded via `import Lean`. Each must be renamed in the
-    vendored copy (grind's private defs, by contrast, are mangled and never clash — the AC lesson).
-    This is a mechanical but broad rename pass across the core files, the main remaining cost.
+- **M3-D (CommRing solver), landed.** grind's **vendored, unchanged** commutative-ring Gröbner/
+  Buchberger engine (its largest solver, ~3.4K lines across 20 files) now runs on the same shim and
+  closes ring identities over `Int`/any `CommRing` — distributivity, `(a+b)^2`/`(a+b)^3` expansion,
+  difference-of-squares, substitution from ring-equation hypotheses, and inconsistent-hypothesis
+  refutation — all `#print axioms`-clean (a polynomial certificate over `Init.Grind.Ring`, no egg
+  oracle), and integrated into the `egrind` tactic. Vendored: `Types`, the 4-monad hierarchy
+  (`MonadCanon`/`MonadRing`/`MonadSemiring` + `RingM`/`SemiringM`/`NonComm*`), `Functions`,
+  `DenoteExpr`, `Inv`, `RingId` (structure detection), `SafePoly`, `Reify`, `EqCnstr` (completion),
+  `Proof` (certificates), `Internalize`, plus Arith-shared `Util`/`EvalNum`/`Insts`. The prediction
+  held: **no fundamental design change**; but CommRing exercised the shim/vendoring harder than
+  AC/Order and surfaced four reusable findings:
+  - **`MonadCanon` is grind's own `GoalM`-decoupling seam.** Its docstring says the `MetaM` instance
+    "is just the identity function" — exactly what the shim uses (`canonExpr e := return e`,
+    `synthInstance? := Meta.synthInstance?`). Canonicalization is a sharing optimization, sound to drop.
+  - **Public-name clashes are pervasive here, unlike AC.** grind scattered ~16 *public* helper methods
+    into the shared `Lean.Grind.CommRing.*` namespace (`Poly.mulM`/`combineM`/`spolM`/`findSimp?`/
+    `Expr.denoteExpr`/…), all loaded via `import Lean`, so each is renamed in the vendored copy
+    (`mulM`→`mulRM`, `denoteExpr`→`denoteE`, …) — grind's *private* defs are mangled and never clash.
+    A scripted transform (`scripts/vendor_commring.sh`) applies these renames + namespace/import
+    retargeting + trace stripping uniformly; the `reportIssue!` macro is shadowed at higher `priority`.
+  - **`GrindM` collapses to the shim's `GoalM`.** grind's base monad below `GoalM` doesn't exist in the
+    shim; a `[MonadLiftT GrindM m]` bound (in the reifier) stays stuck until `GrindM`→`GoalM` is renamed.
+  - **The load-bearing correctness fix: `ptrEq` → `isDefEq` for instance checks.** grind's `isSameExpr`
+    is pure `ptrEq`, sound only because grind hash-conses every internalized term. With identity `canon`
+    the reifier's `isMulInst`/`isAddInst`/… compare the goal's operator instance against a *freshly
+    synthesized* one — different pointers — so reification silently treated every ring term as an opaque
+    variable and **no goal closed**. Replacing those seven checks with `isDefEq` fixes it. (Term-atom
+    identity via the `ExprPtr`-keyed `varMap` still works: goal subterms already share pointers from the
+    elaborator's maximal sharing — the same reason AC/Order worked — so only the synthesized-vs-goal
+    instance comparison needed defeq.) A term that never appears inside a ring operator (a bare atomic
+    side of an equation) is never a ring variable — that reasoning belongs to cutsat, not the ring solver.
 
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
 needed** at any milestone — including M3, the one that surfaced a design *fork*. The fork (grind's
@@ -507,5 +520,9 @@ Remaining (well-scoped engineering, not design risk): full **e-class** E-matchin
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
-then the **arith trio** (linarith/cutsat/comm-ring) on the same shim; performance (the batched
-handle is in place — now measure), elab-time panic-safety, and a grind test-suite port (M4).
+CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
+then **linarith + cutsat** (the rest of the arith trio; cutsat wraps the now-landed CommRing) on the
+same shim; performance (the batched handle is in place — now measure), elab-time panic-safety, and a
+grind test-suite port (M4). Four solvers (Order, AC, **CommRing**) now run vendored-unchanged on the
+one shim — the "reuse grind's solvers" thesis is demonstrated across graph-, completion-, and
+Gröbner-style engines.
