@@ -887,12 +887,30 @@ partial def satLoop (goal : MVarId) (target : Expr)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
 
+/-- The `ite`/`dite` **conditions living only in the e-graph** (e.g. introduced by a
+`filter_cons` instance), parsed back through the inverse table — split candidates the
+goal/hypothesis subterm scan cannot see (M11). -/
+def graphIteConds (eg : EGraph) (rstate : ReifyState) : MetaM (Array Expr) := do
+  let mut out : Array Expr := #[]
+  for pat in ["(ITE ?v0 ?v1 ?v2)", "(DITE ?v0 ?v1 ?v2)"] do
+    for line in (← eg.search_pattern pat).splitOn "\n" do
+      if line.isEmpty then continue
+      for f in line.splitOn "\t" do
+        if f.startsWith "#" then continue
+        let toks := f.splitOn " "
+        let v :: rest := toks | continue
+        unless v == "?v0" do continue
+        if let some c := parseClassRepr? rstate (" ".intercalate rest) then
+          unless out.contains c do out := out.push c
+  return out
+
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
 def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
     (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
-    (maxInstances : Nat := 1000) : MetaM Bool := goal.withContext do
+    (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none) :
+    MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
   -- M9 constructor distinctness: `noConfusion` disequalities between differently-headed
@@ -1103,6 +1121,10 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules
-  satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0
+  let closed ← satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0
+  unless closed do
+    if let some ref := graphConds? then
+      ref.set (← graphIteConds st.eg st.rstate)
+  return closed
 
 end Egrind

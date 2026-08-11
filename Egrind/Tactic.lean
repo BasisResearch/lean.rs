@@ -453,17 +453,29 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       egrindCore goal p splits resolved
       return
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
+  let graphConds ← IO.mkRef (#[] : Array Expr)
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
-      (maxInstances := p.maxInstances) then
+      (maxInstances := p.maxInstances) (graphConds? := some graphConds) then
     trace[Egrind] "closed via the egg saturation core"; return
   -- 3. M5: grind-parity case split — collect candidates (`∨` hyps, `[grind cases]` inductives,
   -- `ite`/`dite` conditions, `match` applications, `splitImp` antecedents), select the best by
   -- grind's heuristic, and recurse under the split budget. grind's counter rule: the first
   -- branch of a non-recursive split is free; every other branch decrements.
   if splits > 0 then
-    let cands ← goal.withContext <|
+    let mut cands ← goal.withContext <|
       collectSplitCandidates goal resolved p.splitIte p.splitImp p.splitIndPred
+    -- M11: `ite` conditions that exist only inside the e-graph (from rule instances the
+    -- subterm scan cannot see) are split candidates too.
+    if p.splitIte then
+      let mut idx := cands.size
+      let gcs ← graphConds.get
+      unless gcs.isEmpty do trace[Egrind] "graph-derived ite conditions: {gcs}"
+      for c in gcs do
+        if !c.hasLooseBVars && !(← goal.withContext (isDecidedCond c)) then
+          if (← goal.withContext (try isProp c catch _ => pure false)) then
+            cands := cands.push { kind := .em c, numCases := 2, idx }
+            idx := idx + 1
     if let some c := selectSplit? cands then
       let branchBudget := fun (i : Nat) => if i == 0 && !c.isRec then splits else splits - 1
       match c.kind with
