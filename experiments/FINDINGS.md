@@ -360,11 +360,28 @@ Findings / gotchas that mattered:
   (they use grind's *e-graph* proof extraction `mkEqProof`/`mkEqTrueProof` and the propagator
   attribute — the egrind driver is the loop, and asserts constraints directly).
 
-**Still deferred (next M3 steps, no design fork in sight):** the egg↔solver *equality exchange*
-(feed egg's merges to `processNewEq`, feed the solver's `pushEq*` back into egg — the reads
-`isEqv`/`isEqTrue`/… are sound conservative stubs for now, since they gate only propagation, not
-the refutation); offset/ring support (`ringId?`) and grind's automatic structure detection; then
-the other four solvers (AC, then the arith trio) on the same shim.
+**egg↔solver equality exchange, landed.** The Order solver no longer runs standalone: the driver
+reifies the order atoms onto egrind's egg e-graph, asserts the goal's equality hypotheses as ground
+rewrites, and **saturates**, so egg computes congruence closure. Every atom pair egg then merges is
+fed to the solver as a pair of equality edges (`le_of_eq_1`/`le_of_eq_2`), justified by the equality
+proof **reconstructed from egg's explanation** (M1.B's path-addressed replay — a congruence step
+`f x = f y` from `x = y` is exactly "rule `eqhyp` at subterm path", which reconstruct already
+handles). So `x = y, a ≤ f x, f y < a ⊢ False` closes: the negative cycle routes `a → f x → f y → a`
+through the egg-derived `f x = f y`, and the final `False` proof fuses the Order lemmas with egg's
+reconstructed equality chain — axiom-clean (`[propext, Classical.choice, Quot.sound]`), no oracle.
+This is the plan's central M3 claim ("egg's e-graph and grind's theory solvers exchange
+equalities") demonstrated end-to-end. Findings:
+- **The exchange reuses M1.B verbatim.** No inverse reifier was needed for this direction: matching
+  is atom-pairwise in Lean (`are_equal (reify aᵢ) (reify aⱼ)`), and the proof replays onto the real
+  `Expr`s — the same sound Lean-`Expr` subset M2 settled on. Feeding the solver's *own* `pushEq*`
+  back into egg (the reverse direction) is still open, but isn't needed for refutation.
+- **Congruence is egg's, for free.** Asserting `x = y` and adding `f x`/`f y` as nodes, then
+  `saturate`, merges them by egg's built-in congruence — no rewrite rule required.
+
+**Still deferred (next M3 steps, no design fork in sight):** the reverse exchange direction (solver
+`pushEq*` → egg); offset/ring support (`ringId?`) and grind's automatic structure detection; then
+the other four solvers (AC, then the arith trio) on the same shim — AC/arith reason over the
+e-graph, so they will lean on this equality exchange, unlike pure Order.
 
 ## Status (this session)
 

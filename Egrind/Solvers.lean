@@ -1,4 +1,8 @@
 import Egrind.Grind.Order.Assert
+import Egrind.Reify
+import Egrind.Reconstruct
+import EGraph
+import EggExpl
 import Lean.Elab.Tactic
 
 /-!
@@ -15,12 +19,20 @@ hands that proof back to close the goal.
 kernel-checked, egg-oracle-free refutation. The proof comes entirely from `Init.Grind.Order`
 lemmas (via the vendored `Order/Proof.lean`), so `#print axioms` shows no egg axiom.
 
+**egg↔solver equality exchange (implemented).** The solver does not just run standalone: the
+driver reifies the order atoms onto egrind's egg e-graph, asserts the goal's equality hypotheses,
+and **saturates**, so egg computes congruence closure (e.g. `x = y ⊢ f x = f y`). Every atom pair
+egg then merges is fed to the Order solver as a pair of equality edges (`le_of_eq_1`/`le_of_eq_2`),
+justified by the equality proof **reconstructed from egg's explanation** (M1.B). So a refutation can
+route through an egg-derived equality, and the final `False` proof fuses the Order lemmas with
+egg's reconstructed equality chain — still kernel-checked, still no oracle.
+
 **Scope (spike).** Pure preorders/partial/linear orders with **no offsets** (`ringId? := none`):
-the difference-logic graph closes negative cycles like `a ≤ b, b ≤ c, c < a ⊢ False` and
-transitive chains. grind's automatic structure detection (`Order/StructId.lean`, which pulls in
-CommRing) is bypassed — the driver synthesizes the order instances directly. Offset/ring support
-and the egg↔solver equality exchange (feeding egg's merges to the solver, and its `pushEq*` back
-to egg) are the next steps, per the design doc.
+the difference-logic graph closes negative cycles like `a ≤ b, b ≤ c, c < a ⊢ False`, transitive
+chains, and cycles that need an egg-derived equality. grind's automatic structure detection
+(`Order/StructId.lean`, which pulls in CommRing) is bypassed — the driver synthesizes the order
+instances directly. Offset/ring support and feeding the solver's own `pushEq*` back into egg (the
+reverse direction) remain the next steps, per the design doc.
 -/
 
 open Lean Meta
@@ -29,6 +41,10 @@ open Egrind.Grind (GoalM Goal closeGoal)
 open Egrind.Grind.Order
 
 namespace Egrind
+
+/-- A default `Sexp` handle, so `Array Sexp` supports `!`-indexing (the fallback is never reached —
+every index is in bounds). -/
+instance : Inhabited Sexp := ⟨Sexp.atom "_"⟩
 
 /-- Recognize an order constraint `a ≤ b` / `a < b` in a hypothesis type. -/
 def parseOrderCnstr? (ty : Expr) : Option (CnstrKind × Expr × Expr) :=
@@ -63,6 +79,61 @@ def collectOrderHyps : MetaM (Option (Expr × Array OrderHyp)) := do
   match type? with
   | some t => return some (t, hyps)
   | none   => return none
+
+/-- Collect the equality hypotheses `a = b` from the local context, as `(a, b, proof)`. These
+seed egg's congruence closure for the equality exchange. -/
+def collectEqHyps : MetaM (Array (Expr × Expr × Expr)) := do
+  let mut out : Array (Expr × Expr × Expr) := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if let some (_, a, b) := ty.eq? then
+      out := out.push (a, b, ldecl.toExpr)
+  return out
+
+/-- The egg↔solver equality exchange. Reify the order `atoms` onto one egg e-graph, assert the
+equality hypotheses as ground rewrites, saturate (egg computes congruence closure), then for every
+atom pair egg has merged, reconstruct the equality proof from egg's explanation (M1.B). Returns,
+per merged pair, `(i, j, atoms[i], atoms[j], proof : atoms[i] = atoms[j])` with `i`/`j` the atoms'
+indices (which are their `NodeId`s in the struct built over the same array). No egg oracle: the
+proof is replayed onto the real terms and kernel-checked. -/
+def eggEqualAtomPairs (atoms : Array Expr) (eqHyps : Array (Expr × Expr × Expr)) :
+    MetaM (Array (Nat × Nat × Expr × Expr × Expr)) := do
+  if atoms.size < 2 then return #[]
+  let eg ← EGraph.new
+  -- Reify atoms and the equality-hypothesis sides on one shared atom table.
+  let ((atomS, hypS), _) ← ReifyM.run do
+    let atomS ← atoms.mapM Egrind.reify
+    let hypS ← eqHyps.mapM fun (a, b, _) => do pure (← Egrind.reify a, ← Egrind.reify b)
+    pure (atomS, hypS)
+  for s in atomS do eg.add s
+  -- Assert each equality hypothesis as a named ground rewrite; record its proof for reconstruction.
+  let mut hypProofs : Std.HashMap String Expr := {}
+  for h : k in [0:eqHyps.size] do
+    let (_, _, pf) := eqHyps[k]
+    let (sa, sb) := hypS[k]!
+    let nm := s!"eqhyp{k}"
+    eg.add sa; eg.add sb; eg.assert nm sa sb
+    hypProofs := hypProofs.insert nm pf
+  eg.saturate
+  -- Every atom pair egg merged becomes an equality edge for the solver.
+  let mut out : Array (Nat × Nat × Expr × Expr × Expr) := #[]
+  for i in [0:atoms.size] do
+    for j in [i+1:atoms.size] do
+      if ← eg.are_equal atomS[i]! atomS[j]! then
+        let expl ← eg.explain atomS[i]! atomS[j]!
+        let (cur, proof) ← reconstruct atoms[i]! expl hypProofs   -- proof : atoms[i] = cur
+        if ← isDefEq cur atoms[j]! then
+          out := out.push (i, j, atoms[i]!, atoms[j]!, ← mkExpectedTypeHint proof (← mkEq atoms[i]! atoms[j]!))
+  return out
+
+/-- Feed an egg-derived equality `a = b` (with `u`/`v` their `NodeId`s) to the Order solver as the
+pair of edges `a ≤ b` and `b ≤ a` (grind's `processNewEq` core, non-ring branch). -/
+def assertEqEdges (u v : NodeId) (a b h : Expr) : OrderM Unit := do
+  let h₁ := mkApp3 (← mkLePreorderPrefix ``Grind.Order.le_of_eq_1) a b h
+  let h₂ := mkApp3 (← mkLePreorderPrefix ``Grind.Order.le_of_eq_2) a b h
+  addEdge u v {} h₁
+  addEdge v u {} h₂
 
 /-- Build an order `Struct` for `type` over the given atoms (its nodes), synthesizing the order
 instances directly (bypassing grind's CommRing-coupled structure detection). Pure preorder: no
@@ -105,9 +176,11 @@ def buildStruct (type : Expr) (atoms : Array Expr) : GoalM (Nat × Std.HashMap E
 
 /-- The full solver run in `GoalM`: build the struct over all mentioned atoms, assert every
 `trueHyps` constraint through grind's vendored `assertIneqTrue` (with `pf : e`) and every
-`falseHyps` constraint through `assertIneqFalse` (with `pf : ¬e`, for goal negation), and return
-the solver's `False` proof if it closed the goal. -/
-def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp) : GoalM (Option Expr) := do
+`falseHyps` constraint through `assertIneqFalse` (with `pf : ¬e`, for goal negation), then run the
+**egg↔solver equality exchange** — feed every atom pair egg merges (given the equality hypotheses
+`eqHyps`) to the solver as equality edges — and return the solver's `False` proof if it closed. -/
+def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp)
+    (eqHyps : Array (Expr × Expr × Expr)) : GoalM (Option Expr) := do
   -- Distinct atoms (structural), in first-seen order, over both constraint sets.
   let mut atoms : Array Expr := #[]
   let mut seen : Std.HashSet Expr := {}
@@ -127,6 +200,9 @@ def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp) : GoalM (
     let c : Cnstr NodeId := { kind := h.kind, u := cu, v := cv, k := 0, e := h.e, h? := none }
     let he ← mkEqFalse h.pf           -- `he : (a ⋈ b) = False`  (from `h.pf : ¬ (a ⋈ b)`)
     OrderM.run structId (assertIneqFalse c h.e he)
+  -- Equality exchange: egg's congruence merges become order equality edges (indices are NodeIds).
+  for (i, j, a, b, proof) in ← eggEqualAtomPairs atoms eqHyps do
+    OrderM.run structId (assertEqEdges i j a b proof)
   return (← getThe Goal).falseProof?
 
 /-- Try to close `goal` with grind's vendored Order solver on the shim. Two shapes:
@@ -138,6 +214,7 @@ Returns `true` (and assigns the goal) on success; `false` if the solver derived 
 def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
   let some (type, hyps) ← collectOrderHyps | return false
   if hyps.isEmpty then return false
+  let eqHyps ← collectEqHyps
   let target ← instantiateMVars (← goal.getType)
   -- Goal is an order constraint of the same carrier: prove by refuting its negation.
   if let some (kind, a, b) := parseOrderCnstr? target then
@@ -145,7 +222,7 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
       let notP := mkNot target
       let lam? ← withLocalDeclD `hneg notP fun hfv => do
         let falseHyp : OrderHyp := { kind, a, b, e := target, pf := hfv }
-        let (fp?, _) ← (runOrderSolver type hyps #[falseHyp]).run
+        let (fp?, _) ← (runOrderSolver type hyps #[falseHyp] eqHyps).run
         match fp? with
         | some fp => return some (← mkLambdaFVars #[hfv] fp)   -- `: ¬P → False`
         | none    => return none
@@ -153,7 +230,7 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
       goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
       return true
   -- Otherwise: refute directly (goal is `False`, or closed via `False.elim`).
-  let (fp?, _) ← (runOrderSolver type hyps #[]).run
+  let (fp?, _) ← (runOrderSolver type hyps #[] eqHyps).run
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then
     goal.assign (← mkExpectedTypeHint falseProof target)

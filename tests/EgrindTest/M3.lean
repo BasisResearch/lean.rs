@@ -63,3 +63,17 @@ example (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : False := by
 #guard_msgs in
 example (a b c : Int) (h1 : a ≤ b) : a ≤ c := by
   egrind_order
+
+/-! ## egg↔solver equality exchange: a refutation routing through egg's congruence closure. -/
+
+-- `x = y` gives `f x = f y` by egg congruence; only then is `a ≤ f x`, `f y < a` a negative cycle.
+theorem m3_exchange (f : Int → Int) (x y a : Int)
+    (hxy : x = y) (h1 : a ≤ f x) (h2 : f y < a) : False := by
+  egrind_order
+
+-- Same, through the integrated `egrind` tactic.
+theorem m3_exchange_egrind (f : Int → Int) (x y a : Int)
+    (hxy : x = y) (h1 : a ≤ f x) (h2 : f y < a) : False := by
+  egrind
+
+#print axioms m3_exchange
