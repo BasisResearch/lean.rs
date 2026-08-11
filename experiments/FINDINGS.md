@@ -175,3 +175,20 @@ Findings / gotchas:
 DB) + hypotheses, egrind closes with axiom-clean proofs; false goals and unsourced-rule goals
 fail cleanly. Not yet: conditional/forward theorems and in-loop E-matching (M2), theory solvers
 (M3), performance (M4).
+
+## M2 (part) — Case splitting, landed; in-loop E-matching scoped
+
+**Case splitting works.** `egrind` is now a recursive `egrindCore`: close the goal directly
+(equality or refutation) via egg, else `cases` a disjunction hypothesis and recurse into each
+branch (`cases` builds the combining `Or.elim`); branch hypotheses feed the existing
+hypothesis path. Closes 2×2 nested splits with axiom-clean proofs.
+
+**In-loop E-matching (the other half of M2) — design is clear, no blocker.** egg's
+`Pattern::search` gives all substitutions of a pattern in the e-graph, and `union_trusted`
+asserts an instance with provenance; so forward/backward/conditional theorems that don't fit a
+static rewrite can be handled by: match the trigger, instantiate, assert the conclusion, repeat
+to fixpoint. Two costs this pulls in (both anticipated by the plan, neither a *design* change):
+an **incremental e-graph handle** (add / assert_eq / saturate / search / read-back — also the
+M4 batched interface) and, for instance provenance, either **inverse reification** (egg e-class
+→ Lean `Expr`) or Lean-level matching against goal subterms (a sound one-round subset that
+sidesteps both). This is the next milestone; the substrate (M1) it plugs into is done.
