@@ -52,20 +52,22 @@ structure Enabled where
 /-- Close `goal`: saturate the incremental e-graph (equality or refutation, with in-loop
 conditional/forward E-matching); else split on a disjunction hypothesis and recurse into each
 branch, combining the per-branch proofs (`cases` builds the `Or.elim`). -/
-partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {}) :
-    TacticM Unit := do
-  if ← trySaturateClose goal (caps := caps) then return
+partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {})
+    (onlyLocal : Bool := false) : TacticM Unit := do
+  if ← trySaturateClose goal (caps := caps) (onlyLocal := onlyLocal) then
+    trace[Egrind] "closed via the egg saturation core"; return
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
   -- Each is gated by an `Enabled` flag (grind's `-order`/`-ac`/`-ring`/`-linarith`/`-lia` parity).
-  if en.order    then if ← trySolveOrder goal then return
-  if en.ac       then if ← trySolveAC goal then return
-  if en.ring     then if ← trySolveRing goal then return
-  if en.linarith then if ← trySolveLinarith goal then return
-  if en.lia      then if ← trySolveCutsat goal then return
+  if en.order    then if ← trySolveOrder goal    then trace[Egrind] "closed by the Order solver"; return
+  if en.ac       then if ← trySolveAC goal        then trace[Egrind] "closed by the AC solver"; return
+  if en.ring     then if ← trySolveRing goal      then trace[Egrind] "closed by the CommRing solver"; return
+  if en.linarith then if ← trySolveLinarith goal  then trace[Egrind] "closed by the linarith solver"; return
+  if en.lia      then if ← trySolveCutsat goal     then trace[Egrind] "closed by the cutsat (lia) solver"; return
   if let some fvarId ← findOrHyp goal then
+    trace[Egrind] "case-splitting on a disjunction hypothesis"
     let subs ← goal.cases fvarId
     for s in subs do
-      egrindCore s.mvarId caps en
+      egrindCore s.mvarId caps en onlyLocal
     return
   goal.withContext do
     let target ← instantiateMVars (← goal.getType)
@@ -88,14 +90,19 @@ syntax "-" &"ac"       : egrindOpt
 syntax "-" &"ring"     : egrindOpt
 syntax "-" &"linarith" : egrindOpt
 syntax "-" &"lia"      : egrindOpt
+-- grind-style `only`: suppress the ambient `@[grind]` equational database.
+syntax "only" : egrindOpt
 
-/-- The `egrind` tactic, with optional egg runaway caps and grind-style solver-disable flags:
-`egrind (iters := 100) (timeout := 5) -ring -linarith`. -/
+/-- The `egrind` tactic, with optional egg runaway caps, grind-style solver-disable flags, and
+`only`: `egrind only (iters := 100) (timeout := 5) -ring -linarith`. Set `trace.Egrind` to see
+which path closed the goal. -/
 elab "egrind" opts:egrindOpt* : tactic => do
   let mut caps : EggCaps := {}
   let mut en : Enabled := {}
+  let mut onlyLocal := false
   for o in opts do
     match o.raw[0].getAtomVal with
+    | "only" => onlyLocal := true
     | "-" =>
       match o.raw[1].getAtomVal with
       | "order"    => en := { en with order := false }
@@ -111,7 +118,7 @@ elab "egrind" opts:egrindOpt* : tactic => do
       | "nodes"   => caps := { caps with nodes := v }
       | "timeout" => caps := { caps with seconds := v }
       | _         => pure ()
-  egrindCore (← getMainGoal) caps en
+  egrindCore (← getMainGoal) caps en onlyLocal
   replaceMainGoal []
 
 initialize registerTraceClass `Egrind

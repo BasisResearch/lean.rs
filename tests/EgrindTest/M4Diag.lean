@@ -1,0 +1,44 @@
+import Egrind
+
+/-!
+# M4 — `only` mode and diagnostics parity
+
+Two grind-parity ergonomics:
+
+* **`egrind only`** suppresses the ambient `@[grind]` equational database — egg saturates with just
+  the built-ins and the ground facts (hypotheses), mirroring `grind only`. Goals that need no library
+  lemmas still close; it is a way to keep saturation focused (and sound: fewer rules → fewer proofs).
+* **Diagnostics.** Setting `trace.Egrind` reports which path closed the goal (the egg core, a named
+  theory solver, or a case split), the analogue of grind's trace output.
+-/
+
+open Egrind
+
+/-! ## `only`: a congruence goal closes with no ambient `@[grind]` lemmas (just the hypothesis). -/
+
+theorem only_congruence (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
+  egrind only
+
+-- `only` composes with caps and flags.
+theorem only_with_opts (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
+  egrind only (iters := 200) -lia
+
+/-! ## Diagnostics: `trace.Egrind` names the closing path. -/
+
+/-- trace: [Egrind] closed by the Order solver -/
+#guard_msgs in
+set_option trace.Egrind true in
+theorem diag_order (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
+  egrind
+
+/-- trace: [Egrind] closed by the cutsat (lia) solver -/
+#guard_msgs in
+set_option trace.Egrind true in
+theorem diag_cutsat (x : Int) (h : x + x = 1) : False := by
+  egrind
+
+/-- trace: [Egrind] closed via the egg saturation core -/
+#guard_msgs in
+set_option trace.Egrind true in
+theorem diag_egg_core (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
+  egrind

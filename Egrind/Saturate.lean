@@ -167,6 +167,7 @@ structure Loop where
   lemmas    : List Name                         -- candidate theorems for the Lean matcher
   ruleNames : NameSet                           -- egg static rules already installed
   count     : Nat                               -- fresh assert-name counter
+  onlyLocal : Bool := false                     -- `only`: suppress the ambient `@[grind]` DB
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
 advanced. -/
@@ -175,11 +176,14 @@ def Loop.reify (st : Loop) (e : Expr) : MetaM (Sexp × Loop) := do
   return (s, { st with rstate })
 
 /-- Refresh the egg static rule set: gather goal/known-relevant unconditional `@[grind]`
-equations (plus built-ins), and re-install if any are new. -/
+equations (plus built-ins), and re-install if any are new. Under `only` the ambient `@[grind]`
+equational database is suppressed — egg saturates with just the built-ins and the ground facts
+(hypotheses), mirroring grind's `only` mode. -/
 def Loop.refreshRules (st : Loop) : MetaM Loop := do
   let mut lemmaNames : Array Name := builtinLemmas.toArray
-  for e in st.known do
-    for n in (← gatherGrindEqLemmas e) do lemmaNames := lemmaNames.push n
+  unless st.onlyLocal do
+    for e in st.known do
+      for n in (← gatherGrindEqLemmas e) do lemmaNames := lemmaNames.push n
   let mut names := st.ruleNames
   let mut changed := false
   for n in lemmaNames do
@@ -266,8 +270,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
-def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {}) :
-    MetaM Bool := goal.withContext do
+def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
+    (onlyLocal : Bool := false) : MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
   let eg ← EGraph.new
@@ -299,7 +303,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let lemmas := conditionalLemmas ++ (← gatherGrindMatchLemmas (appHeads target))
   let st : Loop := {
     eg, rstate, hypProofs, known := collectSubterms searchSpace,
-    derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0 }
+    derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps st 0
 
