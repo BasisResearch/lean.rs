@@ -1105,3 +1105,13 @@ Corpus: **48 (M4) → 59 (M5–M8) → 64 → 66 → 69 PASS**, monotone (no los
 - **Cost.** The per-round rule refresh re-scanned the ~10K-theorem DB once *per known term*;
   a single scan over the union of heads cut a 39-goal `Bool` file from 60 s+ (timeout) to
   ~12 s. Benchmark stays at grind parity (~0.10 s over floor for both).
+
+### Mathlib swap re-measurement (M5–M9 build)
+
+The full-mathlib experiment re-run on the current build (same harness as M4's: all 1,039
+grind-using files, every tactic-position `grind` swapped for `egrind`, per-file elaboration
+from the olean cache): **120/1,039 files pass — up from 92 (~9%) at the M4 exit (+30%)**.
+The failure mass remains reasoning coverage (722 files) with ~181 heartbeat/timeout cases —
+egrind spending its budget on goals it cannot yet close, the same honest cost the M4 sweep
+recorded. The corpus and mathlib metrics move together, so the corpus (fast to iterate)
+remains the working signal and mathlib the periodic ground truth.
