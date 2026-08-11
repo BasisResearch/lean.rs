@@ -322,12 +322,12 @@ impl EGraph {
         let mut out = String::new();
         for m in parsed.search(&inner.egraph) {
             for sub in &m.substs {
-                let mut first = true;
+                // First field: the matched e-class (`#<id>`) — lets the Lean side group
+                // matches that egg has *merged* (the injectivity propagator needs pairs of
+                // `f ?x` matches within one class).
+                out.push_str(&format!("#{}", m.eclass));
                 for v in &vars {
-                    if !first {
-                        out.push('\t');
-                    }
-                    first = false;
+                    out.push('\t');
                     let (_, best) = extractor.find_best(sub[*v]);
                     out.push_str(&format!("{} {}", v, best));
                 }

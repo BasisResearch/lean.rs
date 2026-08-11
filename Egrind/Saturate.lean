@@ -403,6 +403,7 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
     let (mvars, _, body) ← forallMetaTelescope src.ty
     let some (_, lhsPat, rhsPat) := body.eq? | return none
     for field in line.splitOn "\t" do
+      if field.startsWith "#" then continue   -- the matched e-class id (unused here)
       let parts := field.splitOn " "
       let v :: sexpToks := parts | return none
       unless v.startsWith "?v" do return none
@@ -605,6 +606,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     let mut A? : Option Expr := none
     let mut B? : Option Expr := none
     for f in line.splitOn "\t" do
+      if f.startsWith "#" then continue   -- the matched e-class id (unused here)
       let toks := f.splitOn " "
       let v :: rest := toks | continue
       let e? := parseClassRepr? st.rstate (" ".intercalate rest)
@@ -625,11 +627,66 @@ partial def satLoop (goal : MVarId) (target : Expr)
           { lhs := A, rhs := mkConst ``True, eqProof := ← mkEqTrue pfA, fact? := some (A, pfA) }
         propInsts := propInsts.push
           { lhs := B, rhs := mkConst ``True, eqProof := ← mkEqTrue pfB, fact? := some (B, pfB) }
+  let mut st := st
+  -- M9 injectivity (grind's `@[grind inj]` propagator): for each injective `f`, matches of
+  -- `f ?x` that egg has *merged into one e-class* yield `x₁ = x₂`, justified by the inj
+  -- theorem applied to the reconstructed `f x₁ = f x₂` proof.
+  let mut injInsts : Array MatchInst := #[]
+  let injThms := (Lean.Meta.Grind.grindExt.getState (← getEnv)).inj
+  for origin in injThms.getOrigins do
+    for thm in injThms.find origin do
+      let injPf ← match thm.proof with
+        | .const n _ => mkConstWithFreshMVarLevels n
+        | pf => pure pf
+      let (injMvars, _, injBody) ← forallMetaTelescope (← inferType injPf)
+      let f := injBody.appArg!   -- `Function.Injective f`
+      unless f.isConst || f.isApp || f.isFVar do continue
+      -- Reify `f ?x` as a search pattern over the shared table.
+      let fs ← try
+        let ((sf, _), rstate') ← ReifyM.run (do
+          pure (← Egrind.reify f, ())) st.rstate
+        st := { st with rstate := rstate' }
+        pure (some sf)
+      catch _ => pure none
+      let some sf := fs | continue
+      let pat := (sf.push_arg (Sexp.atom "?v0")).render
+      -- Group matches by e-class; distinct argument representatives in one class are equal.
+      let mut byClass : Std.HashMap String (Array Expr) := {}
+      for line in (← st.eg.search_pattern pat).splitOn "\n" do
+        if line.isEmpty then continue
+        let fields := line.splitOn "\t"
+        let cls :: rest := fields | continue
+        unless cls.startsWith "#" do continue
+        for fld in rest do
+          let toks := fld.splitOn " "
+          let v :: sexpToks := toks | continue
+          unless v == "?v0" do continue
+          if let some e := parseClassRepr? st.rstate (" ".intercalate sexpToks) then
+            byClass := byClass.insert cls ((byClass.getD cls #[]).push e)
+      for (_, args) in byClass.toList do
+        if args.size ≥ 2 then
+          for j in [1:args.size] do
+            let a := args[0]!
+            let b := args[j]!
+            if a == b then continue
+            let inst? ← try
+              let fa := mkApp f a
+              let fb := mkApp f b
+              match ← eqProver fa fb with
+              | none => pure none
+              | some pfEq =>
+                -- `Injective f → f a = f b → a = b`; discharge the theorem's own binders.
+                if ← dischargeAll injMvars st.derived (some eqProver) then
+                  let pf ← mkAppM' (mkAppN injPf injMvars) #[pfEq]
+                  pure (some ({ lhs := a, rhs := b, eqProof := pf } : MatchInst))
+                else pure none
+            catch _ => pure none
+            if let some inst := inst? then injInsts := injInsts.push inst
   -- One Lean E-match round: fresh ground instances, each with a real proof.
   let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
+  let insts := insts ++ injInsts
   let insts := insts ++ propInsts
   -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
-  let mut st := st
   let mut insts := insts
   let mut eclassSources : Array MatchSource := #[]
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
