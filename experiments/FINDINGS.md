@@ -1115,3 +1115,23 @@ The failure mass remains reasoning coverage (722 files) with ~181 heartbeat/time
 egrind spending its budget on goals it cannot yet close, the same honest cost the M4 sweep
 recorded. The corpus and mathlib metrics move together, so the corpus (fast to iterate)
 remains the working signal and mathlib the periodic ground truth.
+
+### M10 opening slice — budgets, partial instances, keepShape refinements
+
+Corpus v14: **70/341 strict PASS** (+33 message-text-only ≈ 103 effective), monotone from 48.
+- grind's `(gen := n)`/`(instances := n)` budgets now bound egrind's rounds/instances (defaults
+  matched: 8/1000).
+- **Partial instances**: a stored-pattern match whose premises can't all be discharged now
+  asserts the *implication* `H₁' → … → concl` as a `= True` fact (premise metavariables
+  abstracted into lambda binders), grind's behavior — the M8 propagation and `splitImp`
+  machinery finish it.
+- **`@[grind inj]`** landed end-to-end: egg pattern-search matches of `f ?x` grouped by
+  *matched e-class* (the FFI now emits the class id) yield argument equalities justified by the
+  inj theorem over the reconstructed `f a = f b` proof. Two porting subtleties: `f` must be
+  read off the *un-telescoped* statement (`Function.Injective` is reducible and unfolds), and
+  the egg pattern must be built textually (append `?v0` to the reified head's rendering —
+  `push_arg` on an *atom* sexp is invalid).
+- **`keepShape`**: equalities with *neither* side arithmetic-headed keep their form (congruence
+  needs `f a = f b` as a ground merge, not `f a + -1 * f b = 0`); every arithmetic spelling
+  matters (`Int.cast` is its own def — missing it from the head list silently regressed the
+  cast files).
