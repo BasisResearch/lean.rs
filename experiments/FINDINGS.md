@@ -1229,3 +1229,11 @@ M15's remaining cost work, M16 last mile.
 fixed-width bridge via `le_def`/`lt_def`/`toNat_inj`; bound conflicts over `BitVec 8` close
 through the integer solvers. Remaining M13 tier: `testBit` pointwise lemmas + bit-index
 splitting for boolean-structure goals. Suite green (260 jobs).
+
+**M15 top item (measured):** the M11 per-round mechanisms (ground-decision repr parsing,
+per-source e-class searches, inj pattern searches) raised the 68-goal List file from ~22 s
+back to ~105 s. The graph-cond split cap did not move it, so the cost sits in the per-round
+loops — profile satLoop's round body and gate the e-class/repr machinery to rounds after the
+first fixpoint miss (grind runs its expensive instantiation only after cheap propagation
+stalls). The DB scan is now cached per environment-size key. funCC-tagged functions feed
+their equation lemmas; funext handles function-equality goals.
