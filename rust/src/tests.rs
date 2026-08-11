@@ -386,6 +386,73 @@ fn reflect_roundtrip_extern() {
     assert_eq!(schema.read("Node", result), tree);
 }
 
+// --------------------------------------------------- marshal roundtrip properties
+//
+// Boundary roundtrips over the conversion core: value → `IntoLean` (boxed, as the
+// interpreter ABI would see it) → `FromLean` → value, across randomized inputs. The
+// property is exactness — the boxed Lean object must carry every bit back.
+
+/// Roundtrip one value through the boxed boundary (interpreter ABI) and back.
+fn marshal_roundtrip<T>(v: T)
+where
+    T: crate::marshal::IntoLean + crate::marshal::FromLean + Clone + PartialEq + std::fmt::Debug,
+{
+    use crate::marshal::{FromLean, IntoLean};
+    let boxed = <T as IntoLean>::ffi_into_boxed(v.clone().into_ffi());
+    let back = <T as FromLean>::from_ffi(<T as FromLean>::ffi_from_boxed(boxed));
+    assert_eq!(v, back);
+}
+
+/// A tiny deterministic generator (xorshift64*), so failures replay exactly.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn string(&mut self) -> String {
+        let len = (self.next() % 12) as usize;
+        (0..len)
+            .map(|_| {
+                // Mixed ASCII + multibyte, exercising UTF-8 length handling.
+                const ALPHA: &[char] = &['a', 'Z', '0', ' ', 'λ', '→', '∀', '🦀'];
+                ALPHA[(self.next() % ALPHA.len() as u64) as usize]
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn marshal_roundtrip_properties() {
+    lean();
+    let mut r = Rng(0x1234_5678_9abc_def1);
+    for _ in 0..200 {
+        // Scalars at full range (casts keep exactly the type's bits).
+        marshal_roundtrip(r.next() as i64);
+        marshal_roundtrip(r.next() as u8);
+        marshal_roundtrip(r.next() % 2 == 0);
+        marshal_roundtrip((r.next() >> 12) as f64 * 1.5); // finite floats
+        marshal_roundtrip(r.string());
+        // Containers, including empty/None edges.
+        let vec: Vec<i64> = (0..r.next() % 8).map(|_| r.next() as i64).collect();
+        marshal_roundtrip(vec);
+        marshal_roundtrip(if r.next() % 2 == 0 { None } else { Some(r.string()) });
+        // Tuples and nesting: Option<Vec<(u32, String)>> crosses as
+        // `Option (Array (Prod UInt32 String))`.
+        marshal_roundtrip((r.next() as i64, (r.next() % 2 == 0, r.string())));
+        let nested: Option<Vec<(u32, String)>> = if r.next() % 4 == 0 {
+            None
+        } else {
+            Some((0..r.next() % 4).map(|_| (r.next() as u32, r.string())).collect())
+        };
+        marshal_roundtrip(nested);
+    }
+}
+
 // --------------------------------------------------- typed reading (#[derive(FromLean)])
 //
 // The typed derive replaces the dynamically-typed `LeanValue` for the common case: a

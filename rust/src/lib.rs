@@ -93,9 +93,14 @@
 //!
 //! [`LeanType`](derive@crate::LeanType) generates the [`LeanHandle`](handle::LeanHandle) impl, the
 //! constructor, the per-field accessors, and an `initialize_<Type>` symbol;
-//! [`lean_export`] turns each `pub` method into an `@[extern] opaque` — handling
-//! `&self`, scalar / `String` / handle parameters and returns, and `#[lean_io]`
-//! effects. Crucially, both macros emit a fully-boxed `l_<Type>_<member>___boxed`
+//! [`lean_export`] turns each `pub` method into an `@[extern] opaque`. What a
+//! signature may contain is decided by the [`marshal`] traits ([`FromLean`](marshal::FromLean)
+//! for parameters, [`IntoLean`](marshal::IntoLean) for returns — scalars, `String`/`&str`,
+//! `Option`, `Vec`, tuples, handles), so an unsupported type is an ordinary rustc
+//! trait-bound error. Errors don't abort: a `Result<T, E: Display>` return maps `Err`
+//! to a catchable `IO.Error.userError` (under `#[lean_io]`) or `Except String T`
+//! (pure), and a Rust panic is caught at the boundary and surfaced the same way.
+//! Crucially, both macros emit a fully-boxed `l_<Type>_<member>___boxed`
 //! wrapper implementing Lean's calling convention exactly, so **boxing,
 //! refcounting and name mangling are automatic** and the same bindings work
 //! whether Lean links the static library or loads it dynamically with
@@ -116,11 +121,12 @@
 //! (init protocol, search path, task manager), then:
 //!
 //! ```ignore
-//! let mut k = lean_rs::kernel::Kernel::new();
+//! let mut k = lean_rs::kernel::Kernel::new();       // LEAN_PATH auto-discovered
 //! k.import(&["Init", "LeanRs"])?;                 // import modules by name
 //! k.elaborate_with("def x : Nat := 7").run()?;      // drive the elaborator
 //! assert!(k.contains("x"));                          // introspect the environment
-//! let s = k.eval_string("greeting")?;               // #eval a constant to a value
+//! let n: u64 = k.eval("x")?;                        // typed eval via FromLean
+//! let s = k.eval_string("greeting")?;               // …or the untyped escape hatch
 //! k.add_axiom("myAxiom", "Nat")?;                   // add a kernel declaration
 //! ```
 //!

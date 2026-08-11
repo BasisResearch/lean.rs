@@ -145,6 +145,17 @@ classified as an object pointer when it is really an unboxed enum — dereferenc
 garbage and segfaults rather than silently agreeing. The test suite round-trips
 recursive types, enums, every scalar width, and proof-erased fields.
 
+Two layers make the descriptor path safe to rely on. First, the descriptor ships
+in a versioned envelope carrying a _layout fingerprint_ — a hash over constructor
+names, field kinds, and order, computed identically by the Lean emitter and the
+Rust reader — and `Schema::from_json` refuses a mismatch, so a stale descriptor
+or a drifted emitter/reader pair is an error, never a garbage read. Second, when
+the Rust side knows which type it expects, `#[derive(FromLean)]` on a mirroring
+Rust enum or struct generates a _typed, checked_ reader: the descriptor is
+verified against the mirror's compiled-in expectation (constructor names, field
+kinds, order) before any object memory is touched, and the value lands directly
+in your Rust type — no dynamically-typed intermediate to pattern match.
+
 # Exposing Rust to Lean
 
 To hand Lean a live Rust value — not a copy, the actual heap object — you box it
@@ -171,9 +182,71 @@ impl Stack {
 
 `LeanType` generates the `LeanHandle` implementation, a constructor, per-field
 accessors, and an `initialize_<Type>` symbol. `lean_export` turns each `pub`
-method into an `@[extern] opaque` — handling `&self`, scalar / `String` / handle
-parameters and returns, and `#[lean_io]` effects. `LeanType` also works on enums
-and tuple/unit structs; the `Sexp` type in the egg case study is an enum.
+method into an `@[extern] opaque` — handling `&self`, parameter and return
+marshalling (next section), and `#[lean_io]` effects. `LeanType` also works on
+enums and tuple/unit structs; the `Sexp` type in the egg case study is an enum.
+
+## The conversion table
+
+What may appear in an exported signature is decided by two traits in the
+`marshal` module — `FromLean` for parameters and `IntoLean` for returns, the
+analogue of PyO3's `FromPyObject`/`IntoPyObject`. The macros emit code _against_
+the traits rather than deciding anything themselves, so an unsupported type is an
+ordinary rustc trait-bound error at the annotation site, and a new conversion is
+one more trait impl — never a macro change.
+
+```
+Rust                       Lean                       notes
+-----------------------    -----------------------    ------------------------------
+i8 … i64 / u8 … u64        Int8 … Int64 / UInt8 …     unboxed, both directions
+bool, f64                  Bool, Float                unboxed, both directions
+String                     String                     copied, both directions
+&str                       @& String                  parameter only; zero-copy borrow
+Option<T>                  Option T                   both directions
+Vec<T>                     Array T                    both directions
+(A, B) … (A, B, C, D)      A × B × …                  right-nested Prod, both
+#[derive(LeanType)] T      opaque handle T            &T parameter; owned T return
+#[derive(FromLean)] T      the mirrored inductive     parameter / typed eval
+Result<T, E: Display>      IO T or Except String T    return only — next section
+```
+
+Each impl also carries its Lean-side name and required imports, which the binding
+generator reads at generator runtime — so the rendered `.olean` signature cannot
+drift from what the Rust code actually marshals.
+
+## Errors that don't abort
+
+A fallible method returns `Result<T, E>` for any `E` that implements `Display`,
+and the error crosses the boundary as a _catchable Lean error_ instead of an
+abort:
+
+ * under `#[lean_io]` the binding stays `IO T`, and an `Err` becomes
+   `IO.Error.userError` with the display string — caught with `try … catch`;
+ * a pure method becomes `Except String T`, with `Err` as `Except.error`.
+
+Panics are caught at the boundary too. In an `IO` (or `Except`) context a Rust
+panic surfaces as a catchable error carrying the panic message — the analogue of
+PyO3's `PanicException`:
+
+```
+let bad := Counter.new (-5)
+try
+  bad.assert_positive        -- Rust panics; Lean catches
+catch e =>
+  IO.println (toString e)    -- "count must be positive, got -5"
+```
+
+A pure non-`Result` method has no error channel, and unwinding across the
+`extern "C"` boundary into Lean's frames is undefined behaviour — so a panic
+there aborts the process _cleanly_, printing the panic message and the symbol
+first. Rule of thumb: anything that can panic should return `Result`.
+
+Failing loud extends to the seams around the bindings. The binding generator
+dlopens the freshly built library and verifies every generated symbol resolves,
+so a missing symbol fails the build by name instead of failing at Lean runtime;
+and every generated module initializer compares the Lean version the Rust crate
+was built for against the version the linked runtime was compiled with, so an
+ABI-mismatched toolchain bump errors at startup instead of corrupting memory.
 
 ## The ABI is generated for you
 
@@ -240,6 +313,12 @@ that protocol right was most of the work: the options structure is a real struct
 a task, and the search path must include the toolchain's standard library, which
 an embedded binary cannot locate on its own.
 
+The search path is discovered for you: when `LEAN_PATH` is unset, `Kernel::new`
+probes the active `lean --print-prefix` for the toolchain standard library and
+adds the consumer's `.lake/build/lib/lean` when present, so no environment
+incantation is needed. `Kernel::builder().lean_path(dir).build()` prepends
+explicit directories when a project keeps its `.olean`s somewhere else.
+
 ## The elaboration builder
 
 `elaborate_with` returns a builder that takes semantically meaningful Rust types
@@ -251,11 +330,22 @@ standalone `writeModule` on such an environment corrupts the heap.
 
 ## Reading values back
 
-`eval_string` and `eval_raw` JIT-compile a constant and hand back its value: a
-`String`'s bytes, or a live `lean_object` the reflective interpreter can read.
-Combined with `#derive_repr_def`, this gives a fully Rust-driven round-trip with
-nothing hardcoded: Lean derives a descriptor, Rust evaluates it as JSON and parses
-a `Schema`, Lean computes a value, Rust evaluates it to a live object and reads it
+The typed entry point is `eval` — the analogue of PyO3's `.extract::<T>()`. Any
+type in the conversion table extracts directly, including a `#[derive(FromLean)]`
+mirror of an inductive the kernel elaborated moments earlier:
+
+```
+let n: i64 = k.eval("answer")?;
+let xs: Vec<u64> = k.eval("someArray")?;
+let foo: Foo = k.eval("fooVal")?;   // a #[derive(FromLean)] mirror
+```
+
+Underneath, `eval_string` and `eval_raw` remain as the escape hatch: they
+JIT-compile a constant and hand back its value — a `String`'s bytes, or a live
+`lean_object` the reflective interpreter can read. Combined with
+`#derive_repr_def`, this gives a fully Rust-driven round-trip with nothing
+hardcoded: Lean derives a descriptor, Rust evaluates it as JSON and parses a
+`Schema`, Lean computes a value, Rust evaluates it to a live object and reads it
 at the descriptor's offsets. A wrong descriptor dereferences garbage rather than
 agreeing.
 

@@ -236,10 +236,45 @@ pub struct Kernel {
     env: Obj,
 }
 
-impl Kernel {
-    /// Initialise Lean (once) and create a fresh empty environment. Panics if Lean
-    /// initialization fails (a should-never-happen after the init protocol).
-    pub fn new() -> Self {
+/// Configures how the (once-per-process) Lean runtime is brought up — chiefly the
+/// module search path. Obtained from [`Kernel::builder`]; [`build`](Self::build)
+/// produces the kernel.
+///
+/// If `LEAN_PATH` is unset, the search path is **discovered**: any
+/// [`lean_path`](Self::lean_path) overrides first, then the consumer's
+/// `.lake/build/lib/lean` (when present under the working directory), then the
+/// toolchain stdlib (probed via `lean --print-prefix`, falling back to the path baked
+/// in at build time) — so embedders no longer hand-set the env var. Explicit
+/// `lean_path` entries are prepended even when `LEAN_PATH` is set.
+///
+/// The runtime initialises once per process, so only the *first* kernel's
+/// configuration takes effect; later builders reuse the existing runtime.
+#[derive(Default)]
+pub struct KernelBuilder {
+    lean_path: Vec<String>,
+}
+
+impl KernelBuilder {
+    /// Prepend a directory to the module search path (may be called repeatedly).
+    pub fn lean_path(mut self, dir: impl Into<String>) -> Self {
+        self.lean_path.push(dir.into());
+        self
+    }
+
+    /// Compose the search path, bring the runtime up (once), and create a fresh
+    /// empty environment.
+    pub fn build(self) -> Kernel {
+        let existing = std::env::var("LEAN_PATH").ok().filter(|p| !p.is_empty());
+        if !self.lean_path.is_empty() || existing.is_none() {
+            let mut parts = self.lean_path;
+            match existing {
+                Some(p) => parts.push(p),
+                None => parts.extend(discovered_lean_path()),
+            }
+            // SAFETY: before any Lean init and (by contract) before the embedder
+            // spawns threads — same discipline the hand-set incantation required.
+            unsafe { std::env::set_var("LEAN_PATH", parts.join(":")) };
+        }
         init_lean();
         unsafe {
             let res = lean_mk_empty_environment(0, raw::lrs_io_mk_world());
@@ -247,6 +282,43 @@ impl Kernel {
             let env = io_take_value(res);
             Kernel { env }
         }
+    }
+}
+
+/// The default module search path when the embedder set nothing: the consumer's Lake
+/// build products (if any), then the toolchain stdlib — probed from the active `lean`
+/// so an `elan` toolchain switch is honoured, with the build-time path as fallback
+/// (`lean_init_search_path` cannot derive the builtin path inside an embedded binary).
+fn discovered_lean_path() -> Vec<String> {
+    let mut parts = Vec::new();
+    for cand in [".lake/build/lib/lean", ".lake/build/lib"] {
+        if std::path::Path::new(cand).is_dir() {
+            parts.push(cand.to_string());
+        }
+    }
+    let toolchain = std::process::Command::new("lean")
+        .arg("--print-prefix")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|p| format!("{}/lib/lean", p.trim()))
+        .unwrap_or_else(|| env!("LEAN_TOOLCHAIN_LIB").to_string());
+    parts.push(toolchain);
+    parts
+}
+
+impl Kernel {
+    /// Configure runtime bring-up (search path overrides) before creating the kernel.
+    pub fn builder() -> KernelBuilder {
+        KernelBuilder::default()
+    }
+
+    /// Initialise Lean (once) and create a fresh empty environment, discovering the
+    /// module search path if `LEAN_PATH` is unset (see [`KernelBuilder`]). Panics if
+    /// Lean initialization fails (a should-never-happen after the init protocol).
+    pub fn new() -> Self {
+        Self::builder().build()
     }
 
     /// Import the named modules — loaded as `.olean`s off the search path (the
@@ -406,6 +478,25 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// Evaluate a compiled constant and marshal it into `T` through the
+    /// [`FromLean`](crate::marshal::FromLean) conversion core — PyO3's
+    /// `.extract::<T>()` analogue:
+    ///
+    /// ```ignore
+    /// let n: i64 = k.eval("answer")?;
+    /// let xs: Vec<u64> = k.eval("someArray")?;
+    /// let pair: (i64, String) = k.eval("aProd")?;
+    /// let foo: Foo = k.eval("fooVal")?;   // any #[derive(FromLean)] mirror
+    /// ```
+    ///
+    /// The constant's Lean type must be what `T` marshals from (the same contract as
+    /// an `@[extern]` signature); use an *owned* `T` (not `&str`/`&Handle`).
+    /// [`eval_raw`](Self::eval_raw) remains the untyped escape hatch.
+    pub fn eval<T: crate::marshal::FromLean>(&self, name: &str) -> Result<T, String> {
+        let val = self.eval_raw(name)?; // owned, boxed
+        Ok(T::from_ffi(T::ffi_from_boxed(val)))
     }
 
     /// Evaluate a compiled constant of type `String` and copy its bytes out. Use for

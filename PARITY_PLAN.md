@@ -134,7 +134,14 @@ PyO3's failure modes are almost uniformly an exception; lean.rs has two UB-shape
 3. A Lean-version string check at handle registration, so an ABI-mismatched toolchain
    bump errors at startup.
 
-## M5 — Embedding ergonomics
+## M5 — Embedding ergonomics ✅ landed
+
+> **As landed:** `Kernel::new()`/`Kernel::builder().lean_path(…).build()` — with
+> `LEAN_PATH` unset, the path is discovered (builder overrides, then
+> `.lake/build/lib/lean`, then `lean --print-prefix` with the build-time path as
+> fallback); the kernel test lost its `set_var` incantation. `k.eval::<T>("name")`
+> extracts through `marshal::FromLean` — including `#[derive(FromLean)]` mirrors —
+> with `eval_string`/`eval_raw` kept as escape hatches.
 
 1. **`LEAN_PATH` auto-discovery.** `Kernel::new()` falls back to probing
    `elan`/`lean --print-prefix` plus the consumer's `.lake/build/lib`, with a
@@ -143,7 +150,18 @@ PyO3's failure modes are almost uniformly an exception; lean.rs has two UB-shape
 2. **Typed eval.** `k.eval::<T>("name")` via the M1 trait, parity with PyO3's
    `.extract::<T>()`; `eval_string`/`eval_raw` remain as the escape hatch.
 
-## M6 — Build polish and docs
+## M6 — Build polish and docs ✅ landed (except the `ToString` stretch)
+
+> **As landed:** (1) incremental bindgen — the rendered source is snapshotted next to
+> each `.olean` (`<T>.olean.src`) and byte-identical schemas skip elaboration
+> (unchanged regeneration: ~0.3s for 12 types), with one kernel reused across types.
+> (2) `gmpIncludeArgs` now verifies `gmp.h` actually exists (brew prefix or default
+> search paths) and otherwise fails the build naming the fix (`brew install gmp` /
+> `apt install libgmp-dev`). (3) The Verso manual gained the conversion table and an
+> "Errors that don't abort" chapter; kernel/eval/reflect sections updated for
+> M2–M5; the rustdoc crate tour matches. (4) Randomized boundary roundtrip property
+> tests cover the M3 impls (scalars, strings, containers, nested tuples). The M3
+> `Display → ToString` stretch remains open.
 
 1. **Incremental bindgen.** Hash each type's rendered Lean source next to its `.olean`;
    unchanged schema → skip elaboration. Reuse one kernel across types in `generate_all`

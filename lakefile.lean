@@ -11,9 +11,18 @@ def gmpIncludeArgs : IO (Array String) := do
   try
     let r ← IO.Process.output { cmd := "brew", args := #["--prefix", "gmp"] }
     if r.exitCode == 0 then
-      return #["-I", r.stdout.trimAscii.toString ++ "/include"]
-    else return #[]
-  catch _ => return #[]
+      let inc := r.stdout.trimAscii.toString ++ "/include"
+      if (← FilePath.pathExists ⟨inc ++ "/gmp.h"⟩) then
+        return #["-I", inc]
+  catch _ => pure ()
+  -- No brew-provided GMP: accept a header on the default search path; otherwise fail
+  -- the build *here*, naming the fix, instead of a cryptic `gmp.h not found` from cc.
+  for p in ["/opt/homebrew/include/gmp.h", "/usr/local/include/gmp.h", "/usr/include/gmp.h"] do
+    if (← FilePath.pathExists ⟨p⟩) then return #[]
+  let fix := if Platform.isOSX then "`brew install gmp`"
+             else "your distro's GMP dev package (e.g. `apt install libgmp-dev`)"
+  throw <| IO.userError s!"lean_rs: GMP headers not found — the C shim's bignum bridge \
+    (-DLEAN_USE_GMP) needs gmp.h. Fix: {fix}."
 
 /-! ## The Rust staticlib
 

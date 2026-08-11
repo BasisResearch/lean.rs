@@ -6,19 +6,13 @@
 //! everything on the process's main thread, which lives until exit.
 
 fn main() {
-    // Point the search path at our own build dir so `LeanRs.olean` is found by
-    // name; the toolchain's Init/Lean oleans come from the builtin path.
-    let build_lib = concat!(env!("CARGO_MANIFEST_DIR"), "/../.lake/build/lib/lean");
-    // The toolchain stdlib (Init/Lean oleans) — `lean_init_search_path` can't find it
-    // from an embedded binary, so we add it explicitly (path baked in by build.rs).
-    let toolchain_lib = env!("LEAN_TOOLCHAIN_LIB");
-    let lean_path = format!("{build_lib}:{toolchain_lib}");
-    // SAFETY: single-threaded main, set before any Lean init.
-    unsafe { std::env::set_var("LEAN_PATH", lean_path) };
-
     // Rust brings Lean up via the full init protocol and owns an elaborator
-    // environment as a linear resource.
-    let mut k = lean_rs::kernel::Kernel::new();
+    // environment as a linear resource. The builder adds our own build dir (so
+    // `LeanRs.olean` is found by name); the toolchain stdlib is auto-discovered —
+    // no `LEAN_PATH` incantation.
+    let mut k = lean_rs::kernel::Kernel::builder()
+        .lean_path(concat!(env!("CARGO_MANIFEST_DIR"), "/../.lake/build/lib/lean"))
+        .build();
 
     // Declared-modules protocol: import arbitrary modules by name off the search
     // path — no linking of their `initialize_*` symbols.
@@ -64,6 +58,20 @@ def greeting : String := \"hi from lean\"
     let greeting = k.eval_string("greeting").expect("eval greeting");
     assert_eq!(greeting, "hi from lean");
     eprintln!("ok: eval_string(greeting) = {greeting:?}");
+
+    // Typed eval — the `.extract::<T>()` analogue: the same constants, marshalled
+    // straight into Rust types through the `FromLean` conversion core, including a
+    // `#[derive(FromLean)]` mirror of an inductive elaborated seconds ago.
+    let greeting: String = k.eval("greeting").expect("eval::<String>");
+    assert_eq!(greeting, "hi from lean");
+    #[derive(lean_rs::FromLean, Debug, PartialEq)]
+    struct Foo {
+        n: u64,
+        b: bool,
+    }
+    let foo: Foo = k.eval("fooVal").expect("eval::<Foo>");
+    assert_eq!(foo, Foo { n: 42, b: true });
+    eprintln!("ok: eval::<String> + eval::<Foo> (a FromLean mirror) extract typed values");
 
     // The headline round-trip, entirely Rust-driven and nothing hardcoded:
     //   * Lean derived the descriptor  → we eval it as JSON and parse a Schema,

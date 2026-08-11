@@ -149,21 +149,38 @@ impl HandleSchema {
                 break;
             }
         }
-        order.iter().map(|s| s.generate_olean(out_dir)).collect()
+        // One kernel serves every type: `runFrontend` elaborates each source against a
+        // fresh env from its own import header, so reuse is safe and skips the
+        // per-type spin-up.
+        let mut k = Kernel::new();
+        order.iter().map(|s| s.generate_olean_with(&mut k, out_dir)).collect()
     }
 
     /// Generate `<out_dir>/<TypeName>.olean` and return its path. The `.olean`'s module
     /// name is `TypeName`, so a consumer `import`s it by that name off the search path.
     pub fn generate_olean(&self, out_dir: &str) -> Result<String, String> {
+        self.generate_olean_with(&mut Kernel::new(), out_dir)
+    }
+
+    /// Generate through an existing kernel, **incrementally**: the rendered source is
+    /// snapshotted next to the `.olean` (`<TypeName>.olean.src`), and when it is
+    /// byte-identical to the last run — the schema didn't change — elaboration is
+    /// skipped entirely. The snapshot is a cache key, not a source of truth; the
+    /// `.olean` is still elaborated only from the in-memory schema.
+    pub fn generate_olean_with(&self, k: &mut Kernel, out_dir: &str) -> Result<String, String> {
         let path = format!("{out_dir}/{}.olean", self.type_name);
         let source = self.to_lean_source();
-        // A fresh kernel per generation keeps the elaboration env clean; runFrontend
-        // imports `Init` from the source header and finalizes the env before writing.
-        let mut k = Kernel::new();
+        let snapshot = format!("{path}.src");
+        if std::path::Path::new(&path).exists()
+            && std::fs::read_to_string(&snapshot).ok().as_deref() == Some(source.as_str())
+        {
+            return Ok(path); // unchanged schema — reuse the existing binding
+        }
         k.elaborate_with(&source)
             .main_module(&self.type_name)
             .olean_out(&path)
             .run()?;
+        let _ = std::fs::write(&snapshot, &source); // best-effort cache
         Ok(path)
     }
 }
