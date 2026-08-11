@@ -24,22 +24,31 @@ open Lean Meta
 
 namespace Egrind
 
-/-- Reify an equational theorem `name : ∀ xs, lhs = rhs` into an egg rewrite `(ruleName, lhsPat,
-rhsPat)`. Returns `none` if the theorem is not an unconditional equation or does not reify. -/
-def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
-  let info ← getConstInfo name
-  forallTelescope info.type fun xs body => do
+/-- Reify an unconditional equational **type** `∀ xs, lhs = rhs` into an egg rewrite
+`(ruleName, lhsPat, rhsPat)` over the given reify state (pass `{}` for a standalone table;
+pass the loop's shared table when the type mentions goal-shared fvars — local `∀`-equation
+hypotheses). Returns `none` (and the state unchanged) if the type is not an unconditional
+equation or does not reify. -/
+def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
+    MetaM (Option (String × String × String) × ReifyState) := do
+  forallTelescope ty fun xs body => do
     -- Reject side conditions: any bound variable of `Prop` type is a hypothesis (M2 territory).
     for x in xs do
-      if ← Meta.isProp (← inferType x) then return none
-    let some (_, lhs, rhs) := body.eq? | return none
+      if ← Meta.isProp (← inferType x) then return (none, rstate)
+    let some (_, lhs, rhs) := body.eq? | return (none, rstate)
     -- Map each bound variable to a pattern variable `?vᵢ`.
     let idxOf : Std.HashMap FVarId Nat :=
       xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
     let patVar? := fun fid => idxOf[fid]?
-    let (lpat, _) ← ReifyM.run (reifyWith patVar? lhs)
-    let (rpat, _) ← ReifyM.run (reifyWith patVar? rhs)
-    return some (name.toString, lpat.render, rpat.render)
+    let (lpat, rstate) ← ReifyM.run (reifyWith patVar? lhs) rstate
+    let (rpat, rstate) ← ReifyM.run (reifyWith patVar? rhs) rstate
+    return (some (ruleName, lpat.render, rpat.render), rstate)
+
+/-- Reify an equational theorem `name : ∀ xs, lhs = rhs` into an egg rewrite `(ruleName, lhsPat,
+rhsPat)`. Returns `none` if the theorem is not an unconditional equation or does not reify. -/
+def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
+  let info ← getConstInfo name
+  return (← reifyEqType name.toString info.type {}).1
 
 /-- A small built-in set of unconditional `Nat` identities, so the common arithmetic goals close
 even before any `@[grind]` lemma is consulted. These are ordinary theorems, reified exactly like
@@ -120,7 +129,10 @@ cannot discharge. The saturation loop (`Egrind.Saturate`) E-matches these in Lea
 discharging `H` and injecting the ground equation as a fact; goal-relevant `@[grind]` conditional
 and forward theorems join them via `gatherGrindMatchLemmas`. -/
 def conditionalLemmas : List Name :=
-  [``Nat.mul_div_cancel, ``Nat.mul_div_cancel_left, ``Nat.div_mul_cancel]
+  [``Nat.mul_div_cancel, ``Nat.mul_div_cancel_left, ``Nat.div_mul_cancel,
+   -- ite/dite reduction under a decided condition — the workhorses of the ite-split step
+   -- (`egrindCore` asserts `Classical.em c`, splits, and each branch discharges `c`/`¬c`).
+   ``if_pos, ``if_neg, ``dif_pos, ``dif_neg]
 
 /-- Every application subterm of the given expressions (E-match search space). -/
 partial def collectSubterms (es : Array Expr) : Array Expr := Id.run do

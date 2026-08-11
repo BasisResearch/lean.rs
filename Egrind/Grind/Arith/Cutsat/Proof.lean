@@ -228,8 +228,12 @@ private inductive MulEqProof where
   | mulVar (k : Int) (a : Expr) (h : Expr)
   | none
 
-@[extern "egrind_cutsat_eq_cnstr_to_proof"] -- forward definition
-private opaque EqCnstr.toExprProof (c' : EqCnstr) : ProofM Expr
+-- Forward reference to `EqCnstr.toExprProofImpl` (in the `mutual` block below), wired at import
+-- init. `IO.Ref` indirection instead of grind's `@[extern]`/`@[export]` native forward-decl, so
+-- proof reconstruction runs in the interpreter too (see the `mkVarRef` note in `Util.lean`).
+initialize eqCnstrToExprProofRef : IO.Ref (EqCnstr → ProofM Expr) ←
+  IO.mkRef fun _ => throwError "egrind cutsat: `EqCnstr.toExprProof` used before its implementation was registered"
+private def EqCnstr.toExprProof (c' : EqCnstr) : ProofM Expr := do (← eqCnstrToExprProofRef.get) c'
 
 private partial def mkMulEqProof (x : Var) (a? : Option Expr) (cs : Array (Expr × Int × EqCnstr)) (c' : EqCnstr) : ProofM Expr := do
   let h ← go (← getCurrVars)[x]!
@@ -324,7 +328,6 @@ private def mkPowEqProof (ka : Int) (ca? : Option EqCnstr) (kb : Nat) (cb? : Opt
   return mkApp6 (mkConst ``Int.Linear.of_var_eq) (← getContext) (← mkVarDecl x) (toExpr k) (← mkPolyDecl c'.p) eagerReflBoolTrue h
 
 mutual
-@[export egrind_cutsat_eq_cnstr_to_proof]
 private partial def EqCnstr.toExprProofImpl (c' : EqCnstr) : ProofM Expr := caching c' do
   pure ()
   match c'.h with
@@ -617,6 +620,9 @@ private partial def UnsatProof.toExprProofCore (h : UnsatProof) : ProofM Expr :=
     return mkApp4 h eagerReflBoolTrue (← c₁.toExprProof) (← c₂.toExprProof) (← c₃.toExprProof)
 
 end
+
+-- Register the forward reference declared above (see the `mkVarRef` note in `Util.lean`).
+initialize eqCnstrToExprProofRef.set EqCnstr.toExprProofImpl
 
 def UnsatProof.toExprProof (h : UnsatProof) : GoalM Expr := do
   withProofContext do h.toExprProofCore

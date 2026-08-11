@@ -178,3 +178,74 @@ M0: packaging + the database-read prototype + the vendoring audit. The database-
 (a lean.rs tactic that prints the `@[grind]` patterns for a goal, with no new attribute) is the
 smallest thing that proves the reframed design, and the vendoring audit tells us exactly which
 grind files M3 must copy in.
+
+---
+
+# Phase 2 — 100% native drop-in (M5–M9)
+
+M0–M4 are complete; the corpus/mathlib sweeps quantify the remaining gap: **48/341 toolchain
+grind tests and 92/1,039 mathlib grind files pass with every grind call swapped**; the failure
+mass is reasoning coverage. The goal of phase 2 is **100% drop-in with egrind's own machinery —
+no grind fallback**. Milestones ordered by measured failure frequency; after each, re-run both
+sweeps (`/tmp/egrind_corpus/run*.sh`, `/tmp/mathlib_egrind/run_file.sh` — re-create from
+FINDINGS if evicted) and record the pass-rate delta in FINDINGS.
+
+## M5 — Full case-split parity
+
+grind's `Split.lean`: split budget, `casesTypes`-tagged inductives, `match` discriminants,
+`ite`/`dite` (landed: em-assert + `if_pos`/`if_neg` E-match reduction), `∨`/`∃` in *goals*,
+`splitImp`. Port the split-candidate selection (which term to split, generation-bounded) rather
+than egrindCore's current "first candidate" scans, and honor `(splits := n)`. Inductive hyp
+splits reuse the existing `cases`+recurse machinery; `match` splits need grind's matcher-app
+recognition (`Lean.Meta.MatcherApp`, importable). Acceptance: every corpus file whose only gap
+is splitting passes; `(splits := n)` semantics match grind's on the ported slice.
+
+## M6 — Normalization parity (`normExt` + `Simp.Arith`)
+
+egrind stubs grind's preprocessing (`preprocess := identity`); grind normalizes every fact with
+the `normExt` simp set + `Simp.Arith.Int/Nat` before internalizing — many mathlib goals fail
+purely for want of `Nat.succ_eq_add_one`-class normalization. Wire the real simp sets (public
+API: `Grind.normExt.getTheorems`, `Simp.Arith` — cutsat's Search already imports it) into a
+fact-preprocessing pass whose rewrite proofs compose with reconstruction (each normalized fact
+carries `h' : e' ↔/= e`). This also completes the cutsat leaf-alignment story (FINDINGS' "wire
+grind's normalizer" note). Acceptance: corpus files failing only on normalization pass; no
+axiom-set change.
+
+## M7 — E-matching completeness
+
+Three gaps, in order of payoff: (a) **local conditional/forward hypotheses** — generalize
+`ematchEqCond`/`ematchForward` from const names to arbitrary proof terms so `h : x ∈ s → P x`
+E-matches like a DB lemma (the ∀-eq case landed; this is its conditional sibling); (b)
+**grind-faithful pattern selection** — use the DB theorem's *stored patterns* (multi-pattern,
+`symbol prio`, `!` minimal-indexable) instead of egrind's shared-head relevance filter; (c)
+**e-class E-matching** — match against egg-*derived* terms via inverse reification (egg
+e-class → representative `Expr`), the one deferred M2 extension. (c) unlocks instance chains
+grind finds through congruence. Acceptance: parity on the corpus's `grind [lemmas]`-driven
+files; instance counts within grind's `(instances := n)` default on the slice.
+
+## M8 — Propagation + solver↔egg breadth
+
+grind's upward/downward **propagators** (`Propagate.lean`: truth-table propagation through
+`¬/∧/∨/↔/ite`, `eq_true`/`eq_false` of subformulas) are absent — egrind's ite-split session
+exposed it (a solver never sees `ite c a a` collapse to `a`). Port the propagator table onto
+the egg handle (egg merges ↦ propagator firings ↦ new asserts), and extend the M3 equality
+exchange from Order-only to **all five solvers** (solver `pushEq` → egg assert; egg merge →
+solver `processNewEq`), closing the reverse-exchange gap M4Parity records (antisymmetry→
+congruence). Acceptance: the two recorded M4Parity gaps close; mixed theory+congruence corpus
+files pass.
+
+## M9 — Theory breadth + the long tail
+
+The per-domain remainder, measured from the sweeps: `•`/`Module` goals (wire linarith's
+`IntModule` structure detection instead of the hand-built `Struct`), `Field` inverses
+(CommRing's vendored-but-stubbed `pushNewFact` path), `Nat`-specific offset reasoning (Order's
+`ringId?`/offset edges), BitVec/`Fin`/`UInt` via grind's `toInt` bridge, `inj`/`ext`/`funCC`
+attribute kinds, and structure-eta/projection handling. Each is a bounded vendored-solver
+extension on the existing shim; order by corpus frequency after M5–M8 land, since those
+milestones will re-classify much of today's tail. Acceptance: 341/341 corpus (modulo
+`#guard_msgs` texts, which pin grind-specific *messages*, not reasoning) and a green
+full-mathlib swap build — the phase-2 exit criterion.
+
+Standing constraints for every milestone: kernel-checked proofs only (no oracle, no grind
+fallback), `#print axioms` pinned to the standard set, vendoring pinned + drift-checked, suite
+green (`lake build`, 253+ jobs) after each step.

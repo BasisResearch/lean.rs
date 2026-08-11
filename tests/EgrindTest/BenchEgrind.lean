@@ -11,11 +11,14 @@ other tactic) so a clean re-elaboration of each isolates per-goal tactic cost.
 ```
 find .lake/build -path '*EgrindTest/BenchEgrind.*' -delete; time lake build EgrindTest.BenchEgrind
 ```
-Subtract `BenchBase` (import-only) as the fixed floor. Measured at N=24 (144 goals):
-grind ≈ 2.4 ms/goal, egrind ≈ 34 ms/goal (~14× — a constant factor, dominated by the egg
-e-graph round-trip `trySaturateClose` runs on every goal before the theory solvers; not
-pathological, and the coarse-grained batch handle keeps FFI off the per-merge hot path). See
-`experiments/FINDINGS.md`.
+Subtract `BenchBase` (import-only) as the fixed floor. **After the M4 dispatch reorder** (the
+theory solvers run *before* the egg core in `egrindCore` — see `Egrind/Tactic.lean`), on the
+arithmetic fragment these goals live in, egrind ≈ **2–2.5 ms/goal**, on par with or faster than
+grind (≈ 3–4.4 ms/goal); on a 240-goal amplified run egrind is 1.36 s vs grind 1.46–1.81 s over
+the same ~0.75 s floor. The reorder removed the wasted per-goal egg round-trip that had made
+egrind ~14× slower (~34 ms/goal): the egg core never closed these theory goals — it failed, then
+a solver fired — so running it first was pure overhead. Congruence/equational goals still fall
+through to the egg core unchanged (the solver guards bail cheaply). See `experiments/FINDINGS.md`.
 -/
 open Egrind
 set_option maxHeartbeats 4000000

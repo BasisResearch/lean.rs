@@ -19,9 +19,9 @@ open Egrind
 theorem only_congruence (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
   egrind only
 
--- `only` composes with caps and flags.
+-- `only` composes with caps and flags (grind's grammar: config before `only`).
 theorem only_with_opts (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
-  egrind only (iters := 200) -lia
+  egrind (iters := 200) -lia only
 
 /-! ## Diagnostics: `trace.Egrind` names the closing path. -/
 

@@ -168,6 +168,9 @@ structure Loop where
   ruleNames : NameSet                           -- egg static rules already installed
   count     : Nat                               -- fresh assert-name counter
   onlyLocal : Bool := false                     -- `only`: suppress the ambient `@[grind]` DB
+  extras    : List Name := []                   -- tactic-argument lemmas (`egrind [thm, …]`)
+  erased    : NameSet := {}                     -- tactic-argument erasures (`egrind [-thm]`)
+  hypRules  : Array (String × String × String) := #[]  -- local ∀-equation hyps as egg rules
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
 advanced. -/
@@ -180,16 +183,20 @@ equations (plus built-ins), and re-install if any are new. Under `only` the ambi
 equational database is suppressed — egg saturates with just the built-ins and the ground facts
 (hypotheses), mirroring grind's `only` mode. -/
 def Loop.refreshRules (st : Loop) : MetaM Loop := do
-  let mut lemmaNames : Array Name := builtinLemmas.toArray
+  let mut lemmaNames : Array Name := builtinLemmas.toArray ++ st.extras.toArray
   unless st.onlyLocal do
     for e in st.known do
       for n in (← gatherGrindEqLemmas e) do lemmaNames := lemmaNames.push n
   let mut names := st.ruleNames
   let mut changed := false
   for n in lemmaNames do
+    if st.erased.contains n then continue
     unless names.contains n do names := names.insert n; changed := true
   if changed then
-    let rs ← buildRuleSet names.toList
+    let mut rs ← buildRuleSet names.toList
+    -- Local ∀-equation hypotheses ride along on every install (`set_rules` replaces the set).
+    for (n, l, r) in st.hypRules do
+      rs := rs.push n l r
     st.eg.set_rules rs
   return { st with ruleNames := names }
 
@@ -271,7 +278,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
 def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
-    (onlyLocal : Bool := false) : MetaM Bool := goal.withContext do
+    (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {}) :
+    MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
   let eg ← EGraph.new
@@ -288,8 +296,30 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     let neqs ← facts.neqs.mapM fun (a, b, pf) => do
       pure (a, b, pf, ← Egrind.reify a, ← Egrind.reify b)
     pure (goalEq?, goalProp?, sTrue, hypInfos, neqs)
+  -- Local **∀-equation hypotheses** (`h : ∀ xs, l = r`, no `Prop` binders) become egg pattern
+  -- rules, exactly like DB lemmas — reified over the *shared* atom table (their bodies mention
+  -- goal fvars), named per-hypothesis, and resolved back to the hypothesis's own proof during
+  -- reconstruction (`ruleProof?` checks the `hyps` map first; `applyStep` specializes the
+  -- ∀-proof at the rewrite site like any theorem).
+  let mut rstate := rstate
+  let mut hypRules : Array (String × String × String) := #[]
+  let mut hypRuleProofs : Array (String × Expr) := #[]
+  let mut hri := 0
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if ty.isForall then
+      let nm := s!"hyprule{hri}"
+      let (rule?, rstate') ← reifyEqType nm ty rstate
+      rstate := rstate'
+      if let some r := rule? then
+        hypRules := hypRules.push r
+        hypRuleProofs := hypRuleProofs.push (nm, ldecl.toExpr)
+        hri := hri + 1
   -- Seed the e-graph and assemble the loop's provenance.
   let mut hypProofs : Std.HashMap String Expr := {}
+  for (nm, pf) in hypRuleProofs do
+    hypProofs := hypProofs.insert nm pf
   if let some (_, _, sl, sr) := goalEq? then eg.add sl; eg.add sr
   if let some (_, sprop) := goalProp? then eg.add sprop
   for (nm, _, _, pf, sa, sb) in hypInfos do
@@ -300,10 +330,12 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let mut searchSpace : Array Expr := #[target]
   for (_, a, b, _, _, _) in hypInfos do searchSpace := (searchSpace.push a).push b
   for (a, b, _, _, _) in neqs do searchSpace := (searchSpace.push a).push b
-  let lemmas := conditionalLemmas ++ (← gatherGrindMatchLemmas (appHeads target))
+  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas (appHeads target)))
+    |>.filter (fun n => !erased.contains n)
   let st : Loop := {
     eg, rstate, hypProofs, known := collectSubterms searchSpace,
-    derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal }
+    derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
+    hypRules }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps st 0
 

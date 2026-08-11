@@ -274,7 +274,6 @@ private def propagateNonlinearPow (x : Var) : GoalM Bool := do
   c'.assert
   return true
 
-@[export egrind_cutsat_propagate_nonlinear]
 def propagateNonlinearTermImpl (y : Var) (x : Var) : GoalM Bool := do
   unless (← isVarEqConst? y).isSome do return false
   match_expr (← getVar x) with
@@ -283,6 +282,9 @@ def propagateNonlinearTermImpl (y : Var) (x : Var) : GoalM Bool := do
   | HMod.hMod _ _ _ _ _ _ => propagateNonlinearMod x
   | HPow.hPow _ _ _ _ _ _ => propagateNonlinearPow x
   | _ => return false
+
+-- Register the forward reference declared in `Var.lean` (see the `mkVarRef` note in `Util.lean`).
+initialize propagateNonlinearTermRef.set propagateNonlinearTermImpl
 
 def propagateNonlinearTerms (y : Var) : GoalM Unit := do
   let some occs := (← get').nonlinearOccs.find? y | return ()
@@ -336,7 +338,6 @@ partial def _root_.Int.Linear.Poly.updateOccsForElimEqC (p : Poly) (x : Var) : G
     go p
   go p
 
-@[export egrind_cutsat_assert_eq]
 def EqCnstr.assertImpl (c : EqCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
   pure ()
@@ -376,6 +377,9 @@ def EqCnstr.assertImpl (c : EqCnstr) : GoalM Unit := do
     { d, p, h := .ofEq x c : DvdCnstr }.assert
   if (← inconsistent) then return ()
   propagateNonlinearTerms x
+
+-- Register the forward reference declared in `Util.lean` (see the `mkVarRef` note there).
+initialize eqCnstrAssertRef.set EqCnstr.assertImpl
 
 private def exprAsPoly (a : Expr) : GoalM Poly := do
   if let some k ← getIntValue? a then

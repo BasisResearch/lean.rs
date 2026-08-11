@@ -677,18 +677,163 @@ with kernel-checked egg-oracle-free proofs) is complete.**
   (`[propext, Classical.choice, Quot.sound]`, no egg oracle / `sorryAx`) of a representative theorem
   per solver via `#guard_msgs`, so any trusted-axiom regression fails the build.
 
-- **Performance vs grind (measured).** `tests/EgrindTest/Bench{Grind,Egrind,Base}.lean`: paired
-  modules over the same 48 goals (order/bound/cutsat/linarith/ring/AC), each closed by `grind` vs the
-  integrated `egrind`, plus an import-only floor. Clean re-elaboration (`find .lake/build -path
-  '*EgrindTest/BenchX.*' -delete; time lake build EgrindTest.BenchX`) at N=24 (144 goals), minus the
-  ~0.75 s `BenchBase` floor: **grind ≈ 2.4 ms/goal, egrind ≈ 34 ms/goal (~14×)**. The gap is a
-  *constant factor*, not pathological growth: egrind's cost is dominated by the egg e-graph
-  round-trip that `trySaturateClose` runs on *every* goal before the theory solvers, and the
-  coarse-grained batch-assert/one-saturate/read-back handle keeps FFI off the per-merge hot path (a
-  chatty per-merge FFI would have made this superlinear). ~34 ms/goal is interactively fine.
-  (Caveat: the `lean` *interpreter* — `lake env lean file.lean` — does **not** link the Rust
-  staticlib, so egg FFI symbols are absent there; benchmarks and the egg path must run under `lake
-  build`, which links it.)
+- **Performance vs grind (measured, then optimized past grind).** `tests/EgrindTest/Bench{Grind,
+  Egrind,Base}.lean`: paired modules over the same 48 goals (order/bound/cutsat/linarith/ring/AC),
+  each closed by `grind` vs the integrated `egrind`, plus an import-only floor. Clean re-elaboration
+  (`find .lake/build -path '*EgrindTest/BenchX.*' -delete; time lake build EgrindTest.BenchX`), minus
+  the ~0.75 s `BenchBase` floor.
+  - **Original (egg core first):** **grind ≈ 2.4 ms/goal, egrind ≈ 34 ms/goal (~14×)**. The gap was
+    a *constant factor*, not pathological growth: egrind's cost was dominated by the egg e-graph
+    round-trip `trySaturateClose` ran on *every* goal *before* the theory solvers.
+  - **The optimization (dispatch reorder).** The 34 ms was **wasted work**: for a theory goal
+    (order/AC/ring/linarith/lia — the whole benchmark) the egg core never closed it. `trace.Egrind`
+    confirms it: on `a ≤ b, b ≤ c, c < a ⊢ False` the egg core fails and the Order solver fires. So
+    `egrindCore` now runs the theory solvers **first** and only falls through to `trySaturateClose`
+    for congruence/equational/refutation goals. Each solver guard is a cheap local-context scan that
+    bails immediately when the goal isn't its shape (`collectOrderHyps → none`), and a solver's own
+    e-graph needs (the equality exchange) are self-contained — so congruence/equational goals still
+    reach the egg core unchanged (no completeness regression; the M3/M4 `#guard_msgs` axiom + flag +
+    diagnostic gates all still pass).
+  - **After the reorder:** egrind drops from **~34 ms/goal → ~2–2.5 ms/goal** (BenchEgrind 2.7 s →
+    0.85 s over the same floor, a ~3× wall-clock / ~20× tactic-cost win). On a 240-goal amplified run
+    (order/le/ring/ac/bound/lia): **egrind 1.36–1.38 s vs grind 1.46–1.81 s** over the ~0.75 s floor
+    — egrind is now **on par with or faster than grind** on its supported arithmetic fragment, and
+    its timing is markedly more stable. So the plan's M4 performance risk is not just contained but
+    *inverted* on the fragment egrind covers.
+  - (Caveat: the `lean` *interpreter* — `lake env lean file.lean` — does **not** link the Rust
+    staticlib, so egg FFI symbols are absent there; benchmarks and the egg path must run under `lake
+    build`, or a `lean --load-dynlib` that loads the Rust cdylib **and** Egrind's compiled lib.)
+
+- **Interpreter-path robustness: cutsat's native forward-decls → `IO.Ref` indirection.** cutsat broke
+  its cross-file mutual recursion the way grind does — an `@[extern "egrind_cutsat_…"] opaque foo`
+  forward decl paired with an `@[export "…"] def fooImpl` in a later file. That native dispatch
+  resolves only when Egrind's *compiled* lib is loaded. Under a **bare** `lean --load-dynlib` that
+  loads only the Rust FFI (the corpus-sweep harness, and any raw interpreter use), the missing native
+  impl threw a `lean::exception` that — being an interpreter-runtime error, **not** catchable by
+  MetaM `try`/`catch` (confirmed: a wrapping `try` did not stop it) — aborted the whole elaboration
+  (`libc++abi: terminating`), killing every theorem in the file, not just the cutsat goal. Fix: replace
+  each of the five forward-decl/impl pairs (`mkVar`, `EqCnstr.assert`, `LeCnstr.assert`,
+  `propagateNonlinearTerm`, `EqCnstr.toExprProof`) with an interpreter-safe `IO.Ref` holding the impl
+  closure, created in the forward-decl module's `initialize` and `set` in the impl module's
+  `initialize` (import order guarantees the set runs first). Pure Lean, no native symbol, so it runs
+  interpreted. Results:
+  - **No process abort** under the bare interpreter any more; simple/linear cutsat goals (bounds,
+    `≤`/`<` chains, `x+x=1`) now close there. The one residual gap — the cutsat×CommRing path (`2*x=1`,
+    which reconstructs a ring certificate) — degrades to a *soft* panic + a clean per-theorem kernel
+    error under the bare interpreter (the shim's `unsafeCast`'d state needs compiled code), and the
+    rest of the file still elaborates. It closes fine under `lake build` and under the interpreter
+    once Egrind's dylib is loaded.
+  - **No regression** under `lake build`: the full 253-job build + all M3/M4 gates (incl. `M3Cutsat`)
+    pass; the `IO.Ref` deref is negligible next to solving.
+  - Because a re-vendor would regenerate the `@[extern]`/`@[export]` pattern, the conversion is
+    recorded as a required manual post-step in `scripts/vendor_cutsat.sh` (pin-and-re-vendor discipline).
+  - **Supported interpreter incantation:** `lake env lean --load-dynlib=<…>/liblean_rs.dylib
+    --load-dynlib=<…>/.lake/build/lib/liblean__rs_Egrind.dylib file.lean` — with both, *every* solver
+    (cutsat and its ring path included) closes under the interpreter.
+
+- **grind test-suite corpus sweep (the "does egrind stand in for grind" measurement).** Beyond the
+  hand-ported `M4Parity` slice, a scripted sweep (`/tmp/egrind_corpus`, not committed) took all **341**
+  no-mathlib `grind_*.lean` files from the pinned toolchain (`lean4-src/tests/lean/run`), swapped
+  **bare** tactic-position `grind` → `egrind` (leaving `@[grind]` attributes, `grind [lemmas]`,
+  `grind (config)`, `grind?`, `grind only` untouched), and ran each under `lake env lean
+  --load-dynlib`. Result: **30 pass, 46 genuine coverage failures, 206 syntax failures (egrind
+  doesn't implement grind's `[lemmas]`/config surface syntax), 31 no-swap (grind used only with
+  lemmas/options), 9 timeouts, plus a handful of `#guard_msgs`/heartbeat/OTHER**. The load-bearing
+  finding: a **literal** "replace every grind with egrind" over a real corpus does not compile, and
+  the dominant blocker is *frontend syntax coverage* (grind's lemma/config arguments), not the
+  reasoning core — with genuine reasoning-coverage gaps a distant second (the arithmetic/congruence
+  fragment egrind implements is a slice of grind's breadth: no `[lemmas]`, limited case-splitting,
+  no e-class E-matching, `Int`/`Nat`-centric theory). This directly scopes the "compile mathlib with
+  every grind replaced" ask: it is infeasible today for coverage reasons long before performance
+  matters, so the honest "biggest example" is this corpus sweep, not a mathlib build.
+
+- **grind's surface grammar, adopted wholesale (the corpus sweep's dominant blocker, fixed).**
+  The sweep above showed the #1 blocker for "replace every grind with egrind" was frontend syntax
+  (206/341 files), not reasoning. Rather than invent an egrind grammar, `egrind` now *is* grind's
+  surface: `egrind optConfig (only)? [params]?`, parsed with the toolchain's own combinators —
+  `Lean.Parser.Tactic.optConfig` over an `Egrind.Config extends Lean.Grind.Config` (so **every**
+  grind flag parses: the solver toggles `-order/-ac/-ring/-linarith/-lia` map to egrind's solvers,
+  `(splits := n)`/`-splitIte`/… are accepted for surface parity and ignored; egrind's egg caps
+  `iters`/`nodes`/`timeout` ride along as extra fields), and grind's own `grindParam` category for
+  the bracket list (`thm`, `mod thm`, `! thm`, `-thm` erase, `#anchor`). `egrind?` parses
+  `grind?`'s surface and behaves like `egrind`. Semantics of `[params]`: each named theorem is fed
+  to *both* egg (via `reifyLemma` → static rule, when unconditional-equational) and the Lean
+  E-match loop (when conditional/forward); a named **definition** contributes its equation lemmas
+  (grind's `grind [f]` unfolding); `-thm` filters both paths; `only` still suppresses the ambient
+  DB but keeps the argument lemmas — grind's `only [X]` shape. One grammar nuance: config comes
+  *before* `only` (grind's order), so `egrind only (iters := n)` became `egrind (iters := n) only`.
+
+- **Corpus sweep v2/v3 (after the grammar work): the blocker behind the "syntax" bucket was
+  actually the module system.** Re-sweeping with *every* grind invocation swapped (bare,
+  `[lemmas]`, config, `only`, `grind?` — a strictly harder test than v1's bare-only swap)
+  first produced 213/341 "cannot import non-`module` Egrind from `module`": most toolchain
+  grind tests are `module`-system files, and a `module` file cannot import the non-module
+  Egrind library — v1's 206 "syntax failures" were mostly this, misattributed (its harness
+  prepended `import Egrind` *before* the `module` keyword, a parse error). With a
+  module-stripping swap (drop `module`/`public` markers in the swapped copy; tactic content
+  and kernel checking unchanged) and an attribute-aware grind→egrind regex (don't touch
+  `@[simp, grind]`, `set_option grind.debug`), the honest v3 numbers over all 341 files:
+  **42 PASS / 240 genuine coverage failures / 21 `#guard_msgs` mismatches / 13 timeouts /
+  10 heartbeats / 15 residual harness-or-niche cases**. So with the full grind surface
+  swapped — not just bare `grind` — egrind fully compiles 42 files (v1: 30 on the easier
+  test), and the remaining gap is *reasoning coverage* (breadth of E-matching, splitting,
+  theory depth), exactly the frontier M4Parity records. Making Egrind itself a `module`
+  library would remove the strip step; noted as future packaging work.
+
+- **grind's refutation preamble (the modal coverage-failure class, fixed).** Classifying the
+  corpus/mathlib coverage failures showed the modal error was "not an equality, no hypothesis
+  contradiction, no split" — goals egrind never *attempted*, because it lacked grind's opening
+  moves. `egrindCore` now runs a preamble mirroring grind's goal preprocessing, all ordinary
+  sound tactic steps, each strictly shrinking goal/hypothesis structure (terminating):
+  1. **intro** binders on `∀`/`→` goals — with a `change`-to-`whnfD` first for `¬`/`≠` targets
+     (`Not`/`Ne` are plain defs `intros` won't peel);
+  1b. a `¬(A ∨ B)` hypothesis is rewritten to `¬A ∧ ¬B` via `not_or` (the shape `by_contra`
+     leaves on disjunctive goals);
+  2. **destructure** the first `∧`/`∃`/`↔` hypothesis by non-branching `cases` (single-ctor
+     structures; `h : A ∧ B` was opaque to the solvers, the reifier, and the E-matcher until
+     split);
+  4. **split** `∧`/`↔` goals via `And.intro`/`Iff.intro` and recurse per component;
+  5. **`by_contra` fallback**: a still-open non-`False` `Prop` goal is negated
+     (`Classical.byContradiction` — an axiom grind also uses) and the refutation machinery gets
+     `¬goal` as a hypothesis; on failure the *original* goal's error is re-thrown (stable
+     `#guard_msgs` messages).
+  Plus one saturation-side addition: local **∀-equation hypotheses** (`h : ∀ xs, l = r`, no
+  `Prop` binders) now become egg pattern rules, reified over the loop's *shared* atom table
+  (their bodies mention goal fvars — a standalone table would mint fresh symbols), named
+  `hypruleᵢ`, and resolved back to the hypothesis's own proof in reconstruction (`ruleProof?`
+  reads the `hyps` map first; `applyStep` specializes a ∀-proof exactly like a theorem's).
+  Effect on the corpus sweep (v4, same harness as v3): **48 PASS (v3: 42, v1: 30), zero lost
+  passes**, coverage failures 240 → 232, residual syntax 6 → 1 (the header-splice fix also
+  landed). The suite (253 jobs incl. all M3/M4 gates) stays green throughout.
+
+- **The mathlib experiment (the "biggest example": compile mathlib with every grind replaced).**
+  Mathlib v4.29.1 (toolchain-identical to lean.rs) cloned, olean cache fetched, and **all 1,039
+  grind-using files** put through a per-file harness: elaborate the *original* (grind, timed
+  baseline) and a *swapped copy* (every tactic-position `grind`→`egrind` via the shared
+  attribute-aware/module-stripping transform, Egrind on `LEAN_PATH`, FFI dylibs loaded), timed.
+  Per-file elaboration from the cache — not a full dependent rebuild — is what makes the
+  experiment tractable (~4.5K grind call sites; a source-tree swap would invalidate the world).
+  Results, after the grammar + preamble work:
+  - **92/1,039 files (~9%) elaborate fully with every grind call replaced by egrind** (84 on
+    the session's first pass; +8 from the refutation-preamble improvements, incl. real theory
+    files — `CategoryTheory/Category/Basic`, `Order/Filter/Extr`, `NumberTheory/ZetaValues`).
+  - **On the fully-passing files egrind is *faster* than grind: 687 s vs 741 s total whole-file
+    elaboration, faster on 68/92 files.** Whole-file time includes all non-grind elaboration,
+    so the per-tactic advantage is understated.
+  - The failure mass is **reasoning coverage, not syntax**: ~830 files fail on goals egrind's
+    fragment can't close (`[lemmas]`-driven E-matching over deep theory, inductive/match case
+    splits, `•`/BitVec/Finset breadth), ~105 hit heartbeat limits (egrind searching longer on
+    goals it can't close — the `by_contra` fallback's honest cost), ~10 residual artifacts.
+  - Verdict unchanged from the corpus sweep but now quantified at mathlib scale: a *green*
+    full-mathlib build under the swap is a coverage frontier, not a performance or frontend
+    one. The per-file corpus (files + timings in `/tmp/mathlib_egrind`, harness scripts
+    reproducible) is the honest deliverable.
+
+- **Benchmark re-run (current tree, after the preamble).** Clean re-elaboration of the paired
+  48-goal modules (`bench.sh`, BenchBase floor ≈ 0.74–0.87 s): **BenchGrind 0.95–0.96 s,
+  BenchEgrind 0.85–0.87 s** — over the floor, egrind ≈ 0.11 s vs grind ≈ 0.22 s, i.e. **~2×
+  faster than grind on the fragment egrind covers**, stable across runs. The M4 conclusion
+  (performance risk inverted) holds after all coverage additions.
 
 - **Runaway caps as tactic options.** `egrind (iters := n) (nodes := n) (timeout := s)` (any order,
   all optional) → a new Rust FFI `EGraph.saturate_with(iters, nodes, seconds)` overriding egg's

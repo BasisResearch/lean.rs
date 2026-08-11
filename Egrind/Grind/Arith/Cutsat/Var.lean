@@ -11,8 +11,12 @@ open Lean Meta
 open Lean.Meta.Sym (isSameExpr ExprPtr)
 namespace Egrind.Grind.Arith.Cutsat
 
-@[extern "egrind_cutsat_propagate_nonlinear"]
-opaque propagateNonlinearTerm (y : Var) (x : Var) : GoalM Bool
+-- Forward reference to `propagateNonlinearTermImpl` (`EqCnstr.lean`); see the `mkVarRef` note in
+-- `Util.lean`. `IO.Ref` indirection replaces grind's `@[extern]`/`@[export]` so this runs in the
+-- interpreter too.
+initialize propagateNonlinearTermRef : IO.Ref (Var → Var → GoalM Bool) ←
+  IO.mkRef fun _ _ => throwError "egrind cutsat: `propagateNonlinearTerm` used before its implementation was registered"
+def propagateNonlinearTerm (y : Var) (x : Var) : GoalM Bool := do (← propagateNonlinearTermRef.get) y x
 
 /-
 **Note**: It is safe to use (the more efficient) structural instances tests here because `grind` uses the canonicalizer.
@@ -62,7 +66,6 @@ where
         registerNonlinearOcc e x
     | _ => registerNonlinearOcc e x
 
-@[export egrind_cutsat_mk_var]
 def mkVarImpl (expr : Expr) : GoalM Var := do
   if let some var := (← get').varMap.find? { expr } then
     return var
@@ -85,6 +88,10 @@ def mkVarImpl (expr : Expr) : GoalM Var := do
   if (← isNonlinearTerm expr) then
     registerNonlinearOccsAt expr var
   return var
+
+/-- Register `mkVarImpl` as the implementation of `Util.mkVar`'s forward reference (see the
+`mkVarRef` note in `Util.lean`). Runs on import, before any goal is solved. -/
+initialize mkVarRef.set mkVarImpl
 
 def isInt (e : Expr) : GoalM Bool := do
   isDefEq (← inferType e) (mkConst ``Int)

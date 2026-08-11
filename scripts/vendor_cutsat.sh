@@ -4,6 +4,20 @@
 # re-defines (append 'C') so they don't clash with grind's identically-named public methods (loaded
 # via import Lean). Does NOT apply the CommRing/Linarith renames nor denoteExpr->denoteE — cutsat's
 # Int.Linear.Poly shares those names with Init-pure methods; its CommRing-bridge calls are hand-fixed.
+#
+# REQUIRED MANUAL POST-STEP (interpreter compatibility — do this after running this script on a
+# re-vendor). grind breaks cutsat's cross-file mutual recursion with an `@[extern "sym"] opaque foo`
+# forward decl + an `@[export "sym"] def fooImpl` in a later file. That native dispatch works only
+# when Egrind's compiled lib is loaded; under a bare `lean --load-dynlib` (Rust FFI only) the missing
+# native impl throws an *uncaught* exception that aborts elaboration. Convert each of the five pairs
+# to an interpreter-safe `IO.Ref` indirection instead (see the `mkVarRef` note in Util.lean):
+#   - forward-decl module: `initialize fooRef : IO.Ref Sig ← IO.mkRef (fun … => throwError "…")`
+#                          `def foo … := do (← fooRef.get) …`   -- drop `@[extern]`/`opaque`
+#   - impl module (after the def): `initialize fooRef.set fooImpl`   -- drop `@[export]`
+# The five: Util.mkVar↔Var.mkVarImpl; Util.EqCnstr.assert↔EqCnstr.assertImpl;
+# Util.LeCnstr.assert↔LeCnstr.assertImpl; Var.propagateNonlinearTerm↔EqCnstr.propagateNonlinearTermImpl;
+# Proof.EqCnstr.toExprProof↔Proof.EqCnstr.toExprProofImpl. (The `egrind_cutsat_*` C-symbol renames
+# below then match nothing — kept for provenance; harmless.)
 src="$1"
 awk '!/^module$/ && !/^prelude$/ && !/^public section$/' "$src" \
  | perl -pe 's/^(\s*)trace(_goal)?\[[^\]]*\].*$/${1}pure ()/' \

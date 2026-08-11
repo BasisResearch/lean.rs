@@ -40,9 +40,15 @@ def inconsistent : GoalM Bool := do
   if (← isInconsistent) then return true
   return (← get').conflict?.isSome
 
-/-- Creates a new variable in the cutsat module. -/
-@[extern "egrind_cutsat_mk_var"] -- forward definition
-opaque mkVar (e : Expr) : GoalM Var
+/-- Creates a new variable in the cutsat module. Forward reference to `mkVarImpl` (`Var.lean`),
+wired at import-time `initialize`. This replaces grind's `@[extern]`/`@[export]` native
+forward-declaration trick with an `IO.Ref` indirection, so cutsat's cross-file mutual recursion
+runs in the **interpreter** too — where the vendored native symbols are not loaded — instead of
+aborting elaboration with `Could not find native implementation`. Under `lake build` behaviour is
+unchanged (the ref is set on import, before any goal is solved). -/
+initialize mkVarRef : IO.Ref (Expr → GoalM Var) ←
+  IO.mkRef fun _ => throwError "egrind cutsat: `mkVar` used before its implementation was registered"
+def mkVar (e : Expr) : GoalM Var := do (← mkVarRef.get) e
 
 def getVars : GoalM (PArray Expr) :=
   return (← get').vars
@@ -61,8 +67,10 @@ def isIntTerm (e : Expr) : GoalM Bool :=
 def eliminated (x : Var) : GoalM Bool :=
   return (← get').elimEqs[x]!.isSome
 
-@[extern "egrind_cutsat_assert_eq"] -- forward definition
-opaque EqCnstr.assert (c : EqCnstr) : GoalM Unit
+-- Forward reference to `EqCnstr.assertImpl` (`EqCnstr.lean`); see the `mkVarRef` note above.
+initialize eqCnstrAssertRef : IO.Ref (EqCnstr → GoalM Unit) ←
+  IO.mkRef fun _ => throwError "egrind cutsat: `EqCnstr.assert` used before its implementation was registered"
+def EqCnstr.assert (c : EqCnstr) : GoalM Unit := do (← eqCnstrAssertRef.get) c
 
 /-- Resets the assignment of any variable bigger or equal to `x`. -/
 def resetAssignmentFrom (x : Var) : GoalM Unit := do
@@ -113,8 +121,10 @@ def DiseqCnstr.throwUnexpected (c : DiseqCnstr) : GoalM α := do
 def DiseqCnstr.denoteExpr (c : DiseqCnstr) : GoalM Expr := do
   return mkNot (mkIntEq (← c.p.denoteExprPrimeC) (mkIntLit 0))
 
-@[extern "egrind_cutsat_assert_le"] -- forward definition
-opaque LeCnstr.assert (c : LeCnstr) : GoalM Unit
+-- Forward reference to `LeCnstr.assertImpl` (`LeCnstr.lean`); see the `mkVarRef` note above.
+initialize leCnstrAssertRef : IO.Ref (LeCnstr → GoalM Unit) ←
+  IO.mkRef fun _ => throwError "egrind cutsat: `LeCnstr.assert` used before its implementation was registered"
+def LeCnstr.assert (c : LeCnstr) : GoalM Unit := do (← leCnstrAssertRef.get) c
 
 def LeCnstr.isTrivial (c : LeCnstr) : Bool :=
   match c.p with

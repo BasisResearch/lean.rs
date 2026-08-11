@@ -98,7 +98,6 @@ where
         return some { p := c.p.addConst 1, h := .ofLeDiseq c c' }
     return none
 
-@[export egrind_cutsat_assert_le]
 def LeCnstr.assertImpl (c : LeCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
   pure ()
@@ -122,6 +121,9 @@ def LeCnstr.assertImpl (c : LeCnstr) : GoalM Unit := do
     modify' fun s => { s with uppers := s.uppers.modify x (·.push c) }
   if (← c.satisfied) == .false then
     resetAssignmentFrom x
+
+-- Register the forward reference declared in `Util.lean` (see the `mkVarRef` note there).
+initialize leCnstrAssertRef.set LeCnstr.assertImpl
 
 private def reportNonNormalized (e : Expr) : GoalM Unit := do
   reportIssue! "unexpected non normalized inequality constraint found{indentExpr e}"
