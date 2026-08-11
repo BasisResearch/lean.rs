@@ -590,8 +590,22 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     **Still no architectural fork** (the shim's `closeGoal`/state are wired; the other four solvers
     close through them), but cutsat demands materially more shim fidelity than the others — real
     hash-consing *and* grind's arithmetic normalization carried through to its reifier — so it is a
-    focused, multi-step follow-up rather than a one-line fix. The full cascade (all four layers, three
-    fixed) is the reusable finding.
+    focused, multi-step follow-up rather than a one-line fix.
+  - **Cutsat's search now closes end-to-end on the shim — only proof-leaf alignment remains.** Pointing
+    egrind's `toPolyLe?` at `toLinearExpr` (which reifies `HSub`/`Neg`, vs `toPoly` which needs grind's
+    add-normal form) makes cutsat *assert the constraints correctly, run the integer search, detect the
+    conflict, and drive proof reconstruction* — the whole vendored engine runs on the shim. The one
+    remaining error is now a **kernel type-mismatch in the leaf proof**: cutsat's `Int.Linear.le_combine`
+    expects `Int.Linear.Poly.denote' ctx p ≤ 0`, but egrind's driver supplies `Int.sub_nonpos_of_le h : 1 - x ≤ 0`
+    — equal *propositionally* but not the syntactic `denote'(p)` the certificate is built against.
+    grind avoids this because its `Simp.Arith.Int` normalizer emits the constraint *as* `denote'(p) ≤ 0`
+    together with a proof it equals the original; egrind's identity `preprocess` supplies the raw
+    hypothesis instead. So the true last mile is: make the fed ineq's LHS be `denote'(p)` (or supply the
+    normalization equality proof) — i.e. wire grind's `Simp.Arith.Int` normalizer (importable) into the
+    driver/`preprocess`. **This is the single remaining blocker, and it is not a design fork** — the
+    search engine is proven to run on the shim; only the proof leaf needs grind's normal-form alignment.
+    The four-layer cascade (normalization gate → C-symbols → hash-consing → normal-form proof alignment),
+    three-and-a-half fixed, is the reusable finding for the eventual cutsat completion.
   - **Earlier layer, also fixed: cutsat's Int-direct path assumes grind's ineq
     pre-normalization.** With everything building, the driver feeds facts and runs `check` but goals
     don't yet close. The exact reason: cutsat's `toPolyLe?` (the `Int`-direct `propagateIntLe` path)

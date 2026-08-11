@@ -133,7 +133,11 @@ private def toPolyLe? (e : Expr) : GoalM (Option Poly) := do
     | reportNonNormalized e; return none
   unless k == 0 do
     reportNonNormalized e; return none
-  return some (← toPoly a)
+  -- egrind: use `toLinearExpr` (which handles `HSub`/`Neg`) instead of `toPoly` (which expects
+  -- grind's `Simp.Arith.Int` add-normal form). grind pre-normalizes `a ≤ b` to `p ≤ 0` before this
+  -- runs; egrind stubs that normalizer, so the LHS may still contain `a - b`. `toLinearExpr` reifies
+  -- it directly, yielding the same `Poly` without the pre-normalization step.
+  return some (← toLinearExpr a).norm
 
 /-- Asserts a constraint coming from the core. -/
 private def LeCnstr.assertCore (c : LeCnstr) : GoalM Unit := do
