@@ -1002,8 +1002,9 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   -- patterns are grind-faithful but goal-directed (a bare `@[grind]` implication's pattern set
   -- includes its conclusion), while the premise-enumerating `ematchForward` saturates pure
   -- forward chains the stored trigger would miss. `seen` dedups shared instances.
-  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas knownHeads)
-      ++ (← gatherMatchEqns known))
+  -- One DB scan yields all three relevance sets (M15).
+  let (dbEqs, dbConds, dbStored) ← gatherAllRelevant knownHeads
+  let lemmas := (conditionalLemmas ++ extras ++ dbConds ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
   -- M9: **projection-of-constructor** rules for the structures the goal/hypotheses use, at
   -- their *observed* universe instantiations — `S.f (S.mk …) ⇝ …`, proved by a closed `rfl`
@@ -1065,11 +1066,12 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
         pri := pri + 1
   -- DB theorems for **stored-pattern** matching (M7b), activated grind-style: every pattern
   -- symbol occurs among the goal/hypothesis application heads. Suppressed under `only`.
-  let stored ← if onlyLocal then pure #[] else
-    (·.filter fun t => match t.origin with
-        | .decl d => !erased.contains d
-        | _ => true) <$> gatherStoredThms knownHeads
+  let stored := if onlyLocal then #[] else
+    dbStored.filter fun t => match t.origin with
+      | .decl d => !erased.contains d
+      | _ => true
   let known := known ++ collectSubterms extraKnown
+  let _ := dbEqs   -- the eq set installs through `refreshRules`' own gather (heads may grow)
   let st : Loop := {
     eg, rstate, hypProofs, known, stored, maxInstances,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,

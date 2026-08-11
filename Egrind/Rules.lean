@@ -88,6 +88,45 @@ def builtinLemmas : List Name :=
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]
 
+/-- One-pass gathering (M15): the goal-relevant equational lemma names, conditional/forward
+lemma names, and stored-pattern theorems, from a **single** scan of the ~10K-entry DB (three
+separate scans per goal were a measured per-goal cost). -/
+def gatherAllRelevant (knownHeads : NameSet) :
+    MetaM (List Name × List Name × Array Lean.Meta.Grind.EMatchTheorem) := do
+  let thms ← allEMatchTheorems
+  let mut eqs : Array Name := #[]
+  let mut conds : Array Name := #[]
+  let mut stored : Array Lean.Meta.Grind.EMatchTheorem := #[]
+  let mut seenEq : NameSet := {}
+  let mut seenCond : NameSet := {}
+  let mut seenStored : Std.HashSet Name := {}
+  for (origin, thm) in thms do
+    let patSyms := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
+    unless patSyms.any (knownHeads.contains ·) do continue
+    let .decl d := origin | continue
+    let isEqKind := match thm.kind with
+      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
+      | _ => false
+    let relevantKind := isEqKind || (match thm.kind with
+      | .fwd | .default _ | .user => true
+      | _ => false)
+    let reified? ← if relevantKind then reifyLemma d else pure none
+    if isEqKind && reified?.isSome then
+      unless seenEq.contains d do
+        eqs := eqs.push d; seenEq := seenEq.insert d
+    if relevantKind && reified?.isNone then
+      unless seenCond.contains d do
+        conds := conds.push d; seenCond := seenCond.insert d
+    -- stored-pattern activation: every pattern head present
+    if !thm.patterns.isEmpty then
+      let active := thm.patterns.all fun p => match p.getAppFn.constName? with
+        | some n => knownHeads.contains n
+        | none => false
+      if active && reified?.isNone && !seenStored.contains d then
+        seenStored := seenStored.insert d
+        stored := stored.push thm
+  return (eqs.toList, conds.toList, stored)
+
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
 declaration shares an application head with the goal. Returns their declaration names, to be
 reified like any other lemma. -/
