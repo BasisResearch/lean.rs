@@ -697,7 +697,12 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- representative terms (terms that exist only inside the e-graph, e.g. through congruence),
   -- parsed back through the shared atom table's inverse. Parse failures and already-known
   -- terms are dropped.
+  -- M15: the e-class/repr machinery (extract + parse + search per round) is the measured
+  -- per-goal cost driver; round 0 runs only the cheap path (egg rules + named matching), and
+  -- the deep machinery engages when that misses.
+  let deep := round ≥ 1
   let (eclassTerms, decideInsts) ← do
+    if !deep then pure ((#[] : Array Expr), (#[] : Array MatchInst)) else do
     let reprs ← st.eg.class_reprs
     let mut extra : Array Expr := #[]
     let mut dins : Array MatchInst := #[]
@@ -744,12 +749,13 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- `= True` yields its components as facts (`of_eq_true` + `And.left/right`).
   let mut propInsts : Array MatchInst := #[]
   let mut andCands : Array Expr := #[]
-  for sub in st.known do
+  for sub in (if deep then st.known else #[]) do
     if sub.isAppOfArity ``And 2 then andCands := andCands.push sub
   -- Conjunctions that exist only *inside* the e-graph (e.g. produced by `Bool.and_eq_true`
   -- rewriting a seeded fact) are found by egg's own pattern search and rebuilt from the
   -- matched classes' representatives.
-  for line in (← st.eg.search_pattern "(And ?v0 ?v1)").splitOn "\n" do
+  let andLines ← if deep then st.eg.search_pattern "(And ?v0 ?v1)" else pure ""
+  for line in andLines.splitOn "\n" do
     if line.isEmpty then continue
     -- Fields come in egg's sorted-`Var` order — key by the variable *name* (`?v0` is the
     -- left conjunct), or the reassembled `And` has its children swapped and misses the node.
@@ -767,7 +773,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- Equality *props* proven `= True` in-graph (e.g. `beq_iff_eq` rewriting `(as == bs) = true`
   -- to `as = bs` inside the `True` class) become ground merges: search `Eq`-e-nodes, rebuild
   -- the prop, and let the fact?-equality handler assert `l ⇝ r`.
-  for line in (← st.eg.search_pattern "(Eq ?v0 ?v1 ?v2)").splitOn "\n" do
+  let eqLines ← if deep then st.eg.search_pattern "(Eq ?v0 ?v1 ?v2)" else pure ""
+  for line in eqLines.splitOn "\n" do
     if line.isEmpty then continue
     let mut a? : Option Expr := none
     let mut b? : Option Expr := none
@@ -805,7 +812,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- theorem applied to the reconstructed `f x₁ = f x₂` proof.
   let mut injInsts : Array MatchInst := #[]
   let mut injSources : Array Expr := #[]
-  let injThms := (Lean.Meta.Grind.grindExt.getState (← getEnv)).inj
+  let env ← getEnv
+  let injThms := if deep then (Lean.Meta.Grind.grindExt.getState env).inj else {}
   for origin in injThms.getOrigins do
     for thm in injThms.find origin do
       match thm.proof with
@@ -879,7 +887,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   let mut eclassSources : Array MatchSource := #[]
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
   eclassSources := eclassSources ++ (← gatherHypSources)
-  for src in eclassSources do
+  for src in (if deep then eclassSources else #[]) do
     let (is, rstate') ← ematchEclass src st.eg st.rstate st.derived (some eqProver)
     st := { st with rstate := rstate' }
     insts := insts ++ is
@@ -907,7 +915,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
         let (sfb, st2) ← st.reify fb; st := st2
         st.eg.add sfa; st.eg.add sfb; st.eg.assert nmf sfa sfb
         st := { st with hypProofs := st.hypProofs.insert nmf fact.2 }
-  unless newAny do return (← exitOpen st)
+  -- A cheap (round-0) miss engages the deep machinery before giving up; a deep-round miss
+  -- is the real fixpoint.
+  if !newAny && deep then return (← exitOpen st)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
     graphConds?
