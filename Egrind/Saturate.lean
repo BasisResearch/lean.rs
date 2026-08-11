@@ -640,13 +640,37 @@ def closeProp (target : Expr) (starget sTrue : Sexp) (st : Loop) : MetaM (Option
   let proofTrue ← mkExpectedTypeHint proof (← mkEq target (mkConst ``True))
   return some (← mkAppM ``of_eq_true #[proofTrue])
 
+/-- The `ite`/`dite` **conditions living only in the e-graph** (e.g. introduced by a
+`filter_cons` instance), parsed back through the inverse table — split candidates the
+goal/hypothesis subterm scan cannot see (M11). -/
+def graphIteConds (eg : EGraph) (rstate : ReifyState) : MetaM (Array Expr) := do
+  let mut out : Array Expr := #[]
+  for pat in ["(ITE ?v0 ?v1 ?v2)", "(DITE ?v0 ?v1 ?v2)"] do
+    for line in (← eg.search_pattern pat).splitOn "\n" do
+      if line.isEmpty then continue
+      for f in line.splitOn "\t" do
+        if f.startsWith "#" then continue
+        let toks := f.splitOn " "
+        let v :: rest := toks | continue
+        unless v == "?v0" do continue
+        if let some c := parseClassRepr? rstate (" ".intercalate rest) then
+          unless out.contains c do out := out.push c
+  return out
+
 /-- The saturation loop: saturate, test closure, else E-match one round and recurse. Assigns
 `goal` and returns `true` on closure; `false` at a fixpoint or the round cap. -/
 partial def satLoop (goal : MVarId) (target : Expr)
     (goalEq? : Option (Expr × Expr × Sexp × Sexp))
     (goalProp? : Option (Expr × Sexp)) (sTrue sFalse : Sexp)
     (neqs : Array (Expr × Expr × Expr × Sexp × Sexp))
-    (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat) : MetaM Bool := do
+    (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat)
+    (graphConds? : Option (IO.Ref (Array Expr)) := none) : MetaM Bool := do
+  -- On a non-closing exit, expose the graph-derived ite conditions using the *current* atom
+  -- table — the caller's pre-loop table cannot parse atoms interned mid-loop.
+  let exitOpen (st : Loop) : MetaM Bool := do
+    if let some ref := graphConds? then
+      ref.set (← graphIteConds st.eg st.rstate)
+    return false
   st.eg.saturate_with caps.iters caps.nodes caps.seconds
   if let some (lhs, rhs, sl, sr) := goalEq? then
     if let some pf ← closeEquality lhs rhs sl sr target st then
@@ -668,7 +692,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let pf ← if ← isDefEq target (mkConst ``False) then mkExpectedTypeHint falseProof target
                else mkExpectedTypeHint (← mkAppOptM ``False.elim #[target, falseProof]) target
       goal.assign pf; return true
-  if round ≥ maxRounds then return false
+  if round ≥ maxRounds then return (← exitOpen st)
   -- M7c: e-class E-matching — extend this round's search space with egg-*derived*
   -- representative terms (terms that exist only inside the e-graph, e.g. through congruence),
   -- parsed back through the shared atom table's inverse. Parse failures and already-known
@@ -883,26 +907,10 @@ partial def satLoop (goal : MVarId) (target : Expr)
         let (sfb, st2) ← st.reify fb; st := st2
         st.eg.add sfa; st.eg.add sfb; st.eg.assert nmf sfa sfb
         st := { st with hypProofs := st.hypProofs.insert nmf fact.2 }
-  unless newAny do return false
+  unless newAny do return (← exitOpen st)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
-
-/-- The `ite`/`dite` **conditions living only in the e-graph** (e.g. introduced by a
-`filter_cons` instance), parsed back through the inverse table — split candidates the
-goal/hypothesis subterm scan cannot see (M11). -/
-def graphIteConds (eg : EGraph) (rstate : ReifyState) : MetaM (Array Expr) := do
-  let mut out : Array Expr := #[]
-  for pat in ["(ITE ?v0 ?v1 ?v2)", "(DITE ?v0 ?v1 ?v2)"] do
-    for line in (← eg.search_pattern pat).splitOn "\n" do
-      if line.isEmpty then continue
-      for f in line.splitOn "\t" do
-        if f.startsWith "#" then continue
-        let toks := f.splitOn " "
-        let v :: rest := toks | continue
-        unless v == "?v0" do continue
-        if let some c := parseClassRepr? rstate (" ".intercalate rest) then
-          unless out.contains c do out := out.push c
-  return out
+    graphConds?
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
@@ -1121,10 +1129,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules
-  let closed ← satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0
-  unless closed do
-    if let some ref := graphConds? then
-      ref.set (← graphIteConds st.eg st.rstate)
-  return closed
+  satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
 
 end Egrind
