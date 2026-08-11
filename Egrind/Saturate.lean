@@ -1136,10 +1136,14 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
         pri := pri + 1
   -- DB theorems for **stored-pattern** matching (M7b), activated grind-style: every pattern
   -- symbol occurs among the goal/hypothesis application heads. Suppressed under `only`.
+  -- M14: the stored patterns *are* grind's `symbol prio`/`!`-selected ones (computed at
+  -- attribute registration); egrind additionally orders `minIndexable`-flagged theorems first
+  -- (grind's index-preference) so their instances land before broader patterns'.
   let stored := if onlyLocal then #[] else
-    dbStored.filter fun t => match t.origin with
+    let kept := dbStored.filter fun t => match t.origin with
       | .decl d => !erased.contains d
       | _ => true
+    (kept.filter (·.minIndexable)) ++ (kept.filter (!·.minIndexable))
   let known := known ++ collectSubterms extraKnown
   let _ := dbEqs   -- the eq set installs through `refreshRules`' own gather (heads may grow)
   let st : Loop := {
