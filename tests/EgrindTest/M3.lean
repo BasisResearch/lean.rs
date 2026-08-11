@@ -1,0 +1,53 @@
+import Egrind
+
+/-!
+# M3 spike — grind's Order solver, run on the egg-backed shim
+
+These goals close through grind's **vendored, unchanged** Order theory solver (`Egrind.Grind.Order`)
+driven over the shim (`Egrind.Grind.Shim`) — the M3-B "`Goal`-over-egg shim" — with kernel-checked,
+egg-oracle-free proofs. See `experiments/M3_SHIM_DESIGN.md`.
+-/
+
+open Egrind
+
+-- Negative cycle over `Int`: `a ≤ b`, `b ≤ c`, `c < a` is unsatisfiable → `False`.
+example (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
+  egrind_order
+
+-- The strict edge can sit anywhere in the cycle.
+example (a b c : Int) (h1 : a < b) (h2 : b ≤ c) (h3 : c ≤ a) : False := by
+  egrind_order
+
+-- A longer negative cycle.
+example (a b c d : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c ≤ d) (h4 : d < a) : False := by
+  egrind_order
+
+-- Not a bare `False` goal: refutation closes it via `False.elim`.
+example (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : (0 : Nat) = 1 := by
+  egrind_order
+
+-- The proofs use no egg oracle — only core + `Init.Grind.Order` lemmas.
+theorem m3_neg_cycle (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
+  egrind_order
+
+#print axioms m3_neg_cycle
+
+-- Transitive positive goal: `a ≤ b`, `b ≤ c ⊢ a ≤ c`. Proved by refuting `¬(a ≤ c)` through the
+-- vendored `assertIneqFalse` (linear-order path) and `Classical.byContradiction`.
+theorem m3_trans_le (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by
+  egrind_order
+
+-- Transitive strict goal.
+theorem m3_trans_lt (a b c : Int) (h1 : a < b) (h2 : b ≤ c) : a < c := by
+  egrind_order
+
+#print axioms m3_trans_le
+
+-- Same goals through the integrated `egrind` tactic (Order solver wired into egrindCore).
+theorem m3_via_egrind (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
+  egrind
+
+theorem m3_trans_via_egrind (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by
+  egrind
+
+#print axioms m3_via_egrind

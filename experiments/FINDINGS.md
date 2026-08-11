@@ -306,6 +306,66 @@ core API (or vendor `Types.lean` and surgically egg-back its e-graph internals).
 a substantial multi-file build, spiked first on Order (negative-cycle refutation) before the other
 four solvers — the next milestone, cleanly scoped, no further design fork in sight.
 
+## M3-B spike — grind's Order solver runs on the `Goal`-over-egg shim, landed
+
+The M3-B spike is **done and its acceptance met**: grind's vendored, *unchanged* Order theory
+solver closes order goals through the shim, with kernel-checked, egg-oracle-free proofs
+(`#print axioms` → `[propext, Classical.choice, Quot.sound]`, the same axioms grind itself uses).
+Two closing shapes work, via both `egrind_order` and the integrated `egrind`:
+- **negative-cycle refutation** — `a ≤ b, b ≤ c, c < a ⊢ False` (and longer cycles, strict edge
+  anywhere, non-`False` goals via `False.elim`);
+- **transitive positive goal** — `a ≤ b, b ≤ c ⊢ a ≤ c` (and the strict variant), proved by
+  refuting the negation through the vendored `assertIneqFalse` (linear-order path) +
+  `Classical.byContradiction`.
+
+**The shim (`Egrind/Grind/Shim.lean`, namespace `Egrind.Grind`).** ~180 lines reproducing the
+slice of grind's `GoalM`/`Goal` the solver calls: the `GoalM` monad (a `StateRefT` over a small
+provenance-carrying `Goal`); `SolverExtension`/`registerSolverExtension` (grind's exact
+type-erased `SolverExtensionState` + `@[implemented_by]`-`opaque` pattern, so the solver keeps
+`Order.State` — the difference-logic graph — **unchanged**); and the core call-backs
+`closeGoal`/`isInconsistent`/`pushEq`/`pushEqTrue`/`pushEqFalse` and reads
+`isEqv`/`isEqTrue`/`isEqFalse`/`alreadyInternalized`.
+
+**The vendored Order slice (`Egrind/Grind/Order/{Types,OrderM,Util,Proof,Assert}.lean`).** Copied
+from v4.29.1 with only mechanical edits: module-system keywords dropped (`module`/`prelude`/
+`public`), imports retargeted to the shim, namespace `Lean.Meta.Grind.Order` → `Egrind.Grind.Order`.
+The difference-logic algorithm (`addEdge`/`setUnsat`/`updateIfShorter`/propagation) and the
+structural proof production (`Order/Proof.lean`, over `Init.Grind.Order` lemmas) are byte-for-byte
+the logic upstream ships.
+
+**The driver (`Egrind/Solvers.lean`).** Builds an order `Struct` by hand (synthesizing the order
+instances directly), turns each `≤`/`<` hypothesis into an `Order.Cnstr`, feeds them to the
+vendored `assertIneqTrue`/`assertIneqFalse`, and hands the solver's `False` proof back to close.
+
+Findings / gotchas that mattered:
+- **The design doc's worst-case scope did not materialize.** M3_SHIM_DESIGN feared the shim would
+  have to reproduce all of grind's 2092-line `Types.lean` (because `Order/Types.lean`
+  `public import`s it). It does **not**: the Order *algorithm* only touches a ~15-symbol slice
+  (`GoalM`/`SolverExtension`/`pushEq*`/`closeGoal`/`isEqv`/…). The 2092-line closure is pulled in
+  by `Order/StructId.lean` (grind's automatic *structure detection*, which also drags in CommRing's
+  `RingM`/`RingId`/`NonCommRingM` + `OrderInsts`) — and the driver **bypasses `StructId` entirely**
+  by hand-building the `Struct`. So the shim is ~180 lines, not thousands. **No fundamental design
+  change; option B holds as written.**
+- **A mutable handle needs an effectful constructor / per-run reset — again.** The same M2 CAF trap:
+  a solver's state must not leak between goals. Resolved by carrying solver state **in the `Goal`**
+  (grind's `sstates` array, type-erased via `unsafeCast`), so each `GoalM.run` seeds fresh state —
+  no process-global `IO.Ref` to reset. Matches grind's own mechanism exactly.
+- **Proof production is genuinely self-contained (the predicted soundness win, confirmed).** The
+  `False` proof is built by `Order/Proof.lean` from `lt_le_trans`/`lt_unsat`/… instantiated with
+  the `Struct`'s synthesized instances — nothing from grind's congruence-proof engine — so the
+  shim reproduces **none** of grind's proof core, and the result is axiom-clean.
+- **Trace + grind-loop entry points dropped, not stubbed.** `trace[grind…]` lines are removed (the
+  real grind, also loaded in the elaborator, already registers those classes — re-registering
+  clashes); `propagateIneq`/`processNewEq`/the `builtin_grind_propagator` registrations are dropped
+  (they use grind's *e-graph* proof extraction `mkEqProof`/`mkEqTrueProof` and the propagator
+  attribute — the egrind driver is the loop, and asserts constraints directly).
+
+**Still deferred (next M3 steps, no design fork in sight):** the egg↔solver *equality exchange*
+(feed egg's merges to `processNewEq`, feed the solver's `pushEq*` back into egg — the reads
+`isEqv`/`isEqTrue`/… are sound conservative stubs for now, since they gate only propagation, not
+the refutation); offset/ring support (`ringId?`) and grind's automatic structure detection; then
+the other four solvers (AC, then the arith trio) on the same shim.
+
 ## Status (this session)
 
 Implemented and tested, all `#print axioms`-clean (no egg oracle):
@@ -315,16 +375,26 @@ Implemented and tested, all `#print axioms`-clean (no egg oracle):
 - **M2** — case splitting on disjunction hypotheses; the **incremental e-graph handle**; the
   **saturating** Lean E-match loop (conditional equations + forward rules, to fixpoint) that
   drives it; forward-to-`True` closure and multi-pattern/chaining forward triggers.
+- **M3-B (Order spike)** — grind's **vendored, unchanged** Order theory solver runs on the
+  `Goal`-over-egg **shim** (`Egrind/Grind/Shim.lean` + `Egrind/Grind/Order/*` + `Egrind/Solvers.lean`),
+  closing negative-cycle refutations and transitive positive goals over `Int`, integrated into the
+  `egrind` tactic. The shim is ~180 lines (not the thousands the design doc feared): the Order
+  algorithm touches a ~15-symbol slice of `GoalM`/`Goal`, and grind's 2092-line `Types.lean`
+  closure is pulled only by the *structure detection* the driver bypasses.
 
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
-needed** at any milestone, M2 included. egg's API (`union_trusted`, ground `Rewrite`s at runtime,
+needed** at any milestone — including M3, the one that surfaced a design *fork*. The fork (grind's
+solvers are `GoalM`-coupled) was resolved by option B (the shim), and building it confirmed B holds
+as written: the coupling is a small, well-bounded interface, and the solver's proof production is
+self-contained (axiom-clean). egg's API (`union_trusted`, ground `Rewrite`s at runtime,
 `with_egraph` for incremental saturation, structured `FlatTerm` explanations) supports the whole
 design, and imprecise reification stays *sound* because a wrong egg proof fails reconstruction
-rather than closing a false goal. The two M2 traps were engineering, not design: a mutable handle
-needs an **`IO` constructor** (else it's shared as a CAF), and facts must be **ground rewrites**
-(not `union_trusted`) to stay on the reconstructable rule path.
+rather than closing a false goal. The recurring engineering trap (M2 **and** M3): mutable
+per-goal state must not leak between goals — M2 fixed it with an `IO` constructor, M3 by carrying
+solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fresh.
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
-subset; grind's theory solvers, vendored per `VENDORING_AUDIT.md` (M3); performance (the batched
+subset; the M3 egg↔solver **equality exchange** + offset/ring support + grind's structure
+detection, then the other four solvers (AC, arith trio) on the same shim; performance (the batched
 handle is in place — now measure), elab-time panic-safety, and a grind test-suite port (M4).
