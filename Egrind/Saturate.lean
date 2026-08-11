@@ -5,6 +5,7 @@ import EggExpl
 import Egrind.Reify
 import Egrind.Rules
 import Egrind.Reconstruct
+import Egrind.Split
 
 /-!
 # M2 remainder: saturating in-loop E-matching on the incremental e-graph
@@ -46,17 +47,48 @@ structure MatchInst where
   eqProof : Expr                    -- proof of `lhs = rhs`
   fact?   : Option (Expr × Expr) := none  -- (prop, proof) for forward-derived facts
 
+/-- Unify a theorem's LHS pattern with a goal subterm. When both sides are applications of the
+same constant, unify **argument-wise first**: plain `isDefEq` eagerly *reduces* a ground redex
+(e.g. a `match` application whose discriminant is a constructor collapses by iota) instead of
+assigning the pattern's metavariables, so a matcher-headed pattern would never match its own
+redex. Falls back to full `isDefEq`. Both attempts are checkpointed (no partial assignments
+leak on failure). -/
+def unifyPattern (pat sub : Expr) : MetaM Bool := do
+  let tryFO : MetaM Bool := do
+    let .const pn plvls := pat.getAppFn | return false
+    let .const sn slvls := sub.getAppFn | return false
+    unless pn == sn && pat.getAppNumArgs == sub.getAppNumArgs do return false
+    for pl in plvls, sl in slvls do
+      unless ← isLevelDefEq pl sl do return false
+    for pa in pat.getAppArgs, sa in sub.getAppArgs do
+      unless ← isDefEq pa sa do return false
+    return true
+  if ← checkpointDefEq tryFO then return true
+  checkpointDefEq <| isDefEq pat sub
+
 /-- Discharge a premise `ty` (which may still carry pattern metavariables — unification binds
-them): a matching local hypothesis, a matching **derived** fact from an earlier round, or a
-decidable ground truth. Returns the proof, or `none`. -/
+them): a matching local hypothesis, a matching **derived** fact from an earlier round, a
+reflexivity-provable equation (`a = b` with the sides unifiable — how a `match` congruence
+premise `h :: t = ?head :: ?tail` binds its pattern variables after `subst`), or a decidable
+ground truth. Returns the proof, or `none`. -/
 def dischargePrem (ty : Expr) (derived : Array (Expr × Expr)) : MetaM (Option Expr) := do
   for ldecl in ← getLCtx do
     if ldecl.isImplementationDetail then continue
     if ← isDefEq ldecl.type ty then return some ldecl.toExpr
   for (dty, dpf) in derived do
     if ← isDefEq dty ty then return some dpf
+  if let some (_, a, b) := ty.eq? then
+    if ← checkpointDefEq (isDefEq a b) then
+      return some (← mkEqRefl (← instantiateMVars a))
   if !(← instantiateMVars ty).hasExprMVar then
-    try return some (← mkDecideProof (← instantiateMVars ty)) catch _ => pure ()
+    try
+      -- `mkDecideProof` does not itself verify that `decide ty` evaluates to `true` (an open
+      -- `Prop` yields a proof the kernel rejects); `check` validates it here, so a failed
+      -- decide degrades to "premise not discharged" instead of poisoning an instance.
+      let pf ← mkDecideProof (← instantiateMVars ty)
+      Meta.check pf
+      return some pf
+    catch _ => pure ()
   return none
 
 /-- Discharge every `Prop` premise among `mvars` (binding pattern variables by unification), then
@@ -83,17 +115,48 @@ def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr)) : MetaM B
 each known term, then discharging the premises. Each success is a ground `l[σ] = r[σ]`. -/
 def ematchEqCond (thmName : Name) (known : Array Expr) (derived : Array (Expr × Expr)) :
     MetaM (Array MatchInst) := do
+  -- Head prefilter: a constant-headed LHS pattern can only match a subterm with the same head
+  -- (up to reducible unfolding, which we deliberately forgo). This keeps `isDefEq` from
+  -- unfolding e.g. a `match` auxiliary against every unrelated subterm — pattern matching cost
+  -- grows with the theorem count, and the congruence equations (M5) made it bite.
+  let headConst? : Option Name ← do
+    let c ← mkConstWithFreshMVarLevels thmName
+    let (_, _, body) ← forallMetaTelescope (← inferType c)
+    let lhs? : Option Expr := match body.eq? with
+      | some (_, l, _) => some l
+      | none => match body.heq? with
+        | some (_, l, _, _) => some l
+        | none => none
+    pure <| lhs?.bind fun l => l.getAppFn.constName?
   let mut out : Array MatchInst := #[]
   for sub in known do
     unless sub.isApp do continue
+    if let some h := headConst? then
+      unless sub.isAppOf h do continue
     let c ← mkConstWithFreshMVarLevels thmName
     let (mvars, _, body) ← forallMetaTelescope (← inferType c)
-    let some (_, lhsPat, rhsPat) := body.eq? | return out   -- not equational: nothing to do
-    unless ← isDefEq lhsPat sub do continue
+    -- Equational conclusion: `l = r`, or `HEq l r` (the `match` congruence equations conclude
+    -- in `HEq`; when the instantiated sides' types agree — every non-dependent motive —
+    -- `eq_of_heq` recovers the `Eq`, else the instance is skipped, which is sound).
+    let (isHEq, lhsPat, rhsPat) ← match body.eq? with
+      | some (_, l, r) => pure (false, l, r)
+      | none => match body.heq? with
+        | some (_, l, _, r) => pure (true, l, r)
+        | none => return out   -- not equational: nothing to do
+    unless ← unifyPattern lhsPat sub do continue
     unless ← dischargeAll mvars derived do continue
+    let pf := mkAppN c mvars
+    let pf? ← if isHEq then
+        try pure (some (← mkAppM ``eq_of_heq #[← instantiateMVars pf]))
+        catch _ => pure none   -- genuinely heterogeneous: skip
+      else pure (some pf)
+    let some pf := pf? | continue
+    -- `headBeta` the RHS: a congruence-equation RHS instantiates to `(fun … => …) args`,
+    -- which would reify as an opaque redex; the beta-reduced form is defeq, so the proof
+    -- still applies at reconstruction.
     out := out.push {
-      lhs := ← instantiateMVars lhsPat, rhs := ← instantiateMVars rhsPat,
-      eqProof := ← instantiateMVars (mkAppN c mvars) }
+      lhs := ← instantiateMVars lhsPat, rhs := (← instantiateMVars rhsPat).headBeta,
+      eqProof := ← instantiateMVars pf }
   return out
 
 /-- The local propositional hypotheses as `(type, proof)` facts — trigger sources for forward
@@ -115,7 +178,7 @@ underlying `(concl, proof)` recorded for the next round. -/
 def ematchForward (thmName : Name) (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
   let c0 ← mkConstWithFreshMVarLevels thmName
   let (mvars0, _, body0) ← forallMetaTelescope (← inferType c0)
-  if body0.eq?.isSome then return #[]          -- equational: handled by `ematchEqCond`
+  if body0.eq?.isSome || body0.heq?.isSome then return #[]  -- equational: `ematchEqCond`'s
   unless ← isProp body0 do return #[]
   unless (← mvars0.anyM fun mv => do isProp (← inferType mv)) do return #[]  -- needs a premise
   let sources := (← propHyps) ++ derived
@@ -330,10 +393,15 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let mut searchSpace : Array Expr := #[target]
   for (_, a, b, _, _, _) in hypInfos do searchSpace := (searchSpace.push a).push b
   for (a, b, _, _, _) in neqs do searchSpace := (searchSpace.push a).push b
-  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas (appHeads target)))
+  let known := collectSubterms searchSpace
+  -- `match` applications contribute their congruence equations (grind's `addMatchEqns`):
+  -- conditional lemmas whose `discr = pattern` premises a split branch's equalities discharge,
+  -- reducing the `match` to the selected alternative (M5).
+  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas (appHeads target))
+      ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
   let st : Loop := {
-    eg, rstate, hypProofs, known := collectSubterms searchSpace,
+    eg, rstate, hypProofs, known,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules

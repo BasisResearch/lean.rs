@@ -6,6 +6,7 @@ import Egrind.Reconstruct
 import Egrind.Rules
 import Egrind.Saturate
 import Egrind.Solvers
+import Egrind.Split
 
 /-!
 # `egrind` tactic
@@ -20,8 +21,9 @@ Three closing shapes, mirroring grind:
 - an **equality** goal `lhs = rhs` closed directly by egg's derivation;
 - any goal closed by **refutation** — a disequality hypothesis `a ≠ b` contradicted because egg
   makes `a` and `b` equal, yielding `False`;
-- a **case split** on a disjunction hypothesis `A ∨ B`, recursing into each branch and combining
-  the per-branch proofs (grind's split logic).
+- a **case split** (M5: grind-parity selection over `∨` hypotheses, `[grind cases]` inductives,
+  `ite`/`dite` conditions, `match` applications, and `splitImp` antecedents — see
+  `Egrind.Split`), recursing into each branch under grind's split budget (`splits := n`).
 
 All ground terms are reified in one shared run, so a free variable reifies to the same egg symbol
 everywhere (atom names are assigned in encounter order, so separate runs would disagree).
@@ -31,48 +33,27 @@ open Lean Meta Elab Tactic
 
 namespace Egrind
 
-/-- The first local hypothesis whose type is a disjunction `A ∨ B`, for case splitting. -/
-def findOrHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext do
-  for ldecl in (← getLCtx) do
-    if ldecl.isImplementationDetail then continue
-    if (← instantiateMVars ldecl.type).isAppOfArity ``Or 2 then
-      return some ldecl.fvarId
-  return none
-
-/-- The first *undecided* `ite`/`dite` condition in the goal or a hypothesis (grind's
-`splitIte`): a condition `c` with no `c`, `¬c`, or `c ∨ ¬c` hypothesis yet. The caller asserts
-`Classical.em c`; the disjunction split then decides it per branch, where the `if_pos`/`if_neg`/
-`dif_pos`/`dif_neg` conditional lemmas reduce the ite. -/
-def findIteCond (goal : MVarId) : MetaM (Option Expr) := goal.withContext do
-  let mut space : Array Expr := #[← instantiateMVars (← goal.getType)]
-  for ldecl in ← getLCtx do
-    if ldecl.isImplementationDetail then continue
-    space := space.push (← instantiateMVars ldecl.type)
-  let decided (c : Expr) : MetaM Bool := do
-    for ldecl in ← getLCtx do
-      if ldecl.isImplementationDetail then continue
-      let ty ← instantiateMVars ldecl.type
-      if ty == c then return true
-      if ty.isAppOfArity ``Not 1 && ty.appArg! == c then return true
-      if ty.isAppOfArity ``Or 2 && ty.appFn!.appArg! == c then return true
-    return false
-  for sub in collectSubterms space do
-    if sub.isAppOfArity ``ite 5 || sub.isAppOfArity ``dite 5 then
-      let c := sub.getAppArgs[1]!
-      if !c.hasLooseBVars && !(← decided c) then
-        return some c
-  return none
-
-/-- The first local hypothesis a **non-branching** `cases` can decompose — a conjunction,
-existential, or iff (single-constructor `Prop` structures). Destructuring exposes the
-components to the solvers, the egg reifier, and the E-match loop (`h : A ∧ B` is opaque to
+/-- The first local hypothesis a **non-branching** `cases` can decompose: a conjunction,
+existential, or iff (single-constructor `Prop` structures); a **0-constructor** inductive
+(`False`, `Empty` — `cases` closes the goal outright); or an `[grind cases eager]`-tagged
+single-constructor non-recursive inductive (grind's eager intro splits). Destructuring exposes
+the components to the solvers, the egg reifier, and the E-match loop (`h : A ∧ B` is opaque to
 all three until split into `h.1`/`h.2`). -/
 def findDestructHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext do
+  let casesTypes ← grindCasesTypes
+  let env ← getEnv
   for ldecl in (← getLCtx) do
     if ldecl.isImplementationDetail then continue
     let ty ← instantiateMVars ldecl.type
     if ty.isAppOfArity ``And 2 || ty.isAppOfArity ``Exists 2 || ty.isAppOfArity ``Iff 2 then
       return some ldecl.fvarId
+    if let .const declName _ := ty.getAppFn then
+      if declName == ``True then continue   -- nothing to expose
+      if let some (.inductInfo info) := env.find? declName then
+        if info.ctors.length == 0 then return some ldecl.fvarId
+        if info.ctors.length == 1 && !info.isRec &&
+            (casesTypes.isEagerSplit declName || Lean.Meta.Grind.isBuiltinEagerCases declName) then
+          return some ldecl.fvarId
   return none
 
 /-- Which vendored theory solvers `egrind` may use. Mirrors grind's `-order`/`-ac`/`-ring`/
@@ -85,14 +66,27 @@ structure Enabled where
   lia      : Bool := true
   deriving Inhabited, Repr
 
-/-- Close `goal`: saturate the incremental e-graph (equality or refutation, with in-loop
-conditional/forward E-matching); else split on a disjunction hypothesis and recurse into each
-branch, combining the per-branch proofs (`cases` builds the `Or.elim`). `extras` are the
-tactic-argument lemmas (`egrind [thm, …]`), `erased` the tactic-argument erasures
-(`egrind [-thm]`). -/
-partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {})
-    (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {}) :
-    TacticM Unit := do
+/-- The config-derived parameters `egrindCore` threads through its recursion unchanged. -/
+structure Params where
+  caps         : EggCaps := {}
+  en           : Enabled := {}
+  onlyLocal    : Bool := false
+  extras       : List Name := []
+  erased       : NameSet := {}
+  /-- grind's `splitIte`: case-split on `ite`/`dite` conditions. -/
+  splitIte     : Bool := true
+  /-- grind's `splitImp`: case-split on propositional implication antecedents. -/
+  splitImp     : Bool := false
+  /-- grind's `splitIndPred`: case-split on inductive-predicate hypotheses. -/
+  splitIndPred : Bool := false
+
+/-- Close `goal`: run grind's refutation preamble (intro/destructure/negation-pushing/modus
+ponens), the vendored theory solvers, the egg saturation core, then — if all fail — a
+grind-parity **case split** (`Egrind.Split`) and recurse into each branch. `splits` is the
+remaining split budget for this branch (grind's `Config.splits`); `resolved` the terms already
+split on (grind's `markCaseSplitAsResolved`). -/
+partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
+    (resolved : Array Expr := #[]) : TacticM Unit := do
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
   -- Each is gated by an `Enabled` flag (grind's `-order`/`-ac`/`-ring`/`-linarith`/`-lia` parity).
   --
@@ -139,61 +133,136 @@ partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {
   let (intd, goal) ← goal.intros
   if intd.size > 0 then
     trace[Egrind] "introduced {intd.size} binder(s)"
-    egrindCore goal caps en onlyLocal extras erased
+    egrindCore goal p splits resolved
     return
-  -- 1b. a `¬(A ∨ B)` hypothesis becomes `¬A ∧ ¬B` (which step 2 then splits) — the shape
-  -- `by_contra` leaves behind on a disjunctive goal.
-  let notOr? ← goal.withContext do
+  -- 1b. push a top-level hypothesis negation inward: `¬(A ∨ B) ↦ ¬A ∧ ¬B`, `¬(A ∧ B) ↦
+  -- ¬A ∨ ¬B`, `¬∃ ↦ ∀¬`, `¬∀ ↦ ∃¬` (classical), `¬¬A ↦ A` — the shapes `by_contra` and
+  -- nested logic leave behind. Each rewrite pushes the `¬` strictly inward (or removes it),
+  -- so this terminates; the results feed the destructure and split steps.
+  let pushNeg? ← goal.withContext do
     (← getLCtx).findDeclM? fun ldecl => do
       if ldecl.isImplementationDetail then return none
       let ty ← instantiateMVars ldecl.type
-      if ty.isAppOfArity ``Not 1 && ty.appArg!.isAppOfArity ``Or 2 then
-        return some ldecl.fvarId
-      else return none
-  if let some fid := notOr? then
-    trace[Egrind] "rewriting a ¬(∨) hypothesis to ¬∧¬"
+      unless ty.isAppOfArity ``Not 1 do return none
+      let arg := ty.appArg!
+      let lem? : Option Name :=
+        if arg.isAppOfArity ``Not 1 then some ``Classical.not_not
+        else if arg.isAppOfArity ``Or 2 then some ``not_or
+        else if arg.isAppOfArity ``And 2 then some ``Classical.not_and_iff_not_or_not
+        else if arg.isAppOfArity ``Exists 2 then some ``not_exists
+        else if arg.isForall then some ``Classical.not_forall
+        else none
+      return lem?.map ((ldecl.fvarId, ·))
+  if let some (fid, lem) := pushNeg? then
+    trace[Egrind] "pushing a hypothesis negation inward ({lem})"
     let (pf, pfTy) ← goal.withContext do
-      let pf ← mkAppM ``Iff.mp #[← mkConstWithFreshMVarLevels ``not_or, .fvar fid]
-      pure (pf, ← inferType pf)
-    let goal ← goal.assert `hnotor pfTy pf
+      -- Instantiate the iff-lemma's implicit binders with metavariables and unify its LHS with
+      -- the hypothesis type *at the current mctx depth* — `mkAppM` unifies at a fresh depth,
+      -- where it cannot assign these mvars (`Iff.mp @not_or h` would be rejected).
+      let iffPf ← mkConstWithFreshMVarLevels lem
+      let (args, _, iffTy) ← forallMetaTelescope (← inferType iffPf)
+      let hty ← instantiateMVars (← fid.getDecl).type
+      let some (lhs, _) := iffTy.iff?
+        | throwError "egrind: internal — negation-pushing lemma {lem} is not an iff"
+      unless ← isDefEq lhs hty do
+        throwError "egrind: internal — {lem} does not apply to {hty}"
+      let pf ← mkAppM ``Iff.mp #[← instantiateMVars (mkAppN iffPf args), .fvar fid]
+      pure (← instantiateMVars pf, ← instantiateMVars (← inferType pf))
+    let goal ← goal.assert `hneg pfTy pf
     let (_, goal) ← goal.intro1P
     let goal ← goal.clear fid
-    egrindCore goal caps en onlyLocal extras erased
+    egrindCore goal p splits resolved
     return
-  -- 2. destructure a conjunction/existential/iff hypothesis (non-branching `cases`).
+  -- 2. destructure a `∧`/`∃`/`↔`/eager-inductive hypothesis (non-branching `cases`; a
+  -- 0-constructor hypothesis — `False`, `Empty` — closes the goal here with no subgoals).
   if let some fvarId ← findDestructHyp goal then
-    trace[Egrind] "destructuring a ∧/∃/↔ hypothesis"
+    trace[Egrind] "destructuring a hypothesis"
     let subs ← goal.cases fvarId
     for s in subs do
-      egrindCore s.mvarId caps en onlyLocal extras erased
+      egrindCore s.mvarId p splits resolved
     return
-  if en.order    then if ← attempt "Order"        (trySolveOrder goal)    then return
-  if en.ac       then if ← attempt "AC"           (trySolveAC goal)       then return
-  if en.ring     then if ← attempt "CommRing"     (trySolveRing goal)     then return
-  if en.linarith then if ← attempt "linarith"     (trySolveLinarith goal) then return
-  if en.lia      then if ← attempt "cutsat (lia)" (trySolveCutsat goal)   then return
-  -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
-  if ← trySaturateClose goal (caps := caps) (onlyLocal := onlyLocal)
-      (extras := extras) (erased := erased) then
-    trace[Egrind] "closed via the egg saturation core"; return
-  if let some fvarId ← findOrHyp goal then
-    trace[Egrind] "case-splitting on a disjunction hypothesis"
-    let subs ← goal.cases fvarId
-    for s in subs do
-      egrindCore s.mvarId caps en onlyLocal extras erased
-    return
-  -- 3b. grind's `splitIte`: assert `Classical.em c` for an undecided ite/dite condition; the
-  -- disjunction split (step 3, next recursion) decides it per branch, and the `if_pos`/`if_neg`
-  -- conditional lemmas reduce the ite there. Terminates: a decided condition is never re-found.
-  if let some c ← findIteCond goal then
-    trace[Egrind] "splitting on an ite/dite condition"
-    let (pf, pfTy) ← goal.withContext do
-      let pf ← mkAppM ``Classical.em #[c]
-      pure (pf, ← inferType pf)
-    let goal ← goal.assert `hite pfTy pf
+  -- 2b. modus ponens on local implications: `h : A → B` with `ha : A` present and `B` absent
+  -- asserts `h ha : B` (grind derives this by truth propagation in its e-graph; egrind's
+  -- solvers and E-matcher want the fact explicit). An implication fires at most once — after
+  -- firing, `B` is present — so this terminates.
+  let mp? ← goal.withContext do
+    let mut hyps : Array (Expr × Expr) := #[]
+    for ldecl in ← getLCtx do
+      if ldecl.isImplementationDetail then continue
+      hyps := hyps.push (← instantiateMVars ldecl.type, ldecl.toExpr)
+    let mut res : Option (Expr × Expr) := none
+    for (ty, pf) in hyps do
+      if res.isSome then break
+      let .forallE _ d b _ := ty | continue
+      if b.hasLooseBVar 0 then continue
+      unless (← isProp d) && (← isProp b) do continue
+      if hyps.any (fun (ty2, _) => ty2 == b) then continue
+      for (ty2, pf2) in hyps do
+        if res.isNone && ty2 == d then
+          res := some (mkApp pf pf2, b)
+    pure res
+  if let some (pf, pfTy) := mp? then
+    trace[Egrind] "modus ponens: asserting {pfTy}"
+    let goal ← goal.assert `hmp pfTy pf
     let (_, goal) ← goal.intro1P
-    egrindCore goal caps en onlyLocal extras erased
+    egrindCore goal p splits resolved
     return
+  if p.en.order    then if ← attempt "Order"        (trySolveOrder goal)    then return
+  if p.en.ac       then if ← attempt "AC"           (trySolveAC goal)       then return
+  if p.en.ring     then if ← attempt "CommRing"     (trySolveRing goal)     then return
+  if p.en.linarith then if ← attempt "linarith"     (trySolveLinarith goal) then return
+  if p.en.lia      then if ← attempt "cutsat (lia)" (trySolveCutsat goal)   then return
+  -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
+  if ← trySaturateClose goal (caps := p.caps) (onlyLocal := p.onlyLocal)
+      (extras := p.extras) (erased := p.erased) then
+    trace[Egrind] "closed via the egg saturation core"; return
+  -- 3. M5: grind-parity case split — collect candidates (`∨` hyps, `[grind cases]` inductives,
+  -- `ite`/`dite` conditions, `match` applications, `splitImp` antecedents), select the best by
+  -- grind's heuristic, and recurse under the split budget. grind's counter rule: the first
+  -- branch of a non-recursive split is free; every other branch decrements.
+  if splits > 0 then
+    let cands ← goal.withContext <|
+      collectSplitCandidates goal resolved p.splitIte p.splitImp p.splitIndPred
+    if let some c := selectSplit? cands then
+      let branchBudget := fun (i : Nat) => if i == 0 && !c.isRec then splits else splits - 1
+      match c.kind with
+      | .hyp fvarId =>
+        trace[Egrind] "case-splitting on a hypothesis ({c.numCases} case(s))"
+        let subs ← goal.cases fvarId
+        for h : i in [0:subs.size] do
+          egrindCore subs[i].mvarId p (branchBudget i) resolved
+        return
+      | .em cond =>
+        trace[Egrind] "splitting on a condition via Classical.em: {cond}"
+        let (pf, pfTy) ← goal.withContext do
+          let pf ← mkAppM ``Classical.em #[cond]
+          pure (pf, ← inferType pf)
+        let goal ← goal.assert `hsplit pfTy pf
+        let (fv, goal) ← goal.intro1P
+        let subs ← goal.cases fv
+        for h : i in [0:subs.size] do
+          egrindCore subs[i].mvarId p (branchBudget i) resolved
+        return
+      | .matchApp e =>
+        trace[Egrind] "splitting a match application ({c.numCases} alternative(s))"
+        let subs ← Lean.Meta.Grind.casesMatch goal e
+        let mut i := 0
+        for s in subs do
+          -- Intro the alternative's variables/equalities, then `subst` the discriminant
+          -- equalities where possible: a substituted discriminant makes the branch's `match`
+          -- application reduce *syntactically* (the congruence-equation premises become
+          -- trivial), which also covers dependent motives.
+          let (fvars, s) ← s.intros
+          let mut s := s
+          for fv in fvars do
+            s ← try
+              let ty ← s.withContext do instantiateMVars (← fv.getDecl).type
+              if ty.isEq then Lean.Meta.subst s fv   -- picks the substitutable side itself
+              else pure s
+            catch _ => pure s
+          egrindCore s p (branchBudget i) (resolved.push e)
+          i := i + 1
+        return
   let target ← goal.withContext do instantiateMVars (← goal.getType)
   -- 4. `∧`/`↔` goals: split into the components and recurse (grind's split, goal side).
   if target.isAppOfArity ``And 2 || target.isAppOfArity ``Iff 2 then
@@ -201,7 +270,7 @@ partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {
     let ctor := if target.isAppOfArity ``And 2 then ``And.intro else ``Iff.intro
     let subs ← goal.applyConst ctor
     for s in subs do
-      egrindCore s caps en onlyLocal extras erased
+      egrindCore s p splits resolved
     return
   -- 5. refutation fallback: negate a still-open `Prop` goal (grind's core move) and derive
   -- `False` — `¬goal` lands in the context, where the solvers/egg/E-matching can use it.
@@ -214,7 +283,7 @@ partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {
       let closed ← try
         let subs ← goal.applyConst ``Classical.byContradiction
         for s in subs do
-          egrindCore s caps en onlyLocal extras erased
+          egrindCore s p splits resolved
         pure true
       catch _ => pure false
       if closed then return
@@ -227,11 +296,11 @@ partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {
 
 /-- egrind's configuration is grind's own `Config` — so grind's whole config surface
 (`+flag`, `-flag`, `(field := v)`) parses unchanged. The solver toggles `order`/`ac`/`ring`/
-`linarith`/`lia` map onto egrind's vendored theory solvers; the remaining grind fields are
-accepted for surface parity (a corpus `grind (splits := 3) -splitIte` swap must *parse*) and
-ignored where egrind has no counterpart. On top, egrind's own egg runaway caps (M4):
-`iters`/`nodes`/`timeout`, each overriding a dimension of egg's saturation `Runner` when
-positive. -/
+`linarith`/`lia` map onto egrind's vendored theory solvers; the split controls `splits`/
+`splitIte`/`splitImp`/`splitIndPred` drive M5's split selection; the remaining grind fields are
+accepted for surface parity and ignored where egrind has no counterpart. On top, egrind's own
+egg runaway caps (M4): `iters`/`nodes`/`timeout`, each overriding a dimension of egg's
+saturation `Runner` when positive. -/
 structure Config extends Lean.Grind.Config where
   iters   : Nat := 0
   nodes   : Nat := 0
@@ -285,7 +354,8 @@ def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet) :=
   return (extras.toList, erased)
 
 /-- Shared evaluator for `egrind` and `egrind?`: elaborate the grind-surface config, map the
-solver toggles and egg caps, collect the bracket parameters, and run `egrindCore`. -/
+solver toggles, split controls, and egg caps, collect the bracket parameters, and run
+`egrindCore`. -/
 def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let c ← elabEgrindConfig stx[1]
   let caps : EggCaps :=
@@ -296,7 +366,10 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let (extras, erased) ←
     if stx[3].isNone then pure (([], {}) : List Name × NameSet)
     else elabEgrindParams stx[3][1].getSepArgs
-  egrindCore (← getMainGoal) caps en onlyLocal extras erased
+  let p : Params := {
+    caps := caps, en := en, onlyLocal := onlyLocal, extras := extras, erased := erased,
+    splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred }
+  egrindCore (← getMainGoal) p (splits := c.splits)
   replaceMainGoal []
 
 @[tactic egrindTac]      def evalEgrind      : Tactic := evalEgrindCore

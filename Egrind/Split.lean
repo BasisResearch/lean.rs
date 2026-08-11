@@ -1,0 +1,164 @@
+import Lean
+import Egrind.Db
+import Egrind.Rules
+
+/-!
+# M5: grind-parity case splitting — candidate collection, selection, execution
+
+grind's `Split.lean` drives its search with a *selected* case split: every internalized term
+contributes candidates (`∨`/`∧`/`↔` props, `ite`/`dite` conditions, `match` applications,
+`[grind cases]`-tagged inductives, inductive predicates), a heuristic picks the best ready one
+(fewest cases, oldest generation), and a per-branch budget (`Config.splits`) bounds the tree
+depth. egrind mirrors that shape at the tactic level, where grind's `GoalM` candidate state is
+replaced by a rescan of the (small) goal/context each recursion step:
+
+- **collection** (`collectSplitCandidates`) walks the hypotheses and every goal/hypothesis
+  subterm, emitting candidates in discovery order — the stand-in for grind's generation;
+- **selection** (`selectSplit?`) is grind's `isBetter` without generations: single-case
+  non-recursive splits first, then fewer cases, then discovery order;
+- **execution** happens in `egrindCore` (`Egrind.Tactic`): hypothesis splits via `cases`,
+  condition splits via `Classical.em` + `cases`, `match` splits via grind's own **importable**
+  `casesMatch` (the splitter application, discriminant equalities included);
+- the **budget** follows grind's counter heuristic: the first branch of a non-recursive split
+  is free (non-chronological exploration), every other branch decrements.
+
+Soundness is untouched: every split is an ordinary `cases`/`Classical.em`/splitter application;
+the branches must still be *closed* by the solvers/egg core, and those closures are
+kernel-checked as before.
+-/
+
+open Lean Meta
+
+namespace Egrind
+
+/-- grind's `[grind cases]` database, read through the same public extension state as the
+E-match DB (`Egrind.Db`): the `CasesTypes` map of tagged inductives (+ their `eager` flag). -/
+def grindCasesTypes : MetaM Lean.Meta.Grind.CasesTypes :=
+  return (Lean.Meta.Grind.grindExt.getState (← getEnv)).casesTypes
+
+/-- How to perform a split. -/
+inductive SplitKind where
+  /-- `cases` on a hypothesis: `∨`, a `[grind cases]`-tagged inductive, or (under
+  `+splitIndPred`) an inductive predicate. -/
+  | hyp (fvarId : FVarId)
+  /-- Assert `Classical.em c` and split the disjunction: `ite`/`dite` conditions (grind's
+  `splitIte`) and propositional implication antecedents (grind's `splitImp`). -/
+  | em (c : Expr)
+  /-- Split a `match` application with grind's `casesMatch` splitter (importable): one branch
+  per alternative, with `discr = pattern` equalities and overlap conditions as hypotheses. -/
+  | matchApp (e : Expr)
+
+/-- A collected split candidate. `idx` is discovery order — the tactic-level stand-in for
+grind's generation in the selection heuristic. -/
+structure SplitCandidate where
+  kind     : SplitKind
+  numCases : Nat
+  isRec    : Bool := false
+  idx      : Nat
+
+/-- Is `c` already decided in the context — a hypothesis `c`, `¬c`, or `c ∨ ¬c`? (grind's
+`checkIteCondStatus` resolution: a decided condition needs no split, and the branch that
+asserted `Classical.em c` must not re-find it.) -/
+def isDecidedCond (c : Expr) : MetaM Bool := do
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if ty == c then return true
+    if ty.isAppOfArity ``Not 1 && ty.appArg! == c then return true
+    if ty.isAppOfArity ``Or 2 && ty.appFn!.appArg! == c then return true
+  return false
+
+/-- Collect the goal's split candidates, in discovery order (hypotheses first — grind
+internalizes them first — then goal/hypothesis subterms). `resolved` carries the terms already
+split on along this branch (grind's `markCaseSplitAsResolved`), so a `match` split is not
+re-selected in its own branches. -/
+def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
+    (splitIte : Bool := true) (splitImp : Bool := false) (splitIndPred : Bool := false) :
+    MetaM (Array SplitCandidate) := goal.withContext do
+  let casesTypes ← grindCasesTypes
+  let env ← getEnv
+  let mut out : Array SplitCandidate := #[]
+  let mut seenEm : Std.HashSet Expr := {}
+  let mut seenMatch : Std.HashSet Expr := {}
+  let mut idx := 0
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if ty.isAppOfArity ``Or 2 then
+      out := out.push { kind := .hyp ldecl.fvarId, numCases := 2, idx }; idx := idx + 1
+    else if let .const declName _ := ty.getAppFn then
+      -- `[grind cases]`-tagged inductives; inductive predicates under `+splitIndPred`.
+      -- The eager set (`And`/`Exists`/…) is destructured by the preamble, not split here.
+      if declName != ``Or && !Lean.Meta.Grind.isBuiltinEagerCases declName then
+        let tagged := casesTypes.isSplit declName
+        let indPred ← if !tagged && splitIndPred then
+          pure (← isInductivePredicate? declName).isSome
+        else pure false
+        if tagged || indPred then
+          if let some (.inductInfo info) := env.find? declName then
+            out := out.push
+              { kind := .hyp ldecl.fvarId, numCases := info.ctors.length, isRec := info.isRec, idx }
+            idx := idx + 1
+    -- grind's `splitImp`: an implication hypothesis `p → q` with a propositional antecedent
+    -- splits on `Classical.em p` (the `p` branch then derives `q` by modus ponens).
+    if splitImp then
+      if let .forallE _ d b _ := ty then
+        if !b.hasLooseBVar 0 && (← isProp ty) && (← isProp d) then
+          unless (← isDecidedCond d) || seenEm.contains d do
+            seenEm := seenEm.insert d
+            out := out.push { kind := .em d, numCases := 2, idx }; idx := idx + 1
+  -- Subterm candidates: `ite`/`dite` conditions and `match` applications.
+  let mut space : Array Expr := #[← instantiateMVars (← goal.getType)]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    space := space.push (← instantiateMVars ldecl.type)
+  for sub in collectSubterms space do
+    if sub.hasLooseBVars then continue
+    if sub.isAppOfArity ``ite 5 || sub.isAppOfArity ``dite 5 then
+      if splitIte then
+        let c := sub.getAppArgs[1]!
+        if !c.hasLooseBVars && !(← isDecidedCond c) && !seenEm.contains c then
+          seenEm := seenEm.insert c
+          out := out.push { kind := .em c, numCases := 2, idx }; idx := idx + 1
+    else if let some info := isMatcherAppCore? env sub then
+      unless seenMatch.contains sub || resolved.contains sub do
+        seenMatch := seenMatch.insert sub
+        out := out.push { kind := .matchApp sub, numCases := info.numAlts, idx }; idx := idx + 1
+  return out
+
+/-- grind's `isBetter` selection, with discovery order standing in for generation: a
+single-case non-recursive split always wins; then fewer cases; then earlier discovery. -/
+def selectSplit? (cands : Array SplitCandidate) : Option SplitCandidate :=
+  cands.foldl (init := none) fun best? c =>
+    match best? with
+    | none => some c
+    | some b =>
+      let single  := c.numCases ≤ 1 && !c.isRec
+      let bSingle := b.numCases ≤ 1 && !b.isRec
+      let better :=
+        if single != bSingle then single
+        else if c.numCases != b.numCases then c.numCases < b.numCases
+        else c.idx < b.idx
+      if better then some c else best?
+
+/-- The `match` congruence-equation theorems (grind's `addMatchEqns`) for every matcher
+application among `known` terms: conditional equations `… → discrᵢ = patᵢ → … → match … = alt …`
+whose premises a split branch's discriminant equalities discharge — exactly the conditional
+shape egrind's Lean E-match loop (`Egrind.Saturate`) already handles, which is how a `match`
+application reduces to the selected alternative after a `casesMatch` split. -/
+def gatherMatchEqns (known : Array Expr) : MetaM (List Name) := do
+  let env ← getEnv
+  let mut out : List Name := []
+  let mut seen : NameSet := {}
+  for sub in known do
+    if (isMatcherAppCore? env sub).isSome then
+      if let .const mn _ := sub.getAppFn then
+        unless seen.contains mn do
+          seen := seen.insert mn
+          try
+            for eqn in ← Match.genMatchCongrEqns mn do
+              out := eqn :: out
+          catch _ => pure ()   -- no congruence equations (e.g. dependent motive): sound to skip
+  return out
+
+end Egrind

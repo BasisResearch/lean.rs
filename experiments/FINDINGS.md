@@ -835,6 +835,22 @@ with kernel-checked egg-oracle-free proofs) is complete.**
   faster than grind on the fragment egrind covers**, stable across runs. The M4 conclusion
   (performance risk inverted) holds after all coverage additions.
 
+- **ite/dite splitting (grind's `splitIte`), landed — and what its zero sweep-delta teaches.**
+  `egrindCore` now finds an *undecided* `ite`/`dite` condition in the goal/hypotheses, asserts
+  `Classical.em c`, lets the disjunction split decide it per branch, and `if_pos`/`if_neg`/
+  `dif_pos`/`dif_neg` (new conditional lemmas) reduce the ite in the E-match loop. Sound,
+  terminating (a decided condition is never re-found), suite green; equational ite goals close
+  in the smoke tests. But corpus sweep v5 shows **48 PASS — the same set as v4, zero gained**
+  (4 coverage failures merely shifted into timeout buckets from the added search). The lesson,
+  also visible in the smoke test's one failure (`(if c then a else a) ≤ b`): real ite goals
+  need the reduction *propagated to the theory solvers* (the solver never sees egg collapse
+  `ite c a a` to `a`) or need `match`-splitting alongside. ite-split is a necessary building
+  block for phase-2's M5/M8, not a standalone win — which is exactly why the phase-2 plan
+  (EGRIND_PLAN.md, M5–M9) sequences split parity, normalization, E-match completeness, and
+  the all-solver egg exchange *before* expecting sweep-level jumps. **No grind fallback, by
+  decision: 100% drop-in is to be reached natively** (a fallback would trivially pass the
+  sweeps while gutting the point of the port).
+
 - **Runaway caps as tactic options.** `egrind (iters := n) (nodes := n) (timeout := s)` (any order,
   all optional) → a new Rust FFI `EGraph.saturate_with(iters, nodes, seconds)` overriding egg's
   `Runner` per dimension (positive = override, else egg default); `saturate` delegates with defaults.
