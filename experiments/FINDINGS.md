@@ -378,10 +378,20 @@ equalities") demonstrated end-to-end. Findings:
 - **Congruence is egg's, for free.** Asserting `x = y` and adding `f x`/`f y` as nodes, then
   `saturate`, merges them by egg's built-in congruence — no rewrite rule required.
 
-**Still deferred (next M3 steps, no design fork in sight):** the reverse exchange direction (solver
-`pushEq*` → egg); offset/ring support (`ringId?`) and grind's automatic structure detection; then
-the other four solvers (AC, then the arith trio) on the same shim — AC/arith reason over the
-e-graph, so they will lean on this equality exchange, unlike pure Order.
+**Reverse exchange (solver → driver), landed.** The other direction also works: the Order solver
+*derives* equalities and hands them back via `pushEq`. `a ≤ b, b ≤ a ⊢ a = b` closes — the solver's
+`checkEq` spots the zero-weight cycle both ways (antisymmetry), `propagatePending` builds the proof
+with grind's `eq_of_le_of_le` (needs `IsPartialOrder`, present for `Int`), and `pushEq` records it;
+the driver reads `Goal.pushedEqs` and closes the equality goal (axioms `[propext]`). So the Order
+integration is **bidirectional**: egg's congruence merges become solver edges, and the solver's
+derived equalities become goal closures. (Feeding those derived equalities *back into egg* — vs.
+straight to the goal — is the same recorder, wired to `EGraph.assert` instead; trivial when a later
+solver needs it.)
+
+**Still deferred (next M3 steps, no design fork in sight):** offset/ring support (`ringId?`) and
+grind's automatic structure detection; then the other four solvers (AC — a Knuth-Bendix completion
+solver — then the arith trio) on the same shim. AC/arith reason over the e-graph, so they lean on
+this (now bidirectional) equality exchange, unlike pure Order.
 
 ## Status (this session)
 

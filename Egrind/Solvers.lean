@@ -216,6 +216,17 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
   if hyps.isEmpty then return false
   let eqHyps ← collectEqHyps
   let target ← instantiateMVars (← goal.getType)
+  -- Goal is an equality `a = b` of the carrier: the solver may *derive* it (antisymmetry,
+  -- `a ≤ b, b ≤ a ⊢ a = b`) and hand it back via `pushEq` — the reverse exchange direction.
+  if let some (_, a, b) := target.eq? then
+    if ← isDefEq (← inferType a) type then
+      let (_, gst) ← (runOrderSolver type hyps #[] eqHyps).run
+      for (x, y, pf) in gst.pushedEqs do
+        if (← isDefEq x a) && (← isDefEq y b) then
+          goal.assign (← mkExpectedTypeHint pf target); return true
+        if (← isDefEq x b) && (← isDefEq y a) then
+          goal.assign (← mkExpectedTypeHint (← mkEqSymm pf) target); return true
+      return false
   -- Goal is an order constraint of the same carrier: prove by refuting its negation.
   if let some (kind, a, b) := parseOrderCnstr? target then
     if ← isDefEq (← inferType a) type then

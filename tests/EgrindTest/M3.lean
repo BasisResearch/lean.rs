@@ -77,3 +77,14 @@ theorem m3_exchange_egrind (f : Int → Int) (x y a : Int)
   egrind
 
 #print axioms m3_exchange
+
+/-! ## Reverse exchange: the solver *derives* an equality (antisymmetry) and hands it back. -/
+
+-- `a ≤ b, b ≤ a ⊢ a = b`: Order's equality propagation (`checkEq` + `eq_of_le_of_le`) derives it.
+theorem m3_antisymm (a b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b := by
+  egrind_order
+
+theorem m3_antisymm_egrind (a b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b := by
+  egrind
+
+#print axioms m3_antisymm
