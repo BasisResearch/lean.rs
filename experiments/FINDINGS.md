@@ -558,7 +558,22 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     needs `lia := true` — but grind's linarith `StructId` then *defers* integer types to cutsat, which
     would make `egrind_linarith` over `Int` find no structure. Resolved by patching linarith's
     `isCutsatType` to `false` (egrind dispatches solvers explicitly, so linarith keeps handling `Int`).
-  - **Remaining, root cause pinpointed: cutsat's Int-direct path assumes grind's ineq
+  - **Final root cause found: cutsat's variable identity relies on grind's hash-consing.** With
+    normalization + C-symbols fixed, feeding `1 ≤ x`, `x ≤ 0` produces (diagnostic) `vars=2` — the
+    *same* logical `x` from the two hypotheses becomes **two distinct cutsat vars** (each gets one
+    upper bound, neither a lower), so the search sees no `x ≥ 1 ∧ x ≤ 0` conflict. cutsat's `varMap`
+    keys on `ExprPtr` (**pointer** identity), relying on grind's `shareCommon` hash-consing to give
+    structurally-equal terms a canonical pointer. egrind stubs `canon`/`shareCommon` as *identity*, and
+    the two `x` occurrences (from separate hypothesis types) are distinct `Expr` nodes → distinct vars.
+    The other four solvers tolerated identity-canon because their variables shared pointers *within* a
+    single goal term; cutsat's **cross-hypothesis** variable identity is the first place it bites. The
+    fix is a real (but bounded) shim enhancement: make `shareCommon`/`canon` perform actual
+    hash-consing via a persistent `Lean.ShareCommon` state carried in the shim `Goal` (this is exactly
+    what grind's `shareCommon` does), so equal terms across hypotheses share a canonical pointer and
+    `varMap` unifies them. **Still no design fork** — the shim already *has* a `canon`/`shareCommon`
+    seam (used as identity); this upgrades it to grind's real behavior. This is the single remaining
+    blocker; with it, cutsat should close (constraints already assert onto the shim state correctly).
+  - **Earlier layer, also fixed: cutsat's Int-direct path assumes grind's ineq
     pre-normalization.** With everything building, the driver feeds facts and runs `check` but goals
     don't yet close. The exact reason: cutsat's `toPolyLe?` (the `Int`-direct `propagateIntLe` path)
     requires the inequality *already normalized* to `p ≤ 0` — it does `getIntValue? b` on the RHS and
