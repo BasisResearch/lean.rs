@@ -1237,3 +1237,11 @@ loops — profile satLoop's round body and gate the e-class/repr machinery to ro
 first fixpoint miss (grind runs its expensive instantiation only after cheap propagation
 stalls). The DB scan is now cached per environment-size key. funCC-tagged functions feed
 their equation lemmas; funext handles function-equality goals.
+
+Corpus v27: **75/341 strict** (≈108 effective). The round-0 cheap path landed (deep e-class/
+repr/inj machinery engages from round 1, with a forced deep round on a cheap miss — the naive
+gating broke the deep-mechanism tests until the fixpoint exit learned the distinction).
+Session arc: **48 → 75 strict over 27 monotone sweeps**; mathlib 92 → 120. Complete: M5–M12,
+M13 tier 1 (BitVec toNat), M14 funext+funCC, M15 DB cache + round gating. Remaining: M13
+testBit tier, M14 pattern-priority modifiers, M15 satLoop profiling (the ~112 s List-file
+item), M16 last mile.
