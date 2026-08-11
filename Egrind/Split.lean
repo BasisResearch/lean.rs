@@ -68,6 +68,38 @@ def isDecidedCond (c : Expr) : MetaM Bool := do
     if ty.isAppOfArity ``Or 2 && ty.appFn!.appArg! == c then return true
   return false
 
+/-- The free variables the given expressions **project** — a `.proj` node or a projection-
+function application whose structure argument is the variable. Used to gate structure-eta
+splits (M9): destructuring is only worthwhile when a component is actually accessed. -/
+partial def projectedFVars (es : Array Expr) : MetaM (Std.HashSet FVarId) := do
+  let env ← getEnv
+  let mut acc : Std.HashSet FVarId := {}
+  for e in es do
+    acc ← go env e acc
+  return acc
+where
+  go (env : Environment) (e : Expr) (acc : Std.HashSet FVarId) :
+      MetaM (Std.HashSet FVarId) := do
+    match e with
+    | .proj _ _ b =>
+      let acc := if let .fvar fid := b then acc.insert fid else acc
+      go env b acc
+    | .app .. => do
+      let mut acc := acc
+      if let .const n _ := e.getAppFn then
+        if let some info := env.getProjectionFnInfo? n then
+          let args := e.getAppArgs
+          if h : info.numParams < args.size then
+            if let .fvar fid := args[info.numParams] then acc := acc.insert fid
+      acc ← go env e.getAppFn acc
+      for a in e.getAppArgs do
+        acc ← go env a acc
+      return acc
+    | .mdata _ b => go env b acc
+    | .lam _ t b _ | .forallE _ t b _ => go env b (← go env t acc)
+    | .letE _ t v b _ => go env b (← go env v (← go env t acc))
+    | _ => return acc
+
 /-- Collect the goal's split candidates, in discovery order (hypotheses first — grind
 internalizes them first — then goal/hypothesis subterms). `resolved` carries the terms already
 split on along this branch (grind's `markCaseSplitAsResolved`), so a `match` split is not
@@ -112,6 +144,21 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
   for ldecl in ← getLCtx do
     if ldecl.isImplementationDetail then continue
     space := space.push (← instantiateMVars ldecl.type)
+  -- Structure-eta splits (M9): a variable of a single-constructor, non-recursive, non-class
+  -- structure that the goal/context *projects* destructures by `cases` (`x ↦ ⟨x.1, …⟩`;
+  -- the normalization pass then reduces the projections). Single-case, so free under grind's
+  -- budget rule.
+  let projected ← projectedFVars space
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    unless projected.contains ldecl.fvarId do continue
+    let ty ← instantiateMVars ldecl.type
+    if let .const declName _ := ty.getAppFn then
+      if isStructure env declName && !Lean.isClass env declName then
+        if let some (.inductInfo info) := env.find? declName then
+          if info.ctors.length == 1 && !info.isRec then
+            out := out.push { kind := .hyp ldecl.fvarId, numCases := 1, idx }
+            idx := idx + 1
   for sub in collectSubterms space do
     if sub.hasLooseBVars then continue
     if sub.isAppOfArity ``ite 5 || sub.isAppOfArity ``dite 5 then

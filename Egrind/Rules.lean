@@ -62,7 +62,9 @@ def builtinLemmas : List Name :=
    -- egg's congruence do grind's upward/downward propagation (`Propagate.lean`) in-graph.
    ``true_and, ``and_true, ``false_and, ``and_false,
    ``true_or, ``or_true, ``false_or, ``or_false,
-   ``not_true_eq_false, ``not_false_eq_true]
+   ``not_true_eq_false, ``not_false_eq_true,
+   -- Unconditional truncated-`Nat`-subtraction identities (M9).
+   ``Nat.add_sub_cancel, ``Nat.add_sub_cancel_left]
 
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
 declaration shares an application head with the goal. Returns their declaration names, to be
@@ -136,6 +138,9 @@ discharging `H` and injecting the ground equation as a fact; goal-relevant `@[gr
 and forward theorems join them via `gatherGrindMatchLemmas`. -/
 def conditionalLemmas : List Name :=
   [``Nat.mul_div_cancel, ``Nat.mul_div_cancel_left, ``Nat.div_mul_cancel,
+   -- Truncated `Nat` subtraction (M9): the side condition makes `-` behave; the Nat→Int
+   -- bridge deliberately skips `-`-containing facts, so these carry that class.
+   ``Nat.sub_add_cancel, ``Nat.succ_pred_eq_of_pos,
    -- ite/dite reduction under a decided condition — the workhorses of the ite-split step
    -- (`egrindCore` asserts `Classical.em c`, splits, and each branch discharges `c`/`¬c`).
    ``if_pos, ``if_neg, ``dif_pos, ``dif_neg]

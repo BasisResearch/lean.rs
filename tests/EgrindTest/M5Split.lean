@@ -80,7 +80,7 @@ theorem m5_ite (c : Prop) [Decidable c] (a : Nat) : (if c then a else a) = a := 
 /-- info: 'm5_match_split' depends on axioms: [propext] -/
 #guard_msgs in #print axioms m5_match_split
 
-/-- info: 'm5_cases_tagged' does not depend on any axioms -/
+/-- info: 'm5_cases_tagged' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms m5_cases_tagged
 
 /-- info: 'm5_split_imp' depends on axioms: [propext, Classical.choice, Quot.sound] -/

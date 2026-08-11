@@ -25,7 +25,10 @@ theorem only_with_opts (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := 
 
 /-! ## Diagnostics: `trace.Egrind` names the closing path. -/
 
-/-- trace: [Egrind] closed by the Order solver -/
+/--
+trace: [Egrind] asserting 3 Nat→Int image fact(s)
+[Egrind] closed by the Order solver
+-/
 #guard_msgs in
 set_option trace.Egrind true in
 theorem diag_order (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
@@ -42,7 +45,10 @@ set_option trace.Egrind true in
 theorem diag_cutsat (x y : Int) (h1 : x + x = y) (h2 : y = 1) : False := by
   egrind
 
-/-- trace: [Egrind] closed via the egg saturation core -/
+/--
+trace: [Egrind] asserting 1 Nat→Int image fact(s)
+[Egrind] closed via the egg saturation core
+-/
 #guard_msgs in
 set_option trace.Egrind true in
 theorem diag_egg_core (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by

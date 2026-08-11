@@ -242,6 +242,75 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     for s in subs do
       egrindCore s.mvarId p splits resolved
     return
+  -- 2a′ (M9). **Nat→Int bridge**: every `Nat` arithmetic fact (`≤`/`<`/`=`/`≠`, no truncated
+  -- `-`/`/`/`%`) is mirrored as its `Int` image (`Int.ofNat_le`/`ofNat_lt`/`congrArg`/ctor
+  -- injectivity), normalized by grind's pipeline into linear `Int` form — the shape cutsat/
+  -- linarith/Order consume. This is grind's `toInt` route: `Nat` bounds reasoning happens in
+  -- `Int`, where the integer solvers live. Only genuinely new images are asserted (the
+  -- recursion re-derives, finds them present, and moves on — terminating).
+  if let some (nctx, nprocs) := p.norm? then
+    let images ← goal.withContext do
+      let natTy := mkConst ``Nat
+      let hasBad (e : Expr) : Bool :=   -- truncated Nat ops: the homomorphism doesn't lift them
+        Option.isSome <| e.find? fun s =>
+          s.isAppOf ``HSub.hSub || s.isAppOf ``HDiv.hDiv || s.isAppOf ``HMod.hMod
+      let mkIff (lem : Name) (pf : Expr) (ty : Expr) : MetaM (Option Expr) := do
+        let iff ← mkConstWithFreshMVarLevels lem
+        let (args, _, iffTy) ← forallMetaTelescope (← inferType iff)
+        let some (_, rhs) := iffTy.iff? | return none
+        unless ← isDefEq rhs ty do return none
+        try pure (some (← mkAppM ``Iff.mpr #[← instantiateMVars (mkAppN iff args), pf]))
+        catch _ => pure none
+      let mut tys : Array Expr := #[]
+      let mut cands : Array (Expr × Expr) := #[]   -- (imageTy-un-normalized proof, its type)
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        tys := tys.push ty
+        let pf := ldecl.toExpr
+        let sides? : Option (Expr × Expr × Nat) := match ty.getAppFnArgs with
+          | (``LE.le, #[t, _, a, b]) => if t == natTy then some (a, b, 0) else none
+          | (``LT.lt, #[t, _, a, b]) => if t == natTy then some (a, b, 1) else none
+          | (``Eq, #[t, a, b]) => if t == natTy then some (a, b, 2) else none
+          | (``Ne, #[t, a, b]) => if t == natTy then some (a, b, 3) else none
+          | _ => none
+        let some (a, b, k) := sides? | continue
+        if hasBad a || hasBad b then continue
+        let img? ← match k with
+          | 0 => mkIff ``Int.ofNat_le pf ty
+          | 1 => mkIff ``Int.ofNat_lt pf ty
+          | 2 => try pure (some (← mkAppM ``congrArg #[mkConst ``Int.ofNat, pf]))
+                 catch _ => pure none
+          | _ => (do   -- `a ≠ b` lifts via constructor injectivity
+              let eqI ← mkEq (mkApp (mkConst ``Int.ofNat) a) (mkApp (mkConst ``Int.ofNat) b)
+              let lam ← withLocalDeclD `h eqI fun h => do
+                mkLambdaFVars #[h] (mkApp pf (← mkAppM ``Int.ofNat.inj #[h]))
+              try pure (some lam) catch _ => pure none)
+        let some img := img? | continue
+        cands := cands.push (img, ← inferType img)
+      -- Normalize each image now (the order-shape exemption would skip `≤` images later) and
+      -- keep only new facts.
+      let mut fresh : Array (Expr × Expr) := #[]
+      for (img, ity) in cands do
+        let (r, _) ← Meta.simp ity nctx nprocs
+        let (img, ity) ← match r.proof? with
+          | some rp =>
+            if r.expr == ity then pure (img, ity)
+            else pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
+          | none => pure (img, ity)
+        if r.expr.isConstOf ``True then continue
+        unless tys.contains ity || (fresh.map (·.2)).contains ity do
+          fresh := fresh.push (img, ity)
+      pure fresh
+    if images.size > 0 then
+      trace[Egrind] "asserting {images.size} Nat→Int image fact(s)"
+      let mut goal := goal
+      for (img, ity) in images do
+        goal ← goal.assert `hint ity img
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2b. modus ponens on local implications: `h : A → B` with `ha : A` present and `B` absent
   -- asserts `h ha : B` (grind derives this by truth propagation in its e-graph; egrind's
   -- solvers and E-matcher want the fact explicit). An implication fires at most once — after
