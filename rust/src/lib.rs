@@ -179,6 +179,9 @@ pub mod egglog_demo;
 pub use raw::Obj;
 /// `#[derive(LeanType)]` — expose a Rust struct to Lean as an opaque handle.
 pub use lean_derive::LeanType;
+/// `#[derive(FromLean)]` — a typed, checked reader for a Rust mirror of a Lean
+/// inductive (see [`object::typed`]).
+pub use lean_derive::FromLean;
 /// `#[lean_export]` — expose an `impl` block's methods to Lean (`#[lean_io]` marks
 /// effectful ones).
 pub use lean_derive::lean_export;

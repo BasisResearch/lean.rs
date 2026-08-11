@@ -44,6 +44,14 @@ def main : IO Unit := do
   check "empty Stack peek = Except.error"
     (match (Stack.empty ()).peek with | .error m => m == "peek: empty stack" | .ok _ => false)
 
+  -- Automatic conversions: `Vec` ↔ `Array`, `Option` ↔ `Option`, tuples ↔ `Prod`, `&str`.
+  check "Stack.of_array #[1,2,3] |>.sum = 6" ((Stack.of_array #[1,2,3]).sum == 6)
+  check "Stack.to_array = #[10,20,12]" (s.to_array == #[10,20,12])
+  check "Stack.top = some 12" (s.top == some 12)
+  check "empty Stack top = none" ((Stack.empty ()).top == none)
+  check "Stack.len_sum = (3, 42)" (s.len_sum == (3, 42))
+  check "Stack.describe (a zero-copy &str param)" (s.describe "st" == "st: [10, 20, 12]")
+
   -- A RefCell-backed object with effectful (IO) methods — real Rust-side mutation.
   let c := Counter.new 100
   check "Counter starts at 100" ((← c.get) == 100)

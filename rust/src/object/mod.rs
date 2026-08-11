@@ -27,6 +27,7 @@ pub mod nat;
 pub mod option;
 pub mod reflect;
 pub mod string;
+pub mod typed;
 pub mod unit;
 
 pub use array::LeanArray;

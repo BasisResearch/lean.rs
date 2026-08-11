@@ -86,7 +86,16 @@ process (or corrupts the heap mid-`dec`).
 **Acceptance:** a Lean test catches a Rust panic via `try … catch`, and an `Err`
 roundtrips as `Except.error` with the display string intact.
 
-## M3 — Marshalling breadth
+## M3 — Marshalling breadth ✅ landed (1–5; stretch 6 pending)
+
+> **As landed:** `Option`/`Vec`/`&str`/tuples (arity 2–4, right-nested `Prod`) are plain
+> trait impls in `marshal.rs`; compound Lean names come from `lean_name()`/`imports()`
+> *functions* (const `&'static str` can't concatenate in generic impls on stable).
+> `#[derive(FromLean)]` lives on the reflect side (`object::typed`): it generates a
+> checked reader that verifies the `#derive_repr_def` descriptor against the mirror's
+> compiled-in expectation before touching memory (mismatch = `Err`, not a garbage read),
+> plus a `marshal::FromLean` impl (enum inductives cross unboxed as `uintN`). The
+> `Display → ToString` stretch rides with M6 docs.
 
 All trait impls on the M1 core, no macro changes:
 

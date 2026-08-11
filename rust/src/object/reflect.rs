@@ -37,6 +37,11 @@ impl Schema {
         Ok(Schema::new(serde_json::from_str(json)?))
     }
 
+    /// Look up a type's descriptor by name (the typed reader's checked lookup).
+    pub fn get(&self, name: &str) -> Option<&TypeRepr> {
+        self.0.get(name)
+    }
+
     fn ty(&self, name: &str) -> &TypeRepr {
         self.0
             .get(name)

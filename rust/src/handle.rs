@@ -221,6 +221,12 @@ pub fn box_string(s: &str) -> Obj {
     unsafe { raw::lrs_mk_string_from_bytes(s.as_ptr() as *const core::ffi::c_char, s.len()) }
 }
 
+/// Read a Lean `String` object into a Rust `String` **without consuming it** (borrows
+/// `o` — for reading a string out of a constructor field the parent still owns).
+pub fn peek_string(o: Obj) -> String {
+    unsafe { read_string(o) }
+}
+
 /// Read a Lean `String` object's UTF-8 bytes into a Rust `String` (borrows `o`).
 unsafe fn read_string(o: Obj) -> String {
     let len = raw::lrs_string_size(o) - 1; // size counts the trailing NUL
@@ -286,6 +292,27 @@ impl Stack {
     /// `Except.error` when empty (a pure `Result` return maps to `Except String`).
     pub fn peek(&self) -> Result<i64, String> {
         self.items.last().copied().ok_or_else(|| "peek: empty stack".to_string())
+    }
+    /// `Stack.of_array (xs : Array Int64) : Stack` — a `Vec` parameter crosses as `Array`.
+    pub fn of_array(items: Vec<i64>) -> Stack {
+        Stack { items }
+    }
+    /// `Stack.to_array (self : @& Stack) : Array Int64` — and back.
+    pub fn to_array(&self) -> Vec<i64> {
+        self.items.clone()
+    }
+    /// `Stack.top (self : @& Stack) : Option Int64` — `Option` maps to Lean's `Option`.
+    pub fn top(&self) -> Option<i64> {
+        self.items.last().copied()
+    }
+    /// `Stack.len_sum (self : @& Stack) : Prod Int64 Int64` — a tuple return is a `Prod`.
+    pub fn len_sum(&self) -> (i64, i64) {
+        (self.items.len() as i64, self.items.iter().sum())
+    }
+    /// `Stack.describe (self : @& Stack) (name : @& String) : String` — a `&str`
+    /// parameter borrows the Lean string's bytes in place (no copy).
+    pub fn describe(&self, name: &str) -> String {
+        format!("{name}: {:?}", self.items)
     }
 }
 

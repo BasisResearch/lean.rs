@@ -363,6 +363,139 @@ fn reflect_roundtrip_extern() {
     assert_eq!(schema.read("Node", result), tree);
 }
 
+// --------------------------------------------------- typed reading (#[derive(FromLean)])
+//
+// The typed derive replaces the dynamically-typed `LeanValue` for the common case: a
+// Rust enum/struct mirroring one specific Lean inductive. The tests build real
+// `lean_object`s with the reflective builder (already pinned to Lean's layout by the
+// custom_type integration test) and read them back *typed and checked*.
+
+/// Mirrors `inductive Node | leaf (UInt64) | branch (Node) (Node) (UInt32)`.
+#[derive(crate::FromLean, Debug, PartialEq)]
+enum Node {
+    Leaf { v: u64 },
+    Branch { l: Box<Node>, r: Box<Node>, w: u32 },
+}
+
+const NODE_REPR: &str = r#"[{"name":"Node","ctors":[
+    {"name":"leaf","fields":[{"uint":8}]},
+    {"name":"branch","fields":[{"object":"Node"},{"object":"Node"},{"uint":4}]}]}]"#;
+
+#[test]
+fn typed_read_recursive_enum() {
+    use crate::object::reflect::{LeanValue::*, Schema};
+    use crate::object::typed::FromLeanInductive;
+    lean();
+    let schema = Schema::from_json(NODE_REPR).unwrap();
+    // branch(leaf 10, branch(leaf 20, leaf 12, 5), 3), built as a real lean_object.
+    let leaf = |v| Ctor { tag: 0, fields: vec![UInt(v)] };
+    let tree = Ctor {
+        tag: 1,
+        fields: vec![
+            leaf(10),
+            Ctor { tag: 1, fields: vec![leaf(20), leaf(12), UInt(5)] },
+            UInt(3),
+        ],
+    };
+    let obj = schema.build("Node", &tree);
+    let typed = Node::from_lean_checked(NODE_REPR, obj).unwrap();
+    assert_eq!(
+        typed,
+        Node::Branch {
+            l: Box::new(Node::Leaf { v: 10 }),
+            r: Box::new(Node::Branch {
+                l: Box::new(Node::Leaf { v: 20 }),
+                r: Box::new(Node::Leaf { v: 12 }),
+                w: 5,
+            }),
+            w: 3,
+        }
+    );
+}
+
+/// Mirrors a 3-constructor Lean *enum inductive* (unboxed `uint8`).
+#[derive(crate::FromLean, Debug, PartialEq)]
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+/// Mirrors `structure Sprite where id:USize x:UInt32 scale:Float color:Color name:String`
+/// — every field group at once: USize, scalar, Float, an unboxed enum field, an object.
+#[derive(crate::FromLean, Debug, PartialEq)]
+struct Sprite {
+    id: usize,
+    x: u32,
+    scale: f64,
+    color: Color,
+    name: String,
+}
+
+const SPRITE_REPR: &str = r#"[{"name":"Sprite","ctors":[{"name":"mk","fields":[
+    "usize",{"uint":4},"float",{"uint":1},{"object":"String"}]}]}]"#;
+
+#[test]
+fn typed_read_struct_with_enum_and_string_fields() {
+    use crate::object::reflect::Schema;
+    use crate::object::typed::FromLeanInductive;
+    use crate::raw;
+    lean();
+    let schema = Schema::from_json(SPRITE_REPR).unwrap();
+    // The reflective builder has no string leaf, so build the ctor by hand at the
+    // descriptor's layout (object field first, then usize/scalars).
+    let layout = schema.get("Sprite").unwrap().ctors[0].layout();
+    let obj = unsafe {
+        let o = raw::lrs_alloc_ctor(0, layout.num_objs, layout.scalar_bytes);
+        raw::lrs_ctor_set(o, 0, crate::handle::box_string("hero"));
+        raw::lrs_ctor_set_usize(o, layout.slots[0].loc(), 99);
+        raw::lrs_ctor_set_uint32(o, layout.slots[1].loc(), 1024);
+        raw::lrs_ctor_set_float(o, layout.slots[2].loc(), 1.5);
+        raw::lrs_ctor_set_uint8(o, layout.slots[3].loc(), 2); // Color.blue
+        o
+    };
+    // Silence the unused-variant lint: these mirror Lean tags 0/1.
+    let _ = (Color::Red, Color::Green);
+    let typed = Sprite::from_lean_checked(SPRITE_REPR, obj).unwrap();
+    assert_eq!(
+        typed,
+        Sprite { id: 99, x: 1024, scale: 1.5, color: Color::Blue, name: "hero".to_string() }
+    );
+}
+
+#[test]
+fn typed_read_rejects_mismatched_descriptor() {
+    use crate::object::reflect::Schema;
+    use crate::object::typed::FromLeanInductive;
+    lean();
+    // The Lean side says `leaf` carries a 4-byte scalar; the Rust mirror expects 8.
+    // The checked reader must refuse — this exact drift is a garbage read otherwise.
+    let drifted = r#"[{"name":"Node","ctors":[
+        {"name":"leaf","fields":[{"uint":4}]},
+        {"name":"branch","fields":[{"object":"Node"},{"object":"Node"},{"uint":4}]}]}]"#;
+    let schema = Schema::from_json(NODE_REPR).unwrap();
+    let obj = schema.build(
+        "Node",
+        &crate::object::reflect::LeanValue::Ctor {
+            tag: 0,
+            fields: vec![crate::object::reflect::LeanValue::UInt(10)],
+        },
+    );
+    let err = Node::from_lean_checked(drifted, obj).unwrap_err();
+    assert!(err.contains("field layout mismatch"), "unexpected error: {err}");
+    // A wrong ctor count is caught too (and named).
+    let fewer = r#"[{"name":"Node","ctors":[{"name":"leaf","fields":[{"uint":8}]}]}]"#;
+    let obj2 = schema.build(
+        "Node",
+        &crate::object::reflect::LeanValue::Ctor {
+            tag: 0,
+            fields: vec![crate::object::reflect::LeanValue::UInt(10)],
+        },
+    );
+    let err2 = Node::from_lean_checked(fewer, obj2).unwrap_err();
+    assert!(err2.contains("constructors"), "unexpected error: {err2}");
+}
+
 #[test]
 #[should_panic(expected = "build expects a constructor value")]
 fn reflective_build_rejects_non_ctor_value() {

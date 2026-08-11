@@ -206,10 +206,9 @@ pub fn derive_lean_type(input: TokenStream) -> TokenStream {
                 takes_self: false,
                 params: ::std::vec![ #( ::lean_rs::bindgen::Param {
                     name: #name_strs.to_string(),
-                    lean_type: <#rust_types as ::lean_rs::marshal::FromLean>::LEAN_NAME.to_string(),
+                    lean_type: <#rust_types as ::lean_rs::marshal::FromLean>::lean_name(),
                     borrowed: <#rust_types as ::lean_rs::marshal::FromLean>::BORROWED,
-                    imports: <#rust_types as ::lean_rs::marshal::FromLean>::IMPORTS
-                        .iter().map(|s| s.to_string()).collect(),
+                    imports: <#rust_types as ::lean_rs::marshal::FromLean>::imports(),
                 } ),* ],
                 ret_lean: #ty_str.to_string(),
                 ret_imports: ::std::vec::Vec::new(),
@@ -235,8 +234,12 @@ pub fn derive_lean_type(input: TokenStream) -> TokenStream {
         // possibly-shared external object.
         impl ::lean_rs::marshal::IntoLean for #ty {
             type Ffi = ::lean_rs::Obj;
-            const LEAN_NAME: &'static str = #ty_str;
-            const IMPORTS: &'static [&'static str] = &[#ty_str];
+            fn lean_name() -> ::std::string::String {
+                #ty_str.to_string()
+            }
+            fn imports() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#ty_str.to_string()]
+            }
             fn into_ffi(self) -> ::lean_rs::Obj {
                 <#ty as ::lean_rs::handle::LeanHandle>::into_lean(self)
             }
@@ -246,9 +249,13 @@ pub fn derive_lean_type(input: TokenStream) -> TokenStream {
         }
         impl<'a> ::lean_rs::marshal::FromLean for &'a #ty {
             type Ffi = ::lean_rs::Obj;
-            const LEAN_NAME: &'static str = #ty_str;
-            const IMPORTS: &'static [&'static str] = &[#ty_str];
             const BORROWED: bool = true;
+            fn lean_name() -> ::std::string::String {
+                #ty_str.to_string()
+            }
+            fn imports() -> ::std::vec::Vec<::std::string::String> {
+                ::std::vec![#ty_str.to_string()]
+            }
             fn from_ffi(v: ::lean_rs::Obj) -> Self {
                 // SAFETY: the `@[extern]` signature guarantees `v` is a live external
                 // object created for this type (its Lean type is the opaque `#ty`).
@@ -283,9 +290,8 @@ pub fn derive_lean_type(input: TokenStream) -> TokenStream {
                         extern_symbol: #getter_syms.to_string(),
                         takes_self: true,
                         params: ::std::vec![],
-                        ret_lean: <#rust_types as ::lean_rs::marshal::IntoLean>::LEAN_NAME.to_string(),
-                        ret_imports: <#rust_types as ::lean_rs::marshal::IntoLean>::IMPORTS
-                            .iter().map(|s| s.to_string()).collect(),
+                        ret_lean: <#rust_types as ::lean_rs::marshal::IntoLean>::lean_name(),
+                        ret_imports: <#rust_types as ::lean_rs::marshal::IntoLean>::imports(),
                         io: false,
                     });
                 )*
@@ -299,6 +305,279 @@ pub fn derive_lean_type(input: TokenStream) -> TokenStream {
         }
     };
     expanded.into()
+}
+
+/// One constructor of a mirrored inductive, as seen by `#[derive(FromLean)]`: the
+/// Rust-side name plus each field's (optional) ident and type.
+struct MirrorCtor {
+    name: String,
+    variant: Option<syn::Ident>, // `None` for a struct (constructed as `Ty { … }`)
+    fields: Vec<(Option<syn::Ident>, syn::Type)>,
+    named: bool,
+}
+
+/// `#[derive(FromLean)]` — a **typed, checked reader** for a Rust type mirroring a Lean
+/// inductive (the `FromPyObject` analogue). See `lean_rs::object::typed` for the runtime.
+///
+/// Works on an enum whose variants mirror the Lean constructors in declaration order
+/// (field types: `u8`…`u64`, `i8`…`i64`, `bool`, `f64`, `usize`, `String`,
+/// `Box<Mirror>`/another mirror), on a struct (a single-`mk` Lean structure), and on a
+/// fieldless enum (a Lean *enum inductive*, unboxed to a `uintN`). Generates:
+///   * `FromLeanInductive` — `from_lean_checked(descriptor_json, obj)` verifies the
+///     `#derive_repr_def` descriptor against the mirror before touching memory,
+///   * `LeanField` — so mirrors nest as constructor fields,
+///   * `marshal::FromLean` — so a mirror is usable where the `@[extern]` signature
+///     already pins the Lean type (a by-value parameter, typed eval).
+#[proc_macro_derive(FromLean)]
+pub fn derive_from_lean(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let ty = input.ident.clone();
+    let ty_str = ty.to_string();
+
+    let field_list = |fields: &Fields| -> (Vec<(Option<syn::Ident>, syn::Type)>, bool) {
+        match fields {
+            Fields::Named(n) => {
+                (n.named.iter().map(|f| (f.ident.clone(), f.ty.clone())).collect(), true)
+            }
+            Fields::Unnamed(u) => (u.unnamed.iter().map(|f| (None, f.ty.clone())).collect(), false),
+            Fields::Unit => (Vec::new(), false),
+        }
+    };
+
+    let ctors: Vec<MirrorCtor> = match &input.data {
+        Data::Enum(e) => e
+            .variants
+            .iter()
+            .map(|v| {
+                let (fields, named) = field_list(&v.fields);
+                MirrorCtor {
+                    name: v.ident.to_string(),
+                    variant: Some(v.ident.clone()),
+                    fields,
+                    named,
+                }
+            })
+            .collect(),
+        Data::Struct(s) => {
+            let (fields, named) = field_list(&s.fields);
+            vec![MirrorCtor { name: "mk".to_string(), variant: None, fields, named }]
+        }
+        Data::Union(_) => {
+            return compile_err(ty.span(), "FromLean cannot be derived for unions");
+        }
+    };
+
+    // A Lean *enum inductive* (≥2 constructors, all nullary) is unboxed to a `uintN`;
+    // mirror that representation exactly.
+    let is_enum_inductive = ctors.len() >= 2 && ctors.iter().all(|c| c.fields.is_empty());
+
+    // `Ty::Variant`/`Ty::Variant { f: …, }`/`Ty::Variant(…)`/`Ty { … }` construction for
+    // constructor `c`, with each field read from its slot.
+    let construct = |c: &MirrorCtor| -> proc_macro2::TokenStream {
+        let path = match &c.variant {
+            Some(v) => quote! { #ty::#v },
+            None => quote! { #ty },
+        };
+        if c.fields.is_empty() {
+            return path;
+        }
+        let reads = c.fields.iter().enumerate().map(|(i, (id, ft))| {
+            let read = quote! {
+                <#ft as ::lean_rs::object::typed::LeanField>::read_field(o, __layout.slots[#i])
+            };
+            match id {
+                Some(id) => quote! { #id: #read },
+                None => read,
+            }
+        });
+        if c.named || c.variant.is_none() {
+            quote! { #path { #(#reads),* } }
+        } else {
+            quote! { #path( #(#reads),* ) }
+        }
+    };
+
+    let ctor_names: Vec<&str> = ctors.iter().map(|c| c.name.as_str()).collect();
+    let ctor_field_types: Vec<Vec<&syn::Type>> =
+        ctors.iter().map(|c| c.fields.iter().map(|(_, t)| t).collect()).collect();
+    let all_field_types: Vec<&syn::Type> = ctors.iter().flat_map(|c| &c.fields).map(|(_, t)| t).collect();
+
+    let expected_repr = quote! {
+        fn expected_repr() -> ::lean_rs::object::descriptor::TypeRepr {
+            ::lean_rs::object::descriptor::TypeRepr {
+                name: <Self as ::lean_rs::object::typed::FromLeanInductive>::lean_type_name(),
+                ctors: ::std::vec![ #(
+                    ::lean_rs::object::descriptor::CtorRepr {
+                        name: #ctor_names.to_string(),
+                        fields: ::std::vec![ #(
+                            <#ctor_field_types as ::lean_rs::object::typed::LeanField>::field_repr()
+                        ),* ],
+                    }
+                ),* ],
+            }
+        }
+    };
+
+    let read_arms = ctors.iter().enumerate().map(|(i, c)| {
+        let tag = i as u32;
+        let body = construct(c);
+        if c.fields.is_empty() {
+            quote! { #tag => #body, }
+        } else {
+            quote! { #tag => {
+                let __layout = __repr.ctors[#i].layout();
+                #body
+            } }
+        }
+    });
+    let read_borrowed = quote! {
+        unsafe fn read_borrowed(o: ::lean_rs::Obj) -> Self {
+            let __repr = <Self as ::lean_rs::object::typed::FromLeanInductive>::expected_repr();
+            match ::lean_rs::object::typed::ctor_tag(o) {
+                #(#read_arms)*
+                t => ::std::panic!(
+                    "constructor tag {t} out of range for `{}`",
+                    <Self as ::lean_rs::object::typed::FromLeanInductive>::lean_type_name()),
+            }
+        }
+    };
+
+    // For a plain (ctor-object) mirror the descriptor is required and verified; an
+    // enum-inductive mirror is verified when its descriptor is present (as a field its
+    // unboxed width is what the parent's descriptor pins).
+    let check_body = if is_enum_inductive {
+        quote! {
+            if schema.get(&__name).is_some() {
+                ::lean_rs::object::typed::check_type_repr(
+                    schema, &<Self as ::lean_rs::object::typed::FromLeanInductive>::expected_repr())?;
+            }
+            Ok(())
+        }
+    } else {
+        quote! {
+            ::lean_rs::object::typed::check_type_repr(
+                schema, &<Self as ::lean_rs::object::typed::FromLeanInductive>::expected_repr())?;
+            #( <#all_field_types as ::lean_rs::object::typed::LeanField>::check_schema(schema, visited)?; )*
+            Ok(())
+        }
+    };
+
+    // The unboxed width of an enum inductive, and its `extern "C"` type.
+    let enum_width: u32 =
+        if ctors.len() <= 256 { 1 } else if ctors.len() <= 65536 { 2 } else { 4 };
+    let (enum_ffi, enum_take): (syn::Type, proc_macro2::Ident) = match enum_width {
+        1 => (syn::parse_quote!(u8), format_ident!("take_uint8")),
+        2 => (syn::parse_quote!(u16), format_ident!("take_uint16")),
+        _ => (syn::parse_quote!(u32), format_ident!("take_uint32")),
+    };
+
+    let lean_field_impl = if is_enum_inductive {
+        quote! {
+            impl ::lean_rs::object::typed::LeanField for #ty {
+                fn field_repr() -> ::lean_rs::object::descriptor::FieldRepr {
+                    ::lean_rs::object::descriptor::FieldRepr::UInt(#enum_width)
+                }
+                unsafe fn read_field(parent: ::lean_rs::Obj, slot: ::lean_rs::object::layout::Slot) -> #ty {
+                    let t = ::lean_rs::object::typed::read_uint_field(parent, slot.loc(), #enum_width);
+                    <#ty>::__lean_from_tag(t as u32)
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl ::lean_rs::object::typed::LeanField for #ty {
+                fn field_repr() -> ::lean_rs::object::descriptor::FieldRepr {
+                    ::lean_rs::object::descriptor::FieldRepr::Object(
+                        <#ty as ::lean_rs::object::typed::FromLeanInductive>::lean_type_name())
+                }
+                fn check_schema(
+                    schema: &::lean_rs::object::reflect::Schema,
+                    visited: &mut ::std::vec::Vec<::std::string::String>,
+                ) -> ::std::result::Result<(), ::std::string::String> {
+                    <#ty as ::lean_rs::object::typed::FromLeanInductive>::check_schema(schema, visited)
+                }
+                unsafe fn read_field(parent: ::lean_rs::Obj, slot: ::lean_rs::object::layout::Slot) -> #ty {
+                    <#ty as ::lean_rs::object::typed::FromLeanInductive>::read_borrowed(
+                        ::lean_rs::object::typed::object_field(parent, slot))
+                }
+            }
+        }
+    };
+
+    // An enum inductive crosses the compiled ABI *unboxed* (`uintN`); everything else
+    // as a boxed object.
+    let marshal_impl = if is_enum_inductive {
+        quote! {
+            impl ::lean_rs::marshal::FromLean for #ty {
+                type Ffi = #enum_ffi;
+                fn lean_name() -> ::std::string::String { #ty_str.to_string() }
+                fn from_ffi(v: #enum_ffi) -> #ty { <#ty>::__lean_from_tag(v as u32) }
+                fn ffi_from_boxed(o: ::lean_rs::Obj) -> #enum_ffi {
+                    ::lean_rs::handle::#enum_take(o)
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl ::lean_rs::marshal::FromLean for #ty {
+                type Ffi = ::lean_rs::Obj;
+                fn lean_name() -> ::std::string::String { #ty_str.to_string() }
+                fn from_ffi(o: ::lean_rs::Obj) -> #ty {
+                    ::lean_rs::object::typed::take_inductive::<#ty>(o)
+                }
+                fn ffi_from_boxed(o: ::lean_rs::Obj) -> ::lean_rs::Obj { o }
+            }
+        }
+    };
+
+    // `__lean_from_tag` — shared tag→variant table for the enum-inductive impls.
+    let from_tag_impl = if is_enum_inductive {
+        let arms = ctors.iter().enumerate().map(|(i, c)| {
+            let tag = i as u32;
+            let v = c.variant.as_ref().unwrap();
+            quote! { #tag => #ty::#v, }
+        });
+        quote! {
+            impl #ty {
+                #[doc(hidden)]
+                pub fn __lean_from_tag(t: u32) -> #ty {
+                    match t {
+                        #(#arms)*
+                        t => ::std::panic!("tag {t} out of range for `{}`", #ty_str),
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    quote! {
+        #from_tag_impl
+
+        impl ::lean_rs::object::typed::FromLeanInductive for #ty {
+            fn lean_type_name() -> ::std::string::String {
+                #ty_str.to_string()
+            }
+            #expected_repr
+            fn check_schema(
+                schema: &::lean_rs::object::reflect::Schema,
+                visited: &mut ::std::vec::Vec<::std::string::String>,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let __name = <Self as ::lean_rs::object::typed::FromLeanInductive>::lean_type_name();
+                if visited.iter().any(|v| v == &__name) {
+                    return Ok(()); // a recursive/mutually-recursive mirror already in flight
+                }
+                visited.push(__name.clone());
+                #check_body
+            }
+            #read_borrowed
+        }
+
+        #lean_field_impl
+        #marshal_impl
+    }
+    .into()
 }
 
 /// How a method's return crosses the boundary (after the `Result`/`Self` rewrites).
@@ -557,11 +836,9 @@ pub fn lean_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 let __ret_imports: ::std::vec::Vec<::std::string::String> = ::std::vec![];
             },
             (false, _, Some(t)) | (true, true, Some(t)) => quote! {
-                let __ret_lean =
-                    <#t as ::lean_rs::marshal::IntoLean>::LEAN_NAME.to_string();
+                let __ret_lean = <#t as ::lean_rs::marshal::IntoLean>::lean_name();
                 let __ret_imports: ::std::vec::Vec<::std::string::String> =
-                    <#t as ::lean_rs::marshal::IntoLean>::IMPORTS
-                        .iter().map(|s| s.to_string()).collect();
+                    <#t as ::lean_rs::marshal::IntoLean>::imports();
             },
             (true, true, None) => quote! {
                 let __ret_lean = "Unit".to_string();
@@ -571,10 +848,9 @@ pub fn lean_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
             (true, false, Some(t)) => quote! {
                 let __ret_lean = ::std::format!(
                     "Except String {}",
-                    ::lean_rs::marshal::paren(<#t as ::lean_rs::marshal::IntoLean>::LEAN_NAME));
+                    ::lean_rs::marshal::paren(&<#t as ::lean_rs::marshal::IntoLean>::lean_name()));
                 let __ret_imports: ::std::vec::Vec<::std::string::String> =
-                    <#t as ::lean_rs::marshal::IntoLean>::IMPORTS
-                        .iter().map(|s| s.to_string()).collect();
+                    <#t as ::lean_rs::marshal::IntoLean>::imports();
             },
             (true, false, None) => quote! {
                 let __ret_lean = "Except String Unit".to_string();
@@ -596,10 +872,9 @@ pub fn lean_export(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 let mut params: ::std::vec::Vec<::lean_rs::bindgen::Param> = ::std::vec![
                     #( ::lean_rs::bindgen::Param {
                         name: #p_names.to_string(),
-                        lean_type: <#p_types as ::lean_rs::marshal::FromLean>::LEAN_NAME.to_string(),
+                        lean_type: <#p_types as ::lean_rs::marshal::FromLean>::lean_name(),
                         borrowed: <#p_types as ::lean_rs::marshal::FromLean>::BORROWED,
-                        imports: <#p_types as ::lean_rs::marshal::FromLean>::IMPORTS
-                            .iter().map(|s| s.to_string()).collect(),
+                        imports: <#p_types as ::lean_rs::marshal::FromLean>::imports(),
                     } ),*
                 ];
                 #unit_member_param
