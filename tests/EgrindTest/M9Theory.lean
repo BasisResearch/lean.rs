@@ -56,3 +56,11 @@ theorem m9_mod_parity (n : Int) (h : n % 2 = 0) (h2 : n % 2 = 1) : False := by
 
 /-- info: 'm9_nat_sub' depends on axioms: [propext] -/
 #guard_msgs in #print axioms m9_nat_sub
+
+/-! ## `@[grind inj]` injectivity: merged applications yield argument equalities -/
+
+axiom m9f : Nat → Nat
+@[grind inj] axiom m9f_inj : Function.Injective m9f
+
+theorem m9_inj (a b : Nat) (h : m9f a = m9f b) (hne : a ≠ b) : False := by
+  egrind

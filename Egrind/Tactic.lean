@@ -156,6 +156,20 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- normalizes as in grind.
   let isOrderShaped : Expr → Bool := fun ty =>
     ty.isAppOfArity ``LE.le 4 || ty.isAppOfArity ``LT.lt 4
+  -- Congruence-shaped equalities also keep their form: `Simp.Arith` would linearize
+  -- `f a = f b` into `f a + -1 * f b = 0`, hiding the merge from congruence closure (and from
+  -- the injectivity propagator). Only equalities whose *both* sides are arithmetic-headed
+  -- (operators/literals/casts — the solver-shaped facts) are linearized.
+  let arithHead : Expr → Bool := fun e =>
+    e.isAppOf ``HAdd.hAdd || e.isAppOf ``HSub.hSub || e.isAppOf ``HMul.hMul ||
+    e.isAppOf ``HDiv.hDiv || e.isAppOf ``HMod.hMod || e.isAppOf ``HPow.hPow ||
+    e.isAppOf ``Neg.neg || e.isAppOf ``OfNat.ofNat || e.isAppOf ``Nat.cast ||
+    e.isAppOf ``Int.ofNat || e.isRawNatLit
+  let keepShape : Expr → Bool := fun ty =>
+    isOrderShaped ty ||
+    (match ty.eq? with
+     | some (_, l, r) => !(arithHead l || arithHead r)   -- neither side arithmetic: pure congruence
+     | none => false)
   if let some (ctx, procs) := p.norm? then
     let mut goal := goal
     let mut changed := false
@@ -167,7 +181,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     for fid in fvarIds do
       let r? ← goal.withContext do
         let ty ← instantiateMVars (← fid.getDecl).type
-        if isOrderShaped ty then return none
+        if keepShape ty then return none
         unless ← isProp ty do return none
         let (r, _) ← Meta.simp ty ctx procs
         if r.expr == ty then return none
@@ -182,7 +196,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           return
         | some (_, goal') => goal := goal'; changed := true
     let tgtBefore ← goal.withContext do instantiateMVars (← goal.getType)
-    unless isOrderShaped tgtBefore do
+    unless keepShape tgtBefore do
       let (res, _) ← simpTarget goal ctx procs
       match res with
       | none =>

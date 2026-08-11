@@ -638,18 +638,26 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let injPf ← match thm.proof with
         | .const n _ => mkConstWithFreshMVarLevels n
         | pf => pure pf
-      let (injMvars, _, injBody) ← forallMetaTelescope (← inferType injPf)
-      let f := injBody.appArg!   -- `Function.Injective f`
+      -- Read `f` off the *un-telescoped* statement — `Function.Injective` is reducible, so a
+      -- metatelescope would unfold it to `∀ a b, f a = f b → a = b` and `appArg!` would grab
+      -- garbage. Only plain `Injective f` statements are taken (∀-quantified ones deferred).
+      let injTy ← instantiateMVars (← inferType injPf)
+      unless injTy.isAppOfArity ``Function.Injective 3 do continue
+      let f := injTy.appArg!
       unless f.isConst || f.isApp || f.isFVar do continue
       -- Reify `f ?x` as a search pattern over the shared table.
       let fs ← try
         let ((sf, _), rstate') ← ReifyM.run (do
           pure (← Egrind.reify f, ())) st.rstate
         st := { st with rstate := rstate' }
-        pure (some sf)
+        pure (some sf.render)
       catch _ => pure none
-      let some sf := fs | continue
-      let pat := (sf.push_arg (Sexp.atom "?v0")).render
+      let some rendered := fs | continue
+      -- `f`'s reified form is an atom (`myf`) or an n-ary app (`(g c0)`); the application
+      -- `f ?x` extends it by one child either way.
+      let pat := if rendered.startsWith "(" then
+          rendered.dropRight 1 ++ " ?v0)"
+        else s!"({rendered} ?v0)"
       -- Group matches by e-class; distinct argument representatives in one class are equal.
       let mut byClass : Std.HashMap String (Array Expr) := {}
       for line in (← st.eg.search_pattern pat).splitOn "\n" do
@@ -676,12 +684,12 @@ partial def satLoop (goal : MVarId) (target : Expr)
               | none => pure none
               | some pfEq =>
                 -- `Injective f → f a = f b → a = b`; discharge the theorem's own binders.
-                if ← dischargeAll injMvars st.derived (some eqProver) then
-                  let pf ← mkAppM' (mkAppN injPf injMvars) #[pfEq]
-                  pure (some ({ lhs := a, rhs := b, eqProof := pf } : MatchInst))
-                else pure none
+                let pf ← mkAppM' injPf #[pfEq]
+                pure (some ({ lhs := a, rhs := b, eqProof := pf } : MatchInst))
             catch _ => pure none
             if let some inst := inst? then injInsts := injInsts.push inst
+  unless injInsts.isEmpty do
+    trace[Egrind] "injectivity: {injInsts.size} derived equalit(ies)"
   -- One Lean E-match round: fresh ground instances, each with a real proof.
   let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
   let insts := insts ++ injInsts
