@@ -42,8 +42,8 @@ def findOrHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext do
 /-- Close `goal`: saturate the incremental e-graph (equality or refutation, with in-loop
 conditional/forward E-matching); else split on a disjunction hypothesis and recurse into each
 branch, combining the per-branch proofs (`cases` builds the `Or.elim`). -/
-partial def egrindCore (goal : MVarId) : TacticM Unit := do
-  if ← trySaturateClose goal then return
+partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) : TacticM Unit := do
+  if ← trySaturateClose goal (caps := caps) then return
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
   if ← trySolveOrder goal then return
   if ← trySolveAC goal then return
@@ -53,7 +53,7 @@ partial def egrindCore (goal : MVarId) : TacticM Unit := do
   if let some fvarId ← findOrHyp goal then
     let subs ← goal.cases fvarId
     for s in subs do
-      egrindCore s.mvarId
+      egrindCore s.mvarId caps
     return
   goal.withContext do
     let target ← instantiateMVars (← goal.getType)
@@ -63,9 +63,25 @@ partial def egrindCore (goal : MVarId) : TacticM Unit := do
     | none =>
       throwError "egrind: could not close goal (not an equality, no hypothesis contradiction, no split)\n  goal: {target}"
 
-/-- The `egrind` tactic. -/
-elab "egrind" : tactic => do
-  egrindCore (← getMainGoal)
+/-- egg runaway-cap options for `egrind` (M4): `(iters := n)`, `(nodes := n)`, `(timeout := s)`,
+in any order. Each caps a dimension of egg's saturation `Runner`; omitting one keeps egg's default.
+Tighter caps only ever prove *fewer* goals (sound). -/
+declare_syntax_cat egrindOpt
+syntax "(" &"iters"   " := " num ")" : egrindOpt
+syntax "(" &"nodes"   " := " num ")" : egrindOpt
+syntax "(" &"timeout" " := " num ")" : egrindOpt
+
+/-- The `egrind` tactic, with optional egg runaway caps: `egrind (iters := 100) (timeout := 5)`. -/
+elab "egrind" opts:egrindOpt* : tactic => do
+  let mut caps : EggCaps := {}
+  for o in opts do
+    let v : Int64 := Int64.ofNat (TSyntax.getNat ⟨o.raw[3]⟩)
+    match o.raw[1].getAtomVal with
+    | "iters"   => caps := { caps with iters := v }
+    | "nodes"   => caps := { caps with nodes := v }
+    | "timeout" => caps := { caps with seconds := v }
+    | _         => pure ()
+  egrindCore (← getMainGoal) caps
   replaceMainGoal []
 
 initialize registerTraceClass `Egrind

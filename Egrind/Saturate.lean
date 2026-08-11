@@ -147,6 +147,15 @@ def ematchRound (thms : List Name) (known : Array Expr) (derived : Array (Expr �
     out := out ++ (← ematchForward thm derived)
   return out
 
+/-- egg runaway caps, surfaced as `egrind` tactic options (M4). Each dimension overrides egg's
+`Runner` default only when **positive**; `0` keeps egg's default. Tighter caps are always sound
+(egg saturates less → egrind proves fewer goals, never a wrong one). -/
+structure EggCaps where
+  iters   : Int64 := 0
+  nodes   : Int64 := 0
+  seconds : Int64 := 0
+  deriving Inhabited, Repr
+
 /-- Everything the loop threads between rounds. -/
 structure Loop where
   eg        : EGraph
@@ -222,8 +231,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
     (goalEq? : Option (Expr × Expr × Sexp × Sexp))
     (goalProp? : Option (Expr × Sexp)) (sTrue : Sexp)
     (neqs : Array (Expr × Expr × Expr × Sexp × Sexp))
-    (maxRounds : Nat) (st : Loop) (round : Nat) : MetaM Bool := do
-  st.eg.saturate
+    (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat) : MetaM Bool := do
+  st.eg.saturate_with caps.iters caps.nodes caps.seconds
   if let some (lhs, rhs, sl, sr) := goalEq? then
     if let some pf ← closeEquality lhs rhs sl sr target st then
       goal.assign pf; return true
@@ -252,12 +261,13 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if let some fact := inst.fact? then st := { st with derived := st.derived.push fact }
   unless newAny do return false
   let stNext ← st.refreshRules
-  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds stNext (round + 1)
+  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps stNext (round + 1)
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
-def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) : MetaM Bool := goal.withContext do
+def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {}) :
+    MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
   let eg ← EGraph.new
@@ -291,6 +301,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) : MetaM Bool := goal
     eg, rstate, hypProofs, known := collectSubterms searchSpace,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0 }
   let st ← st.refreshRules
-  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds st 0
+  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps st 0
 
 end Egrind

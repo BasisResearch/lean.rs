@@ -284,18 +284,39 @@ impl EGraph {
     /// default iteration/node/time caps — the M4 runaway guards) on the current e-graph, in place.
     #[lean_io]
     pub fn saturate(&self) {
+        self.saturate_with(0, 0, 0);
+    }
+
+    /// As `saturate`, but with explicit egg runaway caps surfaced as `egrind` tactic options
+    /// (M4). Each of `iters` (iteration limit), `nodes` (e-node limit), `seconds` (wall-clock
+    /// limit) overrides egg's `Runner` default when **positive**; a non-positive value keeps
+    /// egg's default for that dimension. Tighter caps are always sound — egg saturates less, so
+    /// egrind proves fewer goals, never a wrong one.
+    #[lean_io]
+    pub fn saturate_with(&self, iters: i64, nodes: i64, seconds: i64) {
         let mut inner = self.inner.borrow_mut();
         let EGraphInner { egraph, rules, facts } = &mut *inner;
         let taken = std::mem::replace(egraph, EGraphInner::fresh_egraph());
-        // M4 elab-time panic-safety: `Runner::run` already bounds work by egg's default
-        // iteration/node/time caps (the runaway guard), but egg internals could still `panic!` on
-        // pathological input. Catch it at this FFI boundary so a panic *degrades* to the fresh
-        // (empty) e-graph left by the `replace` above — `are_equal` then returns `false` and the
-        // tactic fails cleanly — instead of unwinding across the C ABI into the Lean elaborator and
-        // aborting compilation. (`AssertUnwindSafe`: on panic the borrow is dropped and the handle's
-        // only observable state is the empty e-graph, so there is no broken invariant to witness.)
+        // M4 elab-time panic-safety: `Runner::run` bounds work by the iteration/node/time caps
+        // (egg's defaults, or the overrides below — the runaway guard), but egg internals could
+        // still `panic!` on pathological input. Catch it at this FFI boundary so a panic *degrades*
+        // to the fresh (empty) e-graph left by the `replace` above — `are_equal` then returns
+        // `false` and the tactic fails cleanly — instead of unwinding across the C ABI into the
+        // Lean elaborator and aborting compilation. (`AssertUnwindSafe`: on panic the borrow is
+        // dropped and the handle's only observable state is the empty e-graph, so there is no
+        // broken invariant to witness.)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Runner::default().with_egraph(taken).run(rules.iter().chain(facts.iter())).egraph
+            let mut runner = Runner::default().with_egraph(taken);
+            if iters > 0 {
+                runner = runner.with_iter_limit(iters as usize);
+            }
+            if nodes > 0 {
+                runner = runner.with_node_limit(nodes as usize);
+            }
+            if seconds > 0 {
+                runner = runner.with_time_limit(std::time::Duration::from_secs(seconds as u64));
+            }
+            runner.run(rules.iter().chain(facts.iter())).egraph
         }));
         if let Ok(eg) = result {
             *egraph = eg;
