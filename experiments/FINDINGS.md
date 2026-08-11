@@ -409,6 +409,45 @@ driver-fed pattern Order used, now leaning on the bidirectional exchange. AC is 
 trio (linarith/cutsat/comm-ring) is larger (cutsat wraps CommRing) but the M0 audit already bounded
 its closure; same shim, same pattern.
 
+**AC solver (M3-C), landed.** grind's **vendored, unchanged** Knuth–Bendix completion core now runs
+on the shim and closes AC goals over `Int`/`Nat`/any type with the right `Std.Associative`/
+`Commutative`/… instances: commutativity (`a+b = b+a`), associativity + reordering
+(`a+(b+(c+d)) = d+(c+(b+a))`), rewriting-modulo-AC from an equality hypothesis
+(`a+b = c ⊢ d+(b+a) = d+c`), disequality refutation, and an associative-**only** (non-commutative)
+operator — all `#print axioms`-clean (`[propext, Classical.choice, Quot.sound]`, no egg oracle), and
+integrated into the `egrind` tactic. Satisfiable/underivable goals fail cleanly. The prediction held:
+**no design fork; the shim scaled to a second, structurally different solver almost unchanged.**
+Findings from building it:
+- **The vendoring shrank, because grind's *pure* modules are directly importable.** The audit
+  assumed all 13 AC files get vendored. In fact the monad-free ones — `AC/Seq` (the `Seq`
+  operations + `Ord`/`Append`), `AC/VarRename`, `AC/ToExpr`, plus `VarRename`/`CheckResult` — are
+  `import`ed straight from the loaded grind; only the seven `GoalM`-bound files (`Types`, `Util`,
+  `Internalize`, `Inv`, `Eq`, `Proof`) were vendored+retargeted. `DenoteExpr`/`PP` were dropped
+  entirely: their only reach is `trace[…]`/diagnostics, and every trace line is stripped anyway.
+- **The one hard clash is *public* names, not private ones.** `import Lean` pulls all of grind into
+  egrind's environment. grind's `private` defs are stored under mangled `_private.*` names
+  (`env.contains` is `false` for them), so egrind freely re-defines `private _root_.Lean.Grind.AC.Seq.findSimpA?`
+  etc. But a *public* def like `Lean.Grind.AC.Seq.denoteExpr` **does** clash — hence dropping
+  `DenoteExpr`. (One collision within the vendor set too: `Inv.checkDiseqs` vs `Eq.checkDiseqs` —
+  the latter renamed, since non-module `private` doesn't shadow an imported public sibling.)
+- **The AC↔core equality exchange is the shim's `mkEqProof`/`mkDiseqProof`.** Unlike Order (whose
+  constraints carry their own proofs), AC's `.core` proof step *defers* — it asks core for a proof
+  of the fed (dis)equality at reconstruction time (grind answers from its congruence e-graph). The
+  shim answers from **driver-registered provenance**: the driver registers each hypothesis/negated-goal
+  proof before feeding `processNewEq`/`processNewDiseq`, and `mkEqProof` returns it. Same soundness
+  shape as Order; this is precisely the egg↔solver exchange, in the direction AC needs.
+- **Atomic sides need a two-pass internalize.** `processNewEq a b` (via `withExprs`) skips a fact
+  whose sides aren't yet AC-internalized. An atomic side like `c` in `a+b = c` becomes an AC
+  *variable* only because it also appears as an operand of `+` elsewhere — so the driver
+  internalizes **all** sides of all facts first, then feeds. (True atomic terms that never appear as
+  an operand still need grind's core `markTerm` linking, which the shim stubs — the next AC step,
+  alongside feeding egg's congruence merges into AC.)
+- **The shim grew by one config slice + four stubs, nothing structural.** AC reads three
+  `Config` flags and touches `getGeneration`/`internalize`/`preprocessLight`/`isDebugEnabled`
+  (sound stubs, only the neutral-element path uses them) and `SolverExtension.markTerm` (no-op). The
+  `Goal` carries both solvers' states side by side via the existing `sstates`/`SolverExtension`
+  mechanism — a fresh AC `State` seeded per run alongside Order's, no leak.
+
 ## Status (this session)
 
 Implemented and tested, all `#print axioms`-clean (no egg oracle):
@@ -426,6 +465,13 @@ Implemented and tested, all `#print axioms`-clean (no egg oracle):
   the design doc feared): the Order algorithm touches a ~15-symbol slice of `GoalM`/`Goal`, and
   grind's 2092-line `Types.lean` closure is pulled only by the *structure detection* the driver
   bypasses. Satisfiable goals fail cleanly (soundness tests).
+- **M3-C (AC solver)** — grind's **vendored, unchanged** associative-commutative Knuth–Bendix
+  completion core runs on the same shim (`Egrind/Grind/AC/*`), closing commutativity/associativity/
+  reordering goals, rewriting-modulo-AC from equality hypotheses, and disequality refutations, plus
+  an associative-only operator; axiom-clean and integrated into `egrind`. Only the seven
+  `GoalM`-bound AC files were vendored — the pure `Seq`/`VarRename`/`ToExpr`/`CheckResult` modules
+  are imported straight from the loaded grind. The shim gained one `Config` slice, four sound stubs,
+  and `mkEqProof`/`mkDiseqProof` (the AC↔core proof exchange, from driver-registered provenance).
 
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
 needed** at any milestone — including M3, the one that surfaced a design *fork*. The fork (grind's
@@ -440,6 +486,7 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
-subset; the M3 egg↔solver **equality exchange** + offset/ring support + grind's structure
-detection, then the other four solvers (AC, arith trio) on the same shim; performance (the batched
+subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
+linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
+then the **arith trio** (linarith/cutsat/comm-ring) on the same shim; performance (the batched
 handle is in place — now measure), elab-time panic-safety, and a grind test-suite port (M4).

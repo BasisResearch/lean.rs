@@ -57,6 +57,12 @@ structure Goal where
   /-- Per-solver state, indexed by `SolverExtension.id`. Lives in the goal, so each `GoalM.run`
   starts fresh — no process-global leak between goals. -/
   sstates        : Array SolverExtensionState := #[]
+  /-- Equality proofs the driver registered for the terms it hands to a solver: `(a, b, h : a = b)`.
+  A solver's proof core asks for these back via `mkEqProof`; this is the egg/hypothesis provenance
+  the shim substitutes for grind's congruence-proof engine (the AC equality exchange). -/
+  eqProofReg     : Array (Expr × Expr × Expr) := #[]
+  /-- Disequality proofs the driver registered: `(a, b, h : a ≠ b)`. Read back by `mkDiseqProof`. -/
+  diseqProofReg  : Array (Expr × Expr × Expr) := #[]
   deriving Inhabited
 
 /-- grind's `GoalM` is `StateRefT Goal GrindM`; the shim collapses `GrindM` to `MetaM` (the solver
@@ -117,6 +123,12 @@ opaque SolverExtension.getStateCore (ext : SolverExtension σ) (goal : Goal) : I
 def SolverExtension.getState (ext : SolverExtension σ) : GoalM σ := do
   ext.getStateCore (← get)
 
+/-- In grind, `markTerm` links a term into core's e-graph so cross-solver equalities/disequalities
+propagate to this solver automatically. The egrind driver feeds those facts explicitly instead, so
+the shim's `markTerm` is a sound no-op. -/
+def SolverExtension.markTerm (_ext : SolverExtension σ) (_e : Expr) : GoalM Unit :=
+  return ()
+
 /-- Run a `GoalM` computation from a fresh goal state (with every registered solver's initial
 state seeded), returning the result and the final goal (whose `falseProof?`/`pushed*` the driver
 reads). Each run is independent — no state leaks between goals. -/
@@ -170,4 +182,104 @@ offset-aware lemmas; irrelevant for a pure preorder, but referenced by the vendo
 def getIntExpr : GoalM Expr :=
   return mkConst ``Int
 
+/-! ## AC-solver interface additions
+
+The vendored AC solver (`Egrind.Grind.AC`) reaches a few more corners of grind's `GoalM` than the
+Order solver did. This section supplies that slice over the shim:
+
+- a `Config` slice with the three flags AC reads (`ac`/`ring`/`acSteps`);
+- `getGeneration`/`internalize`/`preprocessLight`/`isDebugEnabled` — core hooks AC touches while
+  internalizing operators (only the neutral-element path uses them; sound stubs suffice, since the
+  egrind driver internalizes and feeds facts itself);
+- `mkEqProof`/`mkDiseqProof` — the payoff: AC's proof core (`AC/Proof.lean`) closes a `.core` step by
+  asking core for a proof of the fed (dis)equality. grind answers from its congruence e-graph; the
+  shim answers from the **driver-registered provenance** (`eqProofReg`/`diseqProofReg`) — the
+  hypothesis or egg-reconstructed proof — so the closing term is kernel-checked with no egg oracle;
+- `mkLetOfMap` — a tiny grind proof helper (`ProofUtil.lean`), vendored here to avoid pulling
+  grind's `Types` module transitively. -/
+
+/-- The slice of grind's `Grind.Config` the AC solver reads. -/
+structure Config where
+  /-- Is the AC solver enabled? (Always yes in egrind's AC driver.) -/
+  ac      : Bool := true
+  /-- Is the ring solver enabled? egrind does not wire CommRing into the AC slice, so this stays
+  `false`; it gates only AC's "is this op already owned by an arith module?" filter. -/
+  ring    : Bool := false
+  /-- Completion-step budget (grind's `acSteps`). Large enough that the tests never hit it. -/
+  acSteps : Nat := 100000
+
+def getConfig : GoalM Config :=
+  return {}
+
+/-- Core term generation. AC only reads it to stamp the neutral element; `0` is sound. -/
+def getGeneration (_e : Expr) : GoalM Nat :=
+  return 0
+
+/-- Core internalization (grind's `internalize (e) (generation)`). AC calls this on a discovered
+neutral element to register it with core; the egrind driver internalizes the terms it cares about
+itself, so a no-op is sound. -/
+def internalize (_e : Expr) (_generation : Nat) : GoalM Unit :=
+  return ()
+
+/-- grind's light preprocessing of a term before internalizing. AC applies it to the neutral
+element; identity is sound for the spike (the neutral is already a normal form in our tests). -/
+def preprocessLight (e : Expr) : GoalM Expr :=
+  return e
+
+/-- Debug-invariant checks are off in egrind. -/
+def isDebugEnabled : GoalM Bool :=
+  return false
+
+/-- Register the proof of an equality `a = b` the driver is about to feed a solver. -/
+def registerEqProof (a b h : Expr) : GoalM Unit :=
+  modify fun g => { g with eqProofReg := g.eqProofReg.push (a, b, h) }
+
+/-- Register the proof of a disequality `a ≠ b` (`h : a ≠ b`) the driver is about to feed a solver. -/
+def registerDiseqProof (a b h : Expr) : GoalM Unit :=
+  modify fun g => { g with diseqProofReg := g.diseqProofReg.push (a, b, h) }
+
+/-- A proof of `a = b`, from the driver-registered provenance (see `registerEqProof`). This is what
+grind's congruence-proof engine would return; the shim returns the hypothesis/egg proof instead. -/
+def mkEqProof (a b : Expr) : GoalM Expr := do
+  for (x, y, h) in (← get).eqProofReg do
+    if x == a && y == b then return h
+    if x == b && y == a then return (← mkEqSymm h)
+  throwError "egrind AC shim: no registered equality proof for{indentExpr a}\nand{indentExpr b}"
+
+/-- A proof of `a ≠ b`, from the driver-registered provenance (see `registerDiseqProof`). -/
+def mkDiseqProof (a b : Expr) : GoalM Expr := do
+  for (x, y, h) in (← get).diseqProofReg do
+    if x == a && y == b then return h
+    if x == b && y == a then return (← mkAppM ``Ne.symm #[h])
+  throwError "egrind AC shim: no registered disequality proof for{indentExpr a}\nand{indentExpr b}"
+
+/-- Vendored verbatim from grind's `ProofUtil.lean` (`mkLetOfMap`): wraps `e` in `let`-bindings for
+each `(key, fvar)` in `m`, abstracting the fvars. Used by AC's proof-context builder. -/
+def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Expr)
+    (varPrefix : Name) (varType : Expr) (toExpr : α → Expr) : Expr := Id.run do
+  if m.isEmpty then
+    return e
+  else
+    let as := m.toArray
+    let mut e := e.abstract <| as.map (·.2)
+    let mut i := as.size
+    for (p, _) in as.reverse do
+      e := mkLet (varPrefix.appendIndexAfter i) varType (toExpr p) e
+      i := i - 1
+    return e
+
 end Egrind.Grind
+
+/-! ## CommRing stubs
+
+AC's operator filter (`isArithOpInOtherModules`) asks whether the operand type is already a
+`CommRing`/`CommSemiring` owned by grind's ring modules — but only when `Config.ring` is set, which
+egrind's AC slice leaves `false`, so these are never reached at runtime. They exist only so the
+vendored filter typechecks without pulling grind's CommRing closure. -/
+namespace Egrind.Grind.Arith.CommRing
+open Lean Meta Egrind.Grind
+
+def getCommRingId? (_ : Expr) : GoalM (Option Nat) := return none
+def getCommSemiringId? (_ : Expr) : GoalM (Option Nat) := return none
+
+end Egrind.Grind.Arith.CommRing

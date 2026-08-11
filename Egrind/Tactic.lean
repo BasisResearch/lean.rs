@@ -44,8 +44,9 @@ conditional/forward E-matching); else split on a disjunction hypothesis and recu
 branch, combining the per-branch proofs (`cases` builds the `Or.elim`). -/
 partial def egrindCore (goal : MVarId) : TacticM Unit := do
   if ← trySaturateClose goal then return
-  -- M3: grind's vendored theory solvers on the egg-backed shim (Order, so far).
+  -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC).
   if ← trySolveOrder goal then return
+  if ← trySolveAC goal then return
   if let some fvarId ← findOrHyp goal then
     let subs ← goal.cases fvarId
     for s in subs do

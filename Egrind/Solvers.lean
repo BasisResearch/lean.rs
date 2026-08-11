@@ -1,4 +1,6 @@
 import Egrind.Grind.Order.Assert
+import Egrind.Grind.AC.Eq
+import Egrind.Grind.AC.Internalize
 import Egrind.Reify
 import Egrind.Reconstruct
 import EGraph
@@ -254,5 +256,113 @@ elab "egrind_order" : tactic => do
   let goal ← Elab.Tactic.getMainGoal
   unless ← trySolveOrder goal do
     throwError "egrind_order: the Order solver derived no contradiction"
+
+/-!
+## M3 AC driver — grind's vendored AC (associative-commutative) solver on the shim
+
+The AC slice (`Egrind.Grind.AC.*`) runs grind's **vendored, unchanged** Knuth–Bendix completion
+core against the shim. The driver mirrors the Order one, adapted to AC's driver-fed API:
+
+- **internalize** each side of the equalities/disequalities it feeds, so AC recognizes the operator
+  (`getOpId?` synthesizes the `Std.Associative`/`Commutative`/… instances) and reifies terms into
+  `AC.Seq`;
+- **register the proof** of each fed (dis)equality in the shim, then feed it via
+  `processNewEq`/`processNewDiseq`. When AC's proof core later closes on a `.core` step it asks the
+  shim for that proof back (`mkEqProof`/`mkDiseqProof`) — the hypothesis or negated-goal term — so
+  the closing `False`/equality proof is built from `Init.Grind.AC` lemmas with **no egg oracle**;
+- **`check`** runs completion to fixpoint: it orients equations into a basis by superposition,
+  simplifies disequalities against it, and calls `closeGoal` when a disequality's two sides
+  normalize to the same `AC.Seq` (or propagates a derived equality).
+
+**Scope (spike).** Goals whose relevant (dis)equalities have both sides built from a single AC
+operator — commutativity, associativity, and rewriting-modulo-AC from equality hypotheses. Feeding
+atomic-sided equations (where one side is an operand, not an operator application) needs grind's
+core `markTerm` linking, which the shim stubs; that is the next step, alongside the egg↔AC exchange.
+-/
+
+/-- One AC equality/disequality fed to the solver: the two sides and a proof (`h : a = b` for the
+equality collector, `h : a ≠ b` for the disequality collector). -/
+structure ACHyp where
+  a : Expr
+  b : Expr
+  h : Expr
+
+/-- Recognize a disequality hypothesis type `a ≠ b` (either `Ne a b` or `¬ (a = b)`). -/
+def parseDiseq? (ty : Expr) : Option (Expr × Expr) :=
+  match ty.getAppFnArgs with
+  | (``Ne, #[_, a, b]) => some (a, b)
+  | (``Not, #[p]) => match p.eq? with
+    | some (_, a, b) => some (a, b)
+    | none => none
+  | _ => none
+
+/-- Collect the equality (`a = b`) and disequality (`a ≠ b`) hypotheses from the local context, each
+with its proof term — the facts the AC solver consumes. -/
+def collectACHyps : MetaM (Array ACHyp × Array ACHyp) := do
+  let mut eqs : Array ACHyp := #[]
+  let mut diseqs : Array ACHyp := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if let some (_, a, b) := ty.eq? then
+      eqs := eqs.push { a, b, h := ldecl.toExpr }
+    else if let some (a, b) := parseDiseq? ty then
+      diseqs := diseqs.push { a, b, h := ldecl.toExpr }
+  return (eqs, diseqs)
+
+open Egrind.Grind.AC (internalize processNewEq processNewDiseq check)
+open Egrind.Grind (registerEqProof registerDiseqProof)
+
+/-- Run grind's vendored AC completion in `GoalM`: internalize + feed every equality and
+disequality (registering each proof), then run `check` to fixpoint. Returns the solver's `False`
+proof if a disequality collapsed (the goal is closed by refutation). -/
+def runACSolver (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+  -- Pass 1: internalize every side of every fact first, so each AC operator is detected and every
+  -- operand — including an atomic side like `c` in `a + b = c`, which becomes an AC variable only
+  -- because it also appears as an operand of `+` in another fact — is a known variable before any
+  -- equation is fed (`processNewEq`/`withExprs` skips a fact whose sides aren't yet internalized).
+  for p in eqs ++ diseqs do
+    internalize p.a none; internalize p.b none
+  -- Pass 2: register each proof, then feed the fact to completion.
+  for e in eqs do
+    registerEqProof e.a e.b e.h
+    processNewEq e.a e.b
+  for d in diseqs do
+    registerDiseqProof d.a d.b d.h
+    processNewDiseq d.a d.b
+  discard <| check
+  return (← get).falseProof?
+
+/-- Try to close `goal` with grind's vendored AC solver on the shim.
+- An **equality** goal `a = b` (of an AC type) is proved by refuting `¬(a = b)`: feed it as an extra
+  disequality, let completion collapse it, and close via `Classical.byContradiction`.
+- Otherwise (goal is `False`, or unrelated) refute directly from the context's (dis)equalities. -/
+def trySolveAC (goal : MVarId) : MetaM Bool := goal.withContext do
+  let (eqs, diseqs) ← collectACHyps
+  let target ← instantiateMVars (← goal.getType)
+  if let some (_, a, b) := target.eq? then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let diseqs' := diseqs.push { a, b, h := hfv }
+      let (fp?, _) ← (runACSolver eqs diseqs').run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)   -- `: ¬(a = b) → False`
+      | none    => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  let (fp?, _) ← (runACSolver eqs diseqs).run
+  let some falseProof := fp? | return false
+  if ← isDefEq target (mkConst ``False) then
+    goal.assign (← mkExpectedTypeHint falseProof target)
+  else
+    goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
+  return true
+
+/-- Spike tactic: close a goal with grind's vendored AC theory solver on the egg-backed shim. -/
+elab "egrind_ac" : tactic => do
+  let goal ← Elab.Tactic.getMainGoal
+  unless ← trySolveAC goal do
+    throwError "egrind_ac: the AC solver derived no contradiction"
 
 end Egrind
