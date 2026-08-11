@@ -1149,3 +1149,17 @@ canonicalizer delta-reduces `NatCast.natCast (instNatCast …) n` through the in
 egrind's simp pass stops at non-reducible instance defs — the Quotient/Setoid corpus class,
 e.g. grind_10160, blocks on this), and `Grind.MatchCond` overlap discharge (port from
 `MatchCond.lean`). Both queued per the phase-3 plan.
+
+### M10 complete (mechanisms) + M11 bridging
+
+All four named M10 sub-items are in: budgets, partial instances, MatchCond overlap discharge
+(`noConfusion`/decide clashes on known-value equations), and backward matching through the
+negated-goal hypotheses. M11's bridging landed with a significant unlock: **class-`Prop`
+binders (`[LawfulBEq α]`) are now allowed in egg rules** — they never occur in an equation's
+sides, and reconstruction synthesizes them at replay — which admits the very large family of
+class-conditioned `@[grind =]` equations the reifier previously rejected wholesale. `beq`
+bridging plus **`Eq`-node downward propagation** (equality props proven `= True` in-graph
+become ground merges) close the `==`-to-`=` chains. Corpus v17–v19 hold at **73 strict** with
+zero regressions; the remaining sequence-library files are TIMEOUT-bound, so their conversion
+is the M15 cost work (the class-binder unlock widens the gathered rule set, which sharpens
+that trade-off).
