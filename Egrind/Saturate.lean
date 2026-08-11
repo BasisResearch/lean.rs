@@ -714,6 +714,28 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if let (some A, some B) := (A?, B?) then
       if (← try isProp A catch _ => pure false) then
         andCands := andCands.push (mkApp2 (mkConst ``And) A B)
+  -- Equality *props* proven `= True` in-graph (e.g. `beq_iff_eq` rewriting `(as == bs) = true`
+  -- to `as = bs` inside the `True` class) become ground merges: search `Eq`-e-nodes, rebuild
+  -- the prop, and let the fact?-equality handler assert `l ⇝ r`.
+  for line in (← st.eg.search_pattern "(Eq ?v0 ?v1 ?v2)").splitOn "\n" do
+    if line.isEmpty then continue
+    let mut a? : Option Expr := none
+    let mut b? : Option Expr := none
+    for f in line.splitOn "\t" do
+      if f.startsWith "#" then continue
+      let toks := f.splitOn " "
+      let v :: rest := toks | continue
+      let e? := parseClassRepr? st.rstate (" ".intercalate rest)
+      if v == "?v1" then a? := e? else if v == "?v2" then b? := e?
+    if let (some a, some b) := (a?, b?) then
+      let prop? ← try pure (some (← mkEq a b)) catch _ => pure none
+      if let some prop := prop? then
+        if !st.seen.contains prop then
+          if let some pfEq ← eqProver prop (mkConst ``True) then
+            let pf ← try pure (some (← mkAppM ``of_eq_true #[pfEq])) catch _ => pure none
+            if let some pf := pf then
+              propInsts := propInsts.push
+                { lhs := prop, rhs := mkConst ``True, eqProof := pfEq, fact? := some (prop, pf) }
   for sub in andCands do
     if sub.isAppOfArity ``And 2 && !st.seen.contains sub then
       if let some pfEq ← eqProver sub (mkConst ``True) then

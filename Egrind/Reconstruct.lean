@@ -124,6 +124,14 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
   unless (← unifyPattern matchSide site) do
     throwError "egrind reconstruct: rule `{rule}` {if fwd then "LHS" else "RHS"} \
       {indentExpr matchSide}\ndoes not match the site{indentExpr site}"
+  -- Class binders the site match left unassigned (`[LawfulBEq α]` never occurs in the
+  -- equation's sides) are synthesized here.
+  for mv in mvars do
+    unless ← mv.mvarId!.isAssigned do
+      let mty ← instantiateMVars (← inferType mv)
+      if (← isClass? mty).isSome then
+        if let .some inst ← trySynthInstance mty then
+          mv.mvarId!.assign inst
   let nextSite ← instantiateMVars otherSide
   let siteEq ← instantiateMVars siteProof  -- : site = nextSite
   let next ← replaceAtPath cur path nextSite

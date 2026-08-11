@@ -32,9 +32,12 @@ equation or does not reify. -/
 def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
     MetaM (Option (String × String × String) × ReifyState) := do
   forallTelescope ty fun xs body => do
-    -- Reject side conditions: any bound variable of `Prop` type is a hypothesis (M2 territory).
+    -- Reject side conditions: any bound variable of `Prop` type is a hypothesis (M2
+    -- territory) — *except* class binders (`[LawfulBEq α]`): they never occur in the
+    -- equation's sides, and reconstruction synthesizes them (`applyStep`).
     for x in xs do
-      if ← Meta.isProp (← inferType x) then return (none, rstate)
+      let xty ← inferType x
+      if (← Meta.isProp xty) && (← Meta.isClass? xty).isNone then return (none, rstate)
     -- `Iff` conclusions reify like equations (reconstruction converts via `propext`) — this
     -- opens the very large `↔`-stated simp/grind lemma space to the egg path (M9).
     let (lhs, rhs) ← match body.eq? with
@@ -80,7 +83,10 @@ def builtinLemmas : List Name :=
    -- `Bool`→`Prop` decomposition equations: `(a && b) = true` collapses to a conjunction the
    -- downward `∧`-propagation then takes apart; `(!b) = true/false` flips the literal.
    ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true', ``Bool.not_eq_false',
-   ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff]
+   ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff,
+   -- `BEq`/`LawfulBEq` bridging (M11): boolean equality tests collapse to propositional
+   -- equality (Iff rules, via the propext path).
+   ``beq_iff_eq, ``beq_eq_false_iff_ne]
 
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
 declaration shares an application head with the goal. Returns their declaration names, to be
