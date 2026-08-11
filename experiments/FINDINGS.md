@@ -708,6 +708,19 @@ with kernel-checked egg-oracle-free proofs) is complete.**
   reverse egg↔solver equality-exchange and split-branch-theory gaps, the honest remaining coverage
   frontier (well-scoped engineering, not a design risk).
 
+- **Vendoring drift check (top-risk mitigation).** `scripts/vendor_manifest.sha256` records the
+  sha256 of every *upstream* grind source (`$(lean --print-prefix)/src/lean/Lean/Meta/Tactic/Grind`,
+  64 files) that `Egrind/Grind/**` was vendored from, pinned at v4.29.1;
+  `scripts/check_vendor_drift.sh` re-hashes and fails on any change (with `--update` to re-pin after
+  a deliberate re-vendor + re-audit), wired as a CI step. `tests/EgrindTest/M4Drift.lean` is the
+  portable in-suite complement (`#guard` on the toolchain version). **Also fixed the CI enforcement
+  gap:** `EgrindTests` was not a `@[default_target]`, so plain `lake build` (what CI ran) never
+  compiled the suite — the `#guard_msgs` axiom/error/diagnostic gates were dead. Made it a default
+  target, so CI now builds all 253 jobs and the gates actually enforce.
+
 **All of M0–M4 in EGRIND_PLAN.md are now implemented**, with no fundamental design change at any
 point: the shim + vendoring approach carried all five grind theory solvers onto egg's core, every
 closure is a kernel-checked egg-oracle-free proof, and M4's performance/safety/parity bar is met.
+The one honest remaining frontier is *coverage*, not design — the two ported grind goals egrind
+does not yet close (reverse egg↔solver equality exchange feeding congruence; theory closure inside
+split branches), tracked in `tests/EgrindTest/M4Parity.lean`.

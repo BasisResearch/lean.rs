@@ -81,8 +81,11 @@ lean_lib Egrind where
   precompileModules := true
   extraDepTargets := #[``genBindings]
 
-/-- Downstream consumer of egrind, in-repo: the M0 acceptance goals (`tests/Egrind*.lean`)
-compiled under plain `lake build`, exercising `by egrind` through the loaded FFI. -/
+/-- Downstream consumer of egrind, in-repo: the acceptance + M1–M4 goals (`tests/EgrindTest/*`)
+compiled under plain `lake build`, exercising `by egrind` through the loaded FFI. A
+`@[default_target]` so plain `lake build` (and thus CI) compiles the suite — this is what actually
+*enforces* the `#guard_msgs` axiom-cleanliness gates and error/diagnostic assertions. -/
+@[default_target]
 lean_lib EgrindTests where
   srcDir := "tests"
   globs := #[.submodules `EgrindTest]

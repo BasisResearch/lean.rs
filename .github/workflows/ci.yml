@@ -29,10 +29,18 @@ jobs:
           workspaces: rust
 
       # Build the Lake project: compiles the Rust staticlib + C shim, links the
-      # `lean_rs` exe, and produces `.lake/build/lib/lean/LeanRs.olean` (which
-      # the kernel test imports).
+      # `lean_rs` exe, produces `.lake/build/lib/lean/LeanRs.olean` (which the
+      # kernel test imports), and compiles the EgrindTests suite (a default target),
+      # which runs the `by egrind` acceptance goals and enforces the M4 #guard_msgs
+      # axiom-cleanliness / error / diagnostic gates.
       - name: Build (Lake)
         run: lake build
+
+      # M4 vendoring drift check (top-risk mitigation): the theory solvers under
+      # Egrind/Grind/** are transformed copies of grind's private source, pinned to
+      # the toolchain. Fail loudly if upstream grind source has changed under the pin.
+      - name: Vendor drift check
+        run: ./scripts/check_vendor_drift.sh
 
       # Rust unit + kernel-embedding tests, against a live Lean runtime. The
       # kernel test exercises the marshalling, eval, add_axiom (the double-free
