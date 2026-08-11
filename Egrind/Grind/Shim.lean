@@ -207,9 +207,21 @@ structure Config where
   ring    : Bool := false
   /-- Completion-step budget (grind's `acSteps`). Large enough that the tests never hit it. -/
   acSteps : Nat := 100000
+  /-- Buchberger-step budget (grind's `ringSteps`). Large enough that the tests never hit it. -/
+  ringSteps : Nat := 100000
 
 def getConfig : GoalM Config :=
   return {}
+
+/-- No-op stand-in for grind's `reportIssue!`/`reportDbgIssue!` (which log a non-fatal diagnostic
+gated on `Config.verbose`). egrind does not surface those diagnostics, so the message is discarded.
+Higher `priority` so these win the parse over grind's identically-named macros (also in scope via
+`import Lean`) — otherwise the two produce an ambiguous `choice` do-element in the vendored code. -/
+macro (priority := high) "reportIssue!" _s:(interpolatedStr(term) <|> term) : doElem =>
+  `(doElem| pure ())
+
+macro (priority := high) "reportDbgIssue!" _s:(interpolatedStr(term) <|> term) : doElem =>
+  `(doElem| pure ())
 
 /-- Core term generation. AC only reads it to stamp the neutral element; `0` is sound. -/
 def getGeneration (_e : Expr) : GoalM Nat :=

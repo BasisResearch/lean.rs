@@ -473,6 +473,25 @@ Implemented and tested, all `#print axioms`-clean (no egg oracle):
   are imported straight from the loaded grind. The shim gained one `Config` slice, four sound stubs,
   and `mkEqProof`/`mkDiseqProof` (the AC↔core proof exchange, from driver-registered provenance).
 
+- **M3-D (CommRing solver) — foundation vendored, core in progress.** The commutative-ring
+  Buchberger engine (grind's largest solver, ~3.4K lines) is underway on the same shim. Vendored and
+  **building**: the data model (`Types`), the 4-monad hierarchy (`MonadCanon`/`MonadRing`/
+  `MonadSemiring` + `RingM`/`SemiringM`/`NonCommRingM`/`NonCommSemiringM`), operator construction
+  (`Functions`), denotation (`DenoteExpr`), and invariants (`Inv`). Shim additions: `Config.ringSteps`,
+  a no-op `reportIssue!`/`reportDbgIssue!` macro (at higher `priority` so it wins the parse over
+  grind's identically-named macros, also in scope via `import Lean`). The core (`Reify`/`SafePoly`/
+  `EqCnstr`/`Proof`/`Internalize`) + the Groebner driver remain. Two findings already surfaced, both
+  confirming the design holds (no fork) but raising the *vendoring-hygiene* cost:
+  - **`MonadCanon` is grind's own `GoalM`-decoupling seam** — its docstring says the `MetaM` instance
+    "is just the identity function", which is exactly what the shim uses (`canonExpr e := return e`,
+    `synthInstance? := Meta.synthInstance?`). Canonicalization is a sharing optimization; identity is
+    sound (the ring keys terms structurally regardless). So CommRing needs **no fundamental change**.
+  - **Public-name clashes are pervasive here, unlike AC.** grind scattered ~16 *public* helper
+    extension methods into the shared `Lean.Grind.CommRing.*` namespace (`Poly.mulM`/`combineM`/
+    `spolM`/`findSimp?`/`Expr.denoteExpr`/…), all loaded via `import Lean`. Each must be renamed in the
+    vendored copy (grind's private defs, by contrast, are mangled and never clash — the AC lesson).
+    This is a mechanical but broad rename pass across the core files, the main remaining cost.
+
 The load-bearing finding for the plan's stop condition: **no fundamental design change was
 needed** at any milestone — including M3, the one that surfaced a design *fork*. The fork (grind's
 solvers are `GoalM`-coupled) was resolved by option B (the shim), and building it confirmed B holds
