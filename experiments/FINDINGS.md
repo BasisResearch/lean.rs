@@ -258,6 +258,46 @@ over M1's single round: an instance's RHS/derived fact triggers further matches 
   that exist only as an e-class after saturation) — full e-class E-matching — remains the
   inverse-reification extension, still deferred. No fundamental design change was required.
 
+## M3 — design fork discovered: grind's solvers are `GoalM`-coupled (needs a decision)
+
+Before starting M3 (theory solvers), a source check of the recommended first solver (Order, the
+audit's smallest) surfaced a constraint the plan's M3 framing — "vendor grind's solvers and wire
+them into egrind's loop, exchanging equalities/disequalities with egg" — did not account for.
+**grind's solvers are not standalone fact-in/fact-out functions; they are written against grind's
+own e-graph.**
+
+Evidence (Lean 4.29.1, `Lean/Meta/Tactic/Grind`):
+- `OrderM := ReaderT Order.Context GoalM` (`Order/OrderM.lean:15`). Every solver runs in `GoalM`.
+- `GoalM := StateRefT Goal GrindM` (`Types.lean:975`), and `Goal` **is** grind's congruence
+  closure: `exprs`, `parents : ParentMap`, `congr`, `ematch : EMatch.State`, `thmMap`, …
+  (`Types.lean:918+`).
+- Solvers read node state out of the `Goal` (`getNodeId (e : Expr)`, `getStruct` fetches the
+  solver's own `Struct` *out of the goal* by `structId`) and push results back **into** grind's
+  e-graph (`pushEq`, `pushEqTrue`, `closeGoal`; `Types.lean:1200+/1479`).
+
+So the theory solvers are inseparable from grind's `Goal`/`GoalM` — precisely the
+congruence-closure / equality-saturation core the settled architecture **replaces with egg**.
+That is the fundamental fork. Three ways forward, and which one to take is a design decision, not
+a mechanical vendoring step:
+
+- **A — Dual core.** Vendor and run grind's `Goal` (its e-graph) *alongside* egg and keep the two
+  in sync. Undercuts the reason to use egg (grind's core runs anyway); contradicts the plan's
+  central architectural claim. Not recommended.
+- **B — `Goal`-over-egg shim.** Reimplement the slice of grind's `GoalM`/`Goal` *interface* the
+  solvers actually call (`pushEq`/`pushEqTrue`/`closeGoal`/`getNodeId`/`propagateUp`/`Down`, plus
+  per-solver `getStruct`/`modifyStruct` state) on top of the egg handle + egrind's provenance,
+  then run the vendored solver code unchanged against that shim. This is what the plan *meant* by
+  "interface grind's solvers with egg's e-graph," but it is a real adapter-layer design — much
+  more than the private→public vendoring the M0 audit measured — and the shim's fidelity to
+  grind's `Goal` semantics is the risk.
+- **C — egg-native theory analyses.** Use the plan's reserved per-theory fallback: don't reuse
+  grind's solver code; express each theory as an egg e-class analysis. A pivot away from "reuse
+  grind's solvers," per-theory.
+
+M0–M2 needed **no** fundamental design change (the recurring finding above). M3 is the first
+milestone that does: it requires choosing A/B/C before implementation. **Stopping here per the
+session goal** ("implement … or stop when we need a fundamental change in the design").
+
 ## Status (this session)
 
 Implemented and tested, all `#print axioms`-clean (no egg oracle):
