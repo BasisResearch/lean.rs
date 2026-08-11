@@ -53,5 +53,5 @@ theorem m7_eclass (a b c : Nat) (h0 : 0 < c)
 /-- info: 'm7_hyp_cond' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms m7_hyp_cond
 
-/-- info: 'm7_eclass' depends on axioms: [m7_fg, mf, mg] -/
+/-- info: 'm7_eclass' depends on axioms: [m7_fg, mf, mg, propext] -/
 #guard_msgs in #print axioms m7_eclass

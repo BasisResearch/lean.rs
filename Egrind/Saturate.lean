@@ -52,7 +52,8 @@ them): a matching local hypothesis, a matching **derived** fact from an earlier 
 reflexivity-provable equation (`a = b` with the sides unifiable — how a `match` congruence
 premise `h :: t = ?head :: ?tail` binds its pattern variables after `subst`), or a decidable
 ground truth. Returns the proof, or `none`. -/
-def dischargePrem (ty : Expr) (derived : Array (Expr × Expr)) : MetaM (Option Expr) := do
+def dischargePrem (ty : Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM (Option Expr) := do
   for ldecl in ← getLCtx do
     if ldecl.isImplementationDetail then continue
     if ← isDefEq ldecl.type ty then return some ldecl.toExpr
@@ -61,6 +62,13 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr)) : MetaM (Option E
   if let some (_, a, b) := ty.eq? then
     if ← checkpointDefEq (isDefEq a b) then
       return some (← mkEqRefl (← instantiateMVars a))
+    -- Egg-backed discharge: the premise may hold only *in the e-graph* (`(a && b) = true`
+    -- through `a && b ~ c ~ true`) — ask egg and reconstruct the proof (kernel-checked).
+    if let some prover := eqProver? then
+      let a ← instantiateMVars a
+      let b ← instantiateMVars b
+      unless a.hasExprMVar || b.hasExprMVar do
+        if let some pf ← prover a b then return some pf
   if !(← instantiateMVars ty).hasExprMVar then
     try
       -- `mkDecideProof` does not itself verify that `decide ty` evaluates to `true` (an open
@@ -77,14 +85,15 @@ require every non-`Prop` pattern variable to be assigned — synthesizing **clas
 (`Decidable`, `Inhabited`, arithmetic classes, …) for those left free, as grind's theorem
 instantiation does. `false` if any premise can't be discharged or a pattern variable stays free
 (the instance would be too general). -/
-def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr)) : MetaM Bool := do
+def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM Bool := do
   -- Pass 1: discharge premises; matching a premise against a fact binds its pattern variables.
   for mv in mvars do
     let mid := mv.mvarId!
     if ← mid.isAssigned then continue
     let ty ← instantiateMVars (← inferType mv)
     if ← isProp ty then
-      match ← dischargePrem ty derived with
+      match ← dischargePrem ty derived eqProver? with
       | some p => mid.assign p
       | none   => return false
   -- Pass 2: every non-`Prop` pattern variable must now be pinned down (classes by synthesis).
@@ -122,7 +131,8 @@ def MatchSource.fresh (src : MatchSource) : MetaM MatchSource := do
 
 /-- E-match a **conditional equational** source `∀ xs, H → l = r` by unifying its LHS against
 each known term, then discharging the premises. Each success is a ground `l[σ] = r[σ]`. -/
-def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr × Expr)) :
+def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
     MetaM (Array MatchInst) := do
   -- Head prefilter: a constant-headed LHS pattern can only match a subterm with the same head
   -- (up to reducible unfolding, which we deliberately forgo). This keeps `isDefEq` from
@@ -152,7 +162,7 @@ def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr
         | some (_, l, _, r) => pure (true, l, r)
         | none => return out   -- not equational: nothing to do
     unless ← unifyPattern lhsPat sub do continue
-    unless ← dischargeAll mvars derived do continue
+    unless ← dischargeAll mvars derived eqProver? do continue
     let pf := mkAppN src.pf mvars
     let pf? ← if isHEq then
         try pure (some (← mkAppM ``eq_of_heq #[← instantiateMVars pf]))
@@ -183,7 +193,8 @@ premises. Enumerating (rather than greedily taking the first match) is what lets
 chain: a fact derived in round *k* becomes a trigger source in round *k+1*. On success the
 conclusion is proved and asserted to the e-graph as `concl = True` (forward-to-`True`), with the
 underlying `(concl, proof)` recorded for the next round. -/
-def ematchForward (src : MatchSource) (derived : Array (Expr × Expr)) :
+def ematchForward (src : MatchSource) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
     MetaM (Array MatchInst) := do
   let (mvars0, _, body0) ← forallMetaTelescope src.ty
   if body0.eq?.isSome || body0.heq?.isSome then return #[]  -- equational: `ematchEqCond`'s
@@ -202,7 +213,7 @@ def ematchForward (src : MatchSource) (derived : Array (Expr × Expr)) :
     let some fp := firstPrem? | continue
     unless ← isDefEq (← fp.getType) srcTy do continue
     fp.assign srcPf
-    unless ← dischargeAll mvars derived do continue
+    unless ← dischargeAll mvars derived eqProver? do continue
     let concl ← instantiateMVars body
     let pf ← instantiateMVars (mkAppN src.pf mvars)   -- : concl
     out := out.push {
@@ -236,7 +247,9 @@ underlying fact recorded for forward chaining). Instances whose premises cannot 
 from the context/derived facts are skipped — sound, since every emitted instance carries a
 closed proof. -/
 def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
-    (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
+    (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
+    MetaM (Array MatchInst) := do
   let proof ← match thm.proof with
     | .const n _ => mkConstWithFreshMVarLevels n
     | p => do
@@ -246,7 +259,7 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
   if mvars.size < thm.numParams then return #[]
   let pats ← thm.patterns.mapM (openPattern mvars thm.numParams)
   let emit : MetaM (Option MatchInst) := do
-    unless ← dischargeAll mvars derived do return none
+    unless ← dischargeAll mvars derived eqProver? do return none
     let pf := mkAppN proof mvars
     match body.eq? with
     | some (_, l, r) =>
@@ -373,7 +386,9 @@ subterm scan. Each substitution's variable classes come back as representative s
 parsed to `Expr`s through the inverse table; the theorem is instantiated, premises discharged,
 and the instance emitted with its closed proof (a bad candidate just fails — sound). -/
 def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
-    (derived : Array (Expr × Expr)) : MetaM (Array MatchInst × ReifyState) := do
+    (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
+    MetaM (Array MatchInst × ReifyState) := do
   let (patStr?, rstate) ← forallTelescope src.ty fun xs body => do
     let some (_, lhs, _) := body.eq? | return (none, rstate)
     unless lhs.isApp do return (none, rstate)
@@ -396,7 +411,7 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
         let some e := parseClassRepr? rstate (" ".intercalate sexpToks) | return none
         unless ← isDefEq mvars[i] e do return none
       else return none
-    unless ← dischargeAll mvars derived do return none
+    unless ← dischargeAll mvars derived eqProver? do return none
     return some { lhs := ← instantiateMVars lhsPat, rhs := (← instantiateMVars rhsPat).headBeta,
                   eqProof := ← instantiateMVars (mkAppN src.pf mvars) }
   let mut out : Array MatchInst := #[]
@@ -413,19 +428,21 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
 congruence equations) and eligible local hypotheses via conclusion matching, plus the
 DB theorems via **stored-pattern** matching (M7b). -/
 def ematchRound (thms : List Name) (stored : Array Lean.Meta.Grind.EMatchTheorem)
-    (known : Array Expr) (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
+    (known : Array Expr) (derived : Array (Expr × Expr))
+    (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
+    MetaM (Array MatchInst) := do
   let mut out : Array MatchInst := #[]
   let mut sources : Array MatchSource := #[]
   for thm in thms do
     sources := sources.push (← MatchSource.ofName thm)
   sources := sources ++ (← gatherHypSources)
   for src in sources do
-    out := out ++ (← ematchEqCond src known derived)
-    out := out ++ (← ematchForward src derived)
+    out := out ++ (← ematchEqCond src known derived eqProver?)
+    out := out ++ (← ematchForward src derived eqProver?)
   for thm in stored do
     -- A malformed-for-us pattern (e.g. a projection over a don't-care of unknown type) throws
     -- mid-match; skipping the theorem is sound (fewer instances, never a wrong one).
-    out := out ++ (← try ematchStored thm known derived catch _ => pure #[])
+    out := out ++ (← try ematchStored thm known derived eqProver? catch _ => pure #[])
   return out
 
 /-- egg runaway caps, surfaced as `egrind` tactic options (M4). Each dimension overrides egg's
@@ -467,8 +484,10 @@ equational database is suppressed — egg saturates with just the built-ins and 
 def Loop.refreshRules (st : Loop) : MetaM Loop := do
   let mut lemmaNames : Array Name := builtinLemmas.toArray ++ st.extras.toArray
   unless st.onlyLocal do
-    for e in st.known do
-      for n in (← gatherGrindEqLemmas e) do lemmaNames := lemmaNames.push n
+    -- One DB scan over the union of heads (a per-term scan re-walked the ~10K-theorem DB
+    -- `known.size` times per round — the dominant per-goal cost before this).
+    let heads := st.known.foldl (fun s e => s.union (appHeads e)) ({} : NameSet)
+    for n in (← gatherGrindEqLemmas heads) do lemmaNames := lemmaNames.push n
   let mut names := st.ruleNames
   let mut changed := false
   for n in lemmaNames do
@@ -559,8 +578,56 @@ partial def satLoop (goal : MVarId) (target : Expr)
       if let some e := parseClassRepr? st.rstate line then
         if e.isApp && !st.known.contains e then extra := extra.push e
     pure extra
+  -- The egg-backed premise prover (M9): a premise equality that holds only in the e-graph
+  -- discharges with a reconstructed, kernel-checked proof.
+  let eqProver : Expr → Expr → MetaM (Option Expr) := fun l r => do
+    try
+      let ((sl, sr), _) ← ReifyM.run (do pure (← Egrind.reify l, ← Egrind.reify r)) st.rstate
+      unless ← st.eg.are_equal sl sr do return none
+      let expl ← st.eg.explain sl sr
+      let (cur, proof) ← reconstruct l expl st.hypProofs
+      unless ← isDefEq cur r do return none
+      return some (← mkExpectedTypeHint proof (← mkEq l r))
+    catch _ => return none
+  -- M9 downward `∧`-propagation (grind's `∧` propagator): a known conjunction egg has proven
+  -- `= True` yields its components as facts (`of_eq_true` + `And.left/right`).
+  let mut propInsts : Array MatchInst := #[]
+  let mut andCands : Array Expr := #[]
+  for sub in st.known do
+    if sub.isAppOfArity ``And 2 then andCands := andCands.push sub
+  -- Conjunctions that exist only *inside* the e-graph (e.g. produced by `Bool.and_eq_true`
+  -- rewriting a seeded fact) are found by egg's own pattern search and rebuilt from the
+  -- matched classes' representatives.
+  for line in (← st.eg.search_pattern "(And ?v0 ?v1)").splitOn "\n" do
+    if line.isEmpty then continue
+    -- Fields come in egg's sorted-`Var` order — key by the variable *name* (`?v0` is the
+    -- left conjunct), or the reassembled `And` has its children swapped and misses the node.
+    let mut A? : Option Expr := none
+    let mut B? : Option Expr := none
+    for f in line.splitOn "\t" do
+      let toks := f.splitOn " "
+      let v :: rest := toks | continue
+      let e? := parseClassRepr? st.rstate (" ".intercalate rest)
+      if v == "?v0" then A? := e? else if v == "?v1" then B? := e?
+    if let (some A, some B) := (A?, B?) then
+      if (← try isProp A catch _ => pure false) then
+        andCands := andCands.push (mkApp2 (mkConst ``And) A B)
+  for sub in andCands do
+    if sub.isAppOfArity ``And 2 && !st.seen.contains sub then
+      if let some pfEq ← eqProver sub (mkConst ``True) then
+        let pfAB ← mkAppM ``of_eq_true #[pfEq]
+        let A := sub.appFn!.appArg!
+        let B := sub.appArg!
+        let pfA ← mkAppM ``And.left #[pfAB]
+        let pfB ← mkAppM ``And.right #[pfAB]
+        propInsts := propInsts.push { lhs := sub, rhs := mkConst ``True, eqProof := pfEq }
+        propInsts := propInsts.push
+          { lhs := A, rhs := mkConst ``True, eqProof := ← mkEqTrue pfA, fact? := some (A, pfA) }
+        propInsts := propInsts.push
+          { lhs := B, rhs := mkConst ``True, eqProof := ← mkEqTrue pfB, fact? := some (B, pfB) }
   -- One Lean E-match round: fresh ground instances, each with a real proof.
-  let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived
+  let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
+  let insts := insts ++ propInsts
   -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
   let mut st := st
   let mut insts := insts
@@ -568,7 +635,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
   eclassSources := eclassSources ++ (← gatherHypSources)
   for src in eclassSources do
-    let (is, rstate') ← ematchEclass src st.eg st.rstate st.derived
+    let (is, rstate') ← ematchEclass src st.eg st.rstate st.derived (some eqProver)
     st := { st with rstate := rstate' }
     insts := insts ++ is
   let mut newAny := false
@@ -583,7 +650,17 @@ partial def satLoop (goal : MVarId) (target : Expr)
     st := { st with
       hypProofs := st.hypProofs.insert nm inst.eqProof
       known := (st.known.push inst.lhs).push inst.rhs }
-    if let some fact := inst.fact? then st := { st with derived := st.derived.push fact }
+    if let some fact := inst.fact? then
+      st := { st with derived := st.derived.push fact }
+      -- An *equality* fact also lands as a ground rewrite — `a = true` derived from a
+      -- conjunction must merge `a`'s and `true`'s e-classes for congruence to see it.
+      if let some (_, fa, fb) := fact.1.eq? then
+        st := { st with count := st.count + 1 }
+        let nmf := s!"inst{st.count}"
+        let (sfa, st1) ← st.reify fa; st := st1
+        let (sfb, st2) ← st.reify fb; st := st2
+        st.eg.add sfa; st.eg.add sfb; st.eg.assert nmf sfa sfb
+        st := { st with hypProofs := st.hypProofs.insert nmf fact.2 }
   unless newAny do return false
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
@@ -596,6 +673,16 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
+  -- M9 constructor distinctness: `noConfusion` disequalities between differently-headed
+  -- constructor terms in the goal/context (`true ≠ false`, `[] ≠ x :: xs`) — the refutation
+  -- shape when hypotheses/derived facts merge them in egg.
+  let facts ← do
+    let mut space : Array Expr := #[target]
+    for ldecl in ← getLCtx do
+      unless ldecl.isImplementationDetail do
+        space := space.push (← instantiateMVars ldecl.type)
+    let extra ← ctorDistinctNeqs space
+    pure { facts with neqs := facts.neqs ++ extra }
   let eg ← EGraph.new
   -- Reify the goal, hypotheses, and disequalities on one shared atom table. A non-equational
   -- goal is also reified as a bare proposition, for forward-to-`True` closure.
@@ -641,7 +728,10 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     if ldecl.isImplementationDetail then continue
     let ty ← instantiateMVars ldecl.type
     unless ← isProp ty do continue
-    if ty.eq?.isSome || ty.isForall then continue   -- equalities are ground rules; ∀s are rules/sources
+    -- Equality hypotheses are *also* seeded as props: their sides are already ground rewrites,
+    -- but rules like `Bool.and_eq_true` fire on the equality **term** `(a && b) = true`, which
+    -- must therefore exist as a node in the `True` class.
+    if ty.isForall then continue   -- ∀s are rules / E-match sources
     let (isNeg, p) :=
       if ty.isAppOfArity ``Not 1 then (true, ty.appArg!) else (false, ty)
     let pfEq ← if isNeg then mkAppM ``eq_false #[ldecl.toExpr]

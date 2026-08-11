@@ -35,7 +35,13 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
     -- Reject side conditions: any bound variable of `Prop` type is a hypothesis (M2 territory).
     for x in xs do
       if ← Meta.isProp (← inferType x) then return (none, rstate)
-    let some (_, lhs, rhs) := body.eq? | return (none, rstate)
+    -- `Iff` conclusions reify like equations (reconstruction converts via `propext`) — this
+    -- opens the very large `↔`-stated simp/grind lemma space to the egg path (M9).
+    let (lhs, rhs) ← match body.eq? with
+      | some (_, l, r) => pure (l, r)
+      | none => match body.iff? with
+        | some (l, r) => pure (l, r)
+        | none => return (none, rstate)
     -- Map each bound variable to a pattern variable `?vᵢ`.
     let idxOf : Std.HashMap FVarId Nat :=
       xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
@@ -64,13 +70,22 @@ def builtinLemmas : List Name :=
    ``true_or, ``or_true, ``false_or, ``or_false,
    ``not_true_eq_false, ``not_false_eq_true,
    -- Unconditional truncated-`Nat`-subtraction identities (M9).
-   ``Nat.add_sub_cancel, ``Nat.add_sub_cancel_left]
+   ``Nat.add_sub_cancel, ``Nat.add_sub_cancel_left,
+   -- `Bool` connective collapse (M9) — the `Bool`-valued mirror of the M8 truth propagation:
+   -- a `b = true/false` hypothesis is a ground rewrite, and these rules collapse `&&`/`||`/`!`
+   -- around the known value.
+   ``Bool.false_and, ``Bool.true_and, ``Bool.and_false, ``Bool.and_true,
+   ``Bool.false_or, ``Bool.true_or, ``Bool.or_false, ``Bool.or_true,
+   ``Bool.not_true, ``Bool.not_false,
+   -- `Bool`→`Prop` decomposition equations: `(a && b) = true` collapses to a conjunction the
+   -- downward `∧`-propagation then takes apart; `(!b) = true/false` flips the literal.
+   ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true', ``Bool.not_eq_false',
+   ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff]
 
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
 declaration shares an application head with the goal. Returns their declaration names, to be
 reified like any other lemma. -/
-def gatherGrindEqLemmas (goal : Expr) : MetaM (List Name) := do
-  let goalSyms := appHeads goal
+def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
   let thms ← allEMatchTheorems
   let mut out : Array Name := #[]
   let mut seen : NameSet := {}
@@ -163,6 +178,59 @@ partial def collectSubterms (es : Array Expr) : Array Expr := Id.run do
     let (acc', seen') := go e acc seen
     acc := acc'; seen := seen'
   return acc
+
+/-- Every subterm (constants included) headed by a **constructor**, grouped by inductive. -/
+partial def ctorHeadedTerms (es : Array Expr) : MetaM (Std.HashMap Name (Array Expr)) := do
+  let env ← getEnv
+  let mut acc : Std.HashMap Name (Array Expr) := {}
+  let mut seen : Std.HashSet Expr := {}
+  let rec go (e : Expr) (acc : Std.HashMap Name (Array Expr)) (seen : Std.HashSet Expr) :
+      Std.HashMap Name (Array Expr) × Std.HashSet Expr := Id.run do
+    if seen.contains e then return (acc, seen)
+    let mut acc := acc
+    let mut seen := seen.insert e
+    if let .const n _ := e.getAppFn then
+      if let some (.ctorInfo ci) := env.find? n then
+        acc := acc.insert ci.induct ((acc.getD ci.induct #[]).push e)
+    if e.isApp then
+      let (a, s) := go e.getAppFn acc seen
+      acc := a; seen := s
+      for arg in e.getAppArgs do
+        let (a, s) := go arg acc seen
+        acc := a; seen := s
+    return (acc, seen)
+  for e in es do
+    let (a, s) := go e acc seen
+    acc := a; seen := s
+  return acc
+
+/-- **Constructor distinctness** (M9): for every pair of known terms headed by *different*
+constructors of one inductive, a `noConfusion` disequality — if egg merges them (through
+hypotheses/derived facts), that is a refutation. grind gets this from `reduceCtorEqCheap` and
+its constructor propagators. Pairs are capped per type; each carries a real proof. -/
+def ctorDistinctNeqs (space : Array Expr) : MetaM (Array (Expr × Expr × Expr)) := do
+  let groups ← ctorHeadedTerms space
+  let mut out : Array (Expr × Expr × Expr) := #[]
+  for (_, terms) in groups.toList do
+    let terms := terms[0:12].toArray   -- cap the quadratic pairing
+    for i in [0:terms.size] do
+      for j in [i+1:terms.size] do
+        let t1 := terms[i]!
+        let t2 := terms[j]!
+        let .const c1 _ := t1.getAppFn | continue
+        let .const c2 _ := t2.getAppFn | continue
+        if c1 == c2 then continue
+        let pf? ← try
+          if ← isDefEq (← inferType t1) (← inferType t2) then
+            let eqTy ← mkEq t1 t2
+            let pf ← withLocalDeclD `h eqTy fun h => do
+              mkLambdaFVars #[h] (← mkNoConfusion (mkConst ``False) h)
+            pure (some pf)
+          else pure (none : Option Expr)
+        catch _ => pure none
+        if let some pf := pf? then
+          out := out.push (t1, t2, pf)
+  return out
 
 /-- Collect equality and disequality hypotheses from the local context. -/
 def gatherLocalFacts : MetaM LocalFacts := do

@@ -109,9 +109,12 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
   let site ← navigate cur path
   -- Instantiate the equation's binders with metavariables; `L = R` is its equation.
   let (mvars, _, body) ← forallMetaTelescope (← inferType lem)
-  let some (_, lhs, rhs) := body.eq?
-    | throwError "egrind reconstruct: rule `{rule}` is not an equation"
-  let lemApp := mkAppN lem mvars
+  -- An `↔`-stated rule converts to an equation via `propext` (matching `reifyEqType`).
+  let (lhs, rhs, lemApp) ← match body.eq? with
+    | some (_, l, r) => pure (l, r, mkAppN lem mvars)
+    | none => match body.iff? with
+      | some (l, r) => pure (l, r, mkApp3 (mkConst ``propext) l r (mkAppN lem mvars))
+      | none => throwError "egrind reconstruct: rule `{rule}` is not an equation"
   let lemSymm ← mkEqSymm lemApp
   -- Forward: the site matches the lemma LHS and rewrites to the RHS; backward: the reverse.
   let (matchSide, otherSide, siteProof) :=
