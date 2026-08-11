@@ -39,21 +39,33 @@ def findOrHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext do
       return some ldecl.fvarId
   return none
 
+/-- Which vendored theory solvers `egrind` may use. Mirrors grind's `-order`/`-ac`/`-ring`/
+`-linarith`/`-lia` disable flags: a flag turns the corresponding solver off (all on by default). -/
+structure Enabled where
+  order    : Bool := true
+  ac       : Bool := true
+  ring     : Bool := true
+  linarith : Bool := true
+  lia      : Bool := true
+  deriving Inhabited, Repr
+
 /-- Close `goal`: saturate the incremental e-graph (equality or refutation, with in-loop
 conditional/forward E-matching); else split on a disjunction hypothesis and recurse into each
 branch, combining the per-branch proofs (`cases` builds the `Or.elim`). -/
-partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) : TacticM Unit := do
+partial def egrindCore (goal : MVarId) (caps : EggCaps := {}) (en : Enabled := {}) :
+    TacticM Unit := do
   if ← trySaturateClose goal (caps := caps) then return
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
-  if ← trySolveOrder goal then return
-  if ← trySolveAC goal then return
-  if ← trySolveRing goal then return
-  if ← trySolveLinarith goal then return
-  if ← trySolveCutsat goal then return
+  -- Each is gated by an `Enabled` flag (grind's `-order`/`-ac`/`-ring`/`-linarith`/`-lia` parity).
+  if en.order    then if ← trySolveOrder goal then return
+  if en.ac       then if ← trySolveAC goal then return
+  if en.ring     then if ← trySolveRing goal then return
+  if en.linarith then if ← trySolveLinarith goal then return
+  if en.lia      then if ← trySolveCutsat goal then return
   if let some fvarId ← findOrHyp goal then
     let subs ← goal.cases fvarId
     for s in subs do
-      egrindCore s.mvarId caps
+      egrindCore s.mvarId caps en
     return
   goal.withContext do
     let target ← instantiateMVars (← goal.getType)
@@ -70,18 +82,36 @@ declare_syntax_cat egrindOpt
 syntax "(" &"iters"   " := " num ")" : egrindOpt
 syntax "(" &"nodes"   " := " num ")" : egrindOpt
 syntax "(" &"timeout" " := " num ")" : egrindOpt
+-- grind-style per-solver disable flags.
+syntax "-" &"order"    : egrindOpt
+syntax "-" &"ac"       : egrindOpt
+syntax "-" &"ring"     : egrindOpt
+syntax "-" &"linarith" : egrindOpt
+syntax "-" &"lia"      : egrindOpt
 
-/-- The `egrind` tactic, with optional egg runaway caps: `egrind (iters := 100) (timeout := 5)`. -/
+/-- The `egrind` tactic, with optional egg runaway caps and grind-style solver-disable flags:
+`egrind (iters := 100) (timeout := 5) -ring -linarith`. -/
 elab "egrind" opts:egrindOpt* : tactic => do
   let mut caps : EggCaps := {}
+  let mut en : Enabled := {}
   for o in opts do
-    let v : Int64 := Int64.ofNat (TSyntax.getNat ⟨o.raw[3]⟩)
-    match o.raw[1].getAtomVal with
-    | "iters"   => caps := { caps with iters := v }
-    | "nodes"   => caps := { caps with nodes := v }
-    | "timeout" => caps := { caps with seconds := v }
-    | _         => pure ()
-  egrindCore (← getMainGoal) caps
+    match o.raw[0].getAtomVal with
+    | "-" =>
+      match o.raw[1].getAtomVal with
+      | "order"    => en := { en with order := false }
+      | "ac"       => en := { en with ac := false }
+      | "ring"     => en := { en with ring := false }
+      | "linarith" => en := { en with linarith := false }
+      | "lia"      => en := { en with lia := false }
+      | _          => pure ()
+    | _ =>  -- a `(dim := n)` cap
+      let v : Int64 := Int64.ofNat (TSyntax.getNat ⟨o.raw[3]⟩)
+      match o.raw[1].getAtomVal with
+      | "iters"   => caps := { caps with iters := v }
+      | "nodes"   => caps := { caps with nodes := v }
+      | "timeout" => caps := { caps with seconds := v }
+      | _         => pure ()
+  egrindCore (← getMainGoal) caps en
   replaceMainGoal []
 
 initialize registerTraceClass `Egrind
