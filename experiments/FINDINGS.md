@@ -1222,3 +1222,10 @@ conflicts (`a ≤ b, b < a` and literal bounds) close through the integer solver
 holds at **74 strict**, zero regressions across 24 sweeps. Remaining per plan: M13 BitVec
 (`toNat` tier + `testBit` pointwise), M14 user-DB fidelity (`ext`/`funCC`/pattern modifiers),
 M15's remaining cost work, M16 last mile.
+
+### M13 tier 1 — BitVec `toNat` bridge
+
+`BitVec n` (an *application*-typed carrier, unlike the `UIntN` constants) joins the
+fixed-width bridge via `le_def`/`lt_def`/`toNat_inj`; bound conflicts over `BitVec 8` close
+through the integer solvers. Remaining M13 tier: `testBit` pointwise lemmas + bit-index
+splitting for boolean-structure goals. Suite green (260 jobs).
