@@ -673,14 +673,38 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- representative terms (terms that exist only inside the e-graph, e.g. through congruence),
   -- parsed back through the shared atom table's inverse. Parse failures and already-known
   -- terms are dropped.
-  let eclassTerms ← do
+  let (eclassTerms, decideInsts) ← do
     let reprs ← st.eg.class_reprs
     let mut extra : Array Expr := #[]
+    let mut dins : Array MatchInst := #[]
     for line in reprs.splitOn "\n" do
       if line.isEmpty then continue
       if let some e := parseClassRepr? st.rstate line then
         if e.isApp && !st.known.contains e then extra := extra.push e
-    pure extra
+        -- M11 **ground decision**: a class representative that is a *closed* decidable
+        -- proposition decides outright (`0 ≤ 0` after `countP_nil`/`length_nil` land
+        -- in-graph collapses to `True`), closing goals through the prop path.
+        if e.isApp && !e.hasFVar && !st.seen.contains e then
+          if ← (try isProp e catch _ => pure false) then
+            let pos? ← try
+              let pf ← mkDecideProof e
+              Meta.check pf
+              pure (some pf)
+            catch _ => pure none
+            match pos? with
+            | some pf =>
+              dins := dins.push { lhs := e, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                                  fact? := some (e, pf) }
+            | none =>
+              let neg? ← try
+                let pf ← mkDecideProof (mkNot e)
+                Meta.check pf
+                pure (some pf)
+              catch _ => pure none
+              if let some pf := neg? then
+                dins := dins.push { lhs := e, rhs := mkConst ``False,
+                                    eqProof := ← mkAppM ``eq_false #[pf] }
+    pure (extra, dins)
   -- The egg-backed premise prover (M9): a premise equality that holds only in the e-graph
   -- discharges with a reconstructed, kernel-checked proof.
   let eqProver : Expr → Expr → MetaM (Option Expr) := fun l r => do
@@ -825,7 +849,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- One Lean E-match round: fresh ground instances, each with a real proof.
   let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
   let insts := insts ++ injInsts
-  let insts := insts ++ propInsts
+  let insts := insts ++ propInsts ++ decideInsts
   -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
   let mut insts := insts
   let mut eclassSources : Array MatchSource := #[]
