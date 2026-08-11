@@ -660,10 +660,25 @@ against egg-derived terms, i.e. the inverse-reification extension) beyond the so
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
 CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
-performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
-test-suite port (M4). **All five theory solvers (Order, AC, CommRing, linarith, cutsat) now run
-vendored-unchanged on the one shim and close goals** — the "reuse grind's solvers" thesis is
-demonstrated **fully** across graph-, completion-, Gröbner-, Fourier–Motzkin-, and integer-LP engines,
-with no fundamental design change at any point. **M3 (all grind theory solvers, reused unchanged on
-egg's core, closing goals with kernel-checked egg-oracle-free proofs) is complete**; M4 (performance,
-elab-time panic-safety, grind test-suite port) is the remaining plan work.
+CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed).
+**All five theory solvers (Order, AC, CommRing, linarith, cutsat) now run vendored-unchanged on the
+one shim and close goals** — the "reuse grind's solvers" thesis is demonstrated **fully** across
+graph-, completion-, Gröbner-, Fourier–Motzkin-, and integer-LP engines, with no fundamental design
+change at any point. **M3 (all grind theory solvers, reused unchanged on egg's core, closing goals
+with kernel-checked egg-oracle-free proofs) is complete.**
+
+## M4 — parity, performance, hardening (in progress)
+
+Done:
+- **Elab-time panic-safety.** `saturate` wraps `Runner::run` in `std::panic::catch_unwind` (crate is
+  `panic=unwind`), so an egg-internal panic on pathological input degrades to an empty e-graph
+  (`are_equal → false`, tactic fails cleanly) instead of unwinding across the C ABI and aborting the
+  Lean elaborator. egg's default `Runner` iteration/node/time caps remain the runaway guard.
+- **Axiom-cleanliness CI gate.** `tests/EgrindTest/M4.lean` pins the exact axiom set
+  (`[propext, Classical.choice, Quot.sound]`, no egg oracle / `sorryAx`) of a representative theorem
+  per solver via `#guard_msgs`, so any trusted-axiom regression fails the build.
+
+Remaining M4: surface egg's caps as **tactic options** (needs `egrind (iters := …)` syntax + FFI
+threading; explicit `Runner` caps are the internal guard today); a **performance** benchmark vs grind
+(the coarse-grained batch-assert/one-saturate/read-back handle is in place — now measure); and broader
+**parity** (a larger grind test-suite port, `grind only`, config-flag/diagnostics parity).
