@@ -34,10 +34,16 @@ def Sexp.mk (op : String) (children : List Sexp) : Sexp :=
 
 /-- Reifier state: the intern table for goal-local opaque leaves (free variables and anything
 we don't structurally descend into). Content-derived symbols (constants, literals) need no
-state; only opaque leaves are interned, keyed by `Expr` so equal leaves share a symbol. -/
+state; only opaque leaves are interned, keyed by `Expr` so equal leaves share a symbol.
+`symToExpr` additionally records symbol → `Expr` for *every* symbol met (opaque leaves and
+constant heads alike) — the **inverse-reification** surface e-class E-matching (M7c) parses
+egg-derived terms back through. (Two constants at different universe instantiations share one
+symbol; the inverse keeps the first — imprecision is sound, a mismatched candidate just fails
+unification later.) -/
 structure ReifyState where
-  atoms    : Array Expr := #[]
-  interned : Std.HashMap Expr String := {}
+  atoms     : Array Expr := #[]
+  interned  : Std.HashMap Expr String := {}
+  symToExpr : Std.HashMap String Expr := {}
   deriving Inhabited
 
 abbrev ReifyM := StateRefT ReifyState MetaM
@@ -53,8 +59,18 @@ def internAtom (e : Expr) : ReifyM String := do
     return sym
   let s ← get
   let sym := s!"a{s.atoms.size}"
-  set { s with atoms := s.atoms.push e, interned := s.interned.insert e sym }
+  set {
+    s with
+    atoms := s.atoms.push e
+    interned := s.interned.insert e sym
+    symToExpr := s.symToExpr.insert sym e }
   return sym
+
+/-- Record a content-derived symbol's `Expr` in the inverse map (first writer wins). -/
+def recordSym (sym : String) (e : Expr) : ReifyM Unit :=
+  modify fun s =>
+    if s.symToExpr.contains sym then s
+    else { s with symToExpr := s.symToExpr.insert sym e }
 
 /-- Sanitize a Lean name into an egg symbol token (no whitespace / parens / leading `?`, which
 egg reserves for pattern variables). -/
@@ -77,13 +93,16 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
     match patVar? fid with
     | some i => return Sexp.atom s!"?v{i}"
     | none   => return Sexp.atom (← internAtom e)
-  | .const n _ => return Sexp.atom (symOfName n)
+  | .const n _ =>
+    recordSym (symOfName n) e
+    return Sexp.atom (symOfName n)
   | _ =>
     if e.isApp then
       let fn := e.getAppFn
       let args := e.getAppArgs
       match fn with
       | .const n _ =>
+        recordSym (symOfName n) fn
         let children ← args.toList.mapM (reifyWith patVar?)
         return Sexp.mk (symOfName n) children
       | .fvar fid =>

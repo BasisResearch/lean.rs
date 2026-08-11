@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 
-use egg::{EGraph as EggEGraph, Explanation, Pattern, Rewrite, Runner, SymbolLang};
+use egg::{AstSize, EGraph as EggEGraph, Explanation, Extractor, Pattern, Rewrite, Runner, SymbolLang};
 
 use crate::egg_demo::{arith_rules, Sexp};
 
@@ -285,6 +285,56 @@ impl EGraph {
     #[lean_io]
     pub fn saturate(&self) {
         self.saturate_with(0, 0, 0);
+    }
+
+    /// The best (smallest, by `AstSize`) representative term of **every e-class**, one per
+    /// line. This is the inverse-reification surface for e-class E-matching (M7c): the Lean
+    /// side parses each line back into an `Expr` over the shared atom table, so E-matching can
+    /// trigger on terms that exist only *inside* the e-graph (egg-derived, e.g. through
+    /// congruence), not just on goal/hypothesis subterms.
+    #[lean_io]
+    pub fn class_reprs(&self) -> String {
+        let inner = self.inner.borrow();
+        let extractor = Extractor::new(&inner.egraph, AstSize);
+        let mut out = String::new();
+        for class in inner.egraph.classes() {
+            let (_, best) = extractor.find_best(class.id);
+            out.push_str(&best.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// **E-class E-matching** (M7c): search an egg pattern against the live e-graph with egg's
+    /// own `Pattern::search` — matching *inside* e-classes, where a trigger like `f (g ?n)`
+    /// exists only as an e-node spanning two classes and no term-level subterm scan can see it.
+    /// One line per substitution; per line, tab-separated `?var <best-repr-sexp>` fields (the
+    /// matched variable's e-class extracted by `AstSize`). An unparsable pattern yields "".
+    #[lean_io]
+    pub fn search_pattern(&self, pat: String) -> String {
+        use egg::Searcher;
+        let inner = self.inner.borrow();
+        let parsed: Result<Pattern<SymbolLang>, _> = pat.parse();
+        let Ok(parsed) = parsed else { return String::new() };
+        let extractor = Extractor::new(&inner.egraph, AstSize);
+        let mut vars = parsed.vars();
+        vars.sort();
+        let mut out = String::new();
+        for m in parsed.search(&inner.egraph) {
+            for sub in &m.substs {
+                let mut first = true;
+                for v in &vars {
+                    if !first {
+                        out.push('\t');
+                    }
+                    first = false;
+                    let (_, best) = extractor.find_best(sub[*v]);
+                    out.push_str(&format!("{} {}", v, best));
+                }
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// As `saturate`, but with explicit egg runaway caps surfaced as `egrind` tactic options

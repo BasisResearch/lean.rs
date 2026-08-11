@@ -92,8 +92,10 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr)) : MetaM (Option E
   return none
 
 /-- Discharge every `Prop` premise among `mvars` (binding pattern variables by unification), then
-require every non-`Prop` pattern variable to be assigned. `false` if any premise can't be
-discharged or a pattern variable stays free (the instance would be too general). -/
+require every non-`Prop` pattern variable to be assigned — synthesizing **class instances**
+(`Decidable`, `Inhabited`, arithmetic classes, …) for those left free, as grind's theorem
+instantiation does. `false` if any premise can't be discharged or a pattern variable stays free
+(the instance would be too general). -/
 def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr)) : MetaM Bool := do
   -- Pass 1: discharge premises; matching a premise against a fact binds its pattern variables.
   for mv in mvars do
@@ -104,24 +106,49 @@ def dischargeAll (mvars : Array Expr) (derived : Array (Expr × Expr)) : MetaM B
       match ← dischargePrem ty derived with
       | some p => mid.assign p
       | none   => return false
-  -- Pass 2: every non-`Prop` pattern variable must now be pinned down.
+  -- Pass 2: every non-`Prop` pattern variable must now be pinned down (classes by synthesis).
   for mv in mvars do
     let mid := mv.mvarId!
     unless ← mid.isAssigned do
-      unless ← isProp (← instantiateMVars (← inferType mv)) do return false
+      let ty ← instantiateMVars (← inferType mv)
+      unless ← isProp ty do
+        if (← isClass? ty).isSome then
+          match ← trySynthInstance ty with
+          | .some inst => mid.assign inst
+          | _ => return false
+        else return false
   return true
 
-/-- E-match a **conditional equational** theorem `∀ xs, H → l = r` by unifying its LHS against
+/-- An E-match source: a proof term and its (∀/→-structured) type. Either a DB theorem
+(`pf` a constant) or a **local hypothesis** (`pf` an fvar) — M7(a): `h : ∀ x, x ∈ s → P x`
+E-matches exactly like a tagged lemma, its instances justified by `h` itself. -/
+structure MatchSource where
+  pf : Expr
+  ty : Expr
+
+/-- The match source for a DB theorem, by name. -/
+def MatchSource.ofName (n : Name) : MetaM MatchSource := do
+  let pf ← mkConstWithFreshMVarLevels n
+  return { pf, ty := ← inferType pf }
+
+/-- Refresh a constant source's universe metavariables (each match *attempt* must instantiate a
+polymorphic lemma independently). A hypothesis source is returned unchanged. -/
+def MatchSource.fresh (src : MatchSource) : MetaM MatchSource := do
+  if let .const n _ := src.pf then
+    let pf ← mkConstWithFreshMVarLevels n
+    return { pf, ty := ← inferType pf }
+  return src
+
+/-- E-match a **conditional equational** source `∀ xs, H → l = r` by unifying its LHS against
 each known term, then discharging the premises. Each success is a ground `l[σ] = r[σ]`. -/
-def ematchEqCond (thmName : Name) (known : Array Expr) (derived : Array (Expr × Expr)) :
+def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr × Expr)) :
     MetaM (Array MatchInst) := do
   -- Head prefilter: a constant-headed LHS pattern can only match a subterm with the same head
   -- (up to reducible unfolding, which we deliberately forgo). This keeps `isDefEq` from
   -- unfolding e.g. a `match` auxiliary against every unrelated subterm — pattern matching cost
   -- grows with the theorem count, and the congruence equations (M5) made it bite.
   let headConst? : Option Name ← do
-    let c ← mkConstWithFreshMVarLevels thmName
-    let (_, _, body) ← forallMetaTelescope (← inferType c)
+    let (_, _, body) ← forallMetaTelescope src.ty
     let lhs? : Option Expr := match body.eq? with
       | some (_, l, _) => some l
       | none => match body.heq? with
@@ -133,8 +160,8 @@ def ematchEqCond (thmName : Name) (known : Array Expr) (derived : Array (Expr ×
     unless sub.isApp do continue
     if let some h := headConst? then
       unless sub.isAppOf h do continue
-    let c ← mkConstWithFreshMVarLevels thmName
-    let (mvars, _, body) ← forallMetaTelescope (← inferType c)
+    let src ← src.fresh
+    let (mvars, _, body) ← forallMetaTelescope src.ty
     -- Equational conclusion: `l = r`, or `HEq l r` (the `match` congruence equations conclude
     -- in `HEq`; when the instantiated sides' types agree — every non-dependent motive —
     -- `eq_of_heq` recovers the `Eq`, else the instance is skipped, which is sound).
@@ -145,7 +172,7 @@ def ematchEqCond (thmName : Name) (known : Array Expr) (derived : Array (Expr ×
         | none => return out   -- not equational: nothing to do
     unless ← unifyPattern lhsPat sub do continue
     unless ← dischargeAll mvars derived do continue
-    let pf := mkAppN c mvars
+    let pf := mkAppN src.pf mvars
     let pf? ← if isHEq then
         try pure (some (← mkAppM ``eq_of_heq #[← instantiateMVars pf]))
         catch _ => pure none   -- genuinely heterogeneous: skip
@@ -175,17 +202,17 @@ premises. Enumerating (rather than greedily taking the first match) is what lets
 chain: a fact derived in round *k* becomes a trigger source in round *k+1*. On success the
 conclusion is proved and asserted to the e-graph as `concl = True` (forward-to-`True`), with the
 underlying `(concl, proof)` recorded for the next round. -/
-def ematchForward (thmName : Name) (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
-  let c0 ← mkConstWithFreshMVarLevels thmName
-  let (mvars0, _, body0) ← forallMetaTelescope (← inferType c0)
+def ematchForward (src : MatchSource) (derived : Array (Expr × Expr)) :
+    MetaM (Array MatchInst) := do
+  let (mvars0, _, body0) ← forallMetaTelescope src.ty
   if body0.eq?.isSome || body0.heq?.isSome then return #[]  -- equational: `ematchEqCond`'s
   unless ← isProp body0 do return #[]
   unless (← mvars0.anyM fun mv => do isProp (← inferType mv)) do return #[]  -- needs a premise
   let sources := (← propHyps) ++ derived
   let mut out : Array MatchInst := #[]
   for (srcTy, srcPf) in sources do
-    let c ← mkConstWithFreshMVarLevels thmName
-    let (mvars, _, body) ← forallMetaTelescope (← inferType c)
+    let src ← src.fresh
+    let (mvars, _, body) ← forallMetaTelescope src.ty
     -- Bind the first premise to this source, then discharge the rest.
     let mut firstPrem? : Option MVarId := none
     for mv in mvars do
@@ -196,18 +223,228 @@ def ematchForward (thmName : Name) (derived : Array (Expr × Expr)) : MetaM (Arr
     fp.assign srcPf
     unless ← dischargeAll mvars derived do continue
     let concl ← instantiateMVars body
-    let pf ← instantiateMVars (mkAppN c mvars)   -- : concl
+    let pf ← instantiateMVars (mkAppN src.pf mvars)   -- : concl
     out := out.push {
       lhs := concl, rhs := mkConst ``True, eqProof := ← mkEqTrue pf, fact? := some (concl, pf) }
   return out
 
-/-- One round of Lean-level E-matching: every candidate theorem, both match kinds. -/
-def ematchRound (thms : List Name) (known : Array Expr) (derived : Array (Expr × Expr)) :
-    MetaM (Array MatchInst) := do
+/-- Open a grind E-match **pattern** (M7b): instantiate its loose bound variables with the
+theorem telescope's metavariables (`#i` ↦ `mvars[numParams - 1 - i]`, grind's de Bruijn
+convention), unwrap ground-pattern annotations, and replace each `[grind_dontcare]` marker with
+a fresh metavariable (every occurrence distinct). -/
+partial def openPattern (mvars : Array Expr) (numParams : Nat) (pat : Expr) : MetaM Expr := do
+  let subst := ((mvars.toList.take numParams).reverse).toArray
+  go (pat.instantiate subst)
+where
+  go (e : Expr) : MetaM Expr := do
+    if let some g := Lean.Meta.Grind.groundPattern? e then return g
+    if Lean.Meta.Grind.isPatternDontCare e then return ← mkFreshExprMVar none
+    match e with
+    | .app f a => return .app (← go f) (← go a)
+    | .mdata d b => return .mdata d (← go b)
+    | .lam n t b bi => return .lam n (← go t) (← go b) bi
+    | .forallE n t b bi => return .forallE n (← go t) (← go b) bi
+    | _ => return e
+
+/-- E-match a DB theorem via its **stored patterns** (grind-faithful, M7b): open the theorem's
+telescope, open each stored pattern over it, enumerate assignments matching *every* pattern
+against the known terms (multi-pattern — shared variables constrain across patterns, grind's
+`EMatchTheoremKind` multi-pattern semantics), discharge the remaining premises, and emit the
+instance: equational conclusions as `l = r`, propositional ones as `concl = True` (with the
+underlying fact recorded for forward chaining). Instances whose premises cannot be discharged
+from the context/derived facts are skipped — sound, since every emitted instance carries a
+closed proof. -/
+def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
+    (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
+  let proof ← match thm.proof with
+    | .const n _ => mkConstWithFreshMVarLevels n
+    | p => do
+      let us ← thm.levelParams.toList.mapM fun _ => mkFreshLevelMVar
+      pure (p.instantiateLevelParams thm.levelParams.toList us)
+  let (mvars, _, body) ← forallMetaTelescope (← inferType proof)
+  if mvars.size < thm.numParams then return #[]
+  let pats ← thm.patterns.mapM (openPattern mvars thm.numParams)
+  let emit : MetaM (Option MatchInst) := do
+    unless ← dischargeAll mvars derived do return none
+    let pf := mkAppN proof mvars
+    match body.eq? with
+    | some (_, l, r) =>
+      return some { lhs := ← instantiateMVars l, rhs := (← instantiateMVars r).headBeta,
+                    eqProof := ← instantiateMVars pf }
+    | none =>
+      let body ← instantiateMVars body
+      if body.heq?.isSome then return none
+      unless ← isProp body do return none
+      let pf ← instantiateMVars pf
+      return some { lhs := body, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                    fact? := some (body, pf) }
+  let rec search (ps : List Expr) : MetaM (Array MatchInst) := do
+    match ps with
+    | [] => return match ← emit with | some i => #[i] | none => #[]
+    | p :: rest => do
+      let mut acc : Array MatchInst := #[]
+      for sub in known do
+        unless sub.isApp do continue
+        let s ← saveState
+        try
+          if ← unifyPattern p sub then
+            acc := acc ++ (← search rest)
+        catch _ => pure ()   -- e.g. a projection over an untyped don't-care: skip this candidate
+        restoreState s
+      return acc
+  search pats
+
+/-- Goal-relevant `@[grind]` theorems for **stored-pattern** matching: those whose pattern
+symbols all occur among the known terms' application heads (grind's activation condition), and
+which the egg-rewrite path can't already take (`reifyLemma = none`). -/
+def gatherStoredThms (knownHeads : NameSet) : MetaM (Array Lean.Meta.Grind.EMatchTheorem) := do
+  let thms ← allEMatchTheorems
+  let mut out : Array Lean.Meta.Grind.EMatchTheorem := #[]
+  let mut seen : Std.HashSet Name := {}
+  for (origin, thm) in thms do
+    -- Activation: every stored pattern's head constant occurs among the known heads. (The
+    -- entry's `symbols` field is the *remaining-to-activate* set relative to grind's symbol
+    -- index — empty for already-indexed entries — so the patterns are the ground truth here.)
+    if thm.patterns.isEmpty then continue
+    let active := thm.patterns.all fun p => match p.getAppFn.constName? with
+      | some n => knownHeads.contains n
+      | none => false
+    unless active do continue
+    if let Lean.Meta.Grind.Origin.decl d := origin then
+      unless seen.contains d do
+        seen := seen.insert d
+        if (← reifyLemma d).isNone then
+          out := out.push thm
+  return out
+
+/-- The local hypotheses that E-match like DB lemmas (M7a): a `∀`/`→`-headed `Prop` whose
+telescope has a `Prop` premise — conditional equations (`∀ x, 0 < x → f x = x`) and forward
+implications (`∀ x, x ∈ s → P x`). (Unconditional `∀`-equations became egg rules instead, and
+plain `A → B` is the preamble's modus ponens; both would be redundant here, but harmless.) -/
+def gatherHypSources : MetaM (Array MatchSource) := do
+  let mut out : Array MatchSource := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    unless ty.isForall do continue
+    unless ← isProp ty do continue
+    let hasPremise ← forallTelescope ty fun xs _ => do
+      xs.anyM fun x => do isProp (← inferType x)
+    if hasPremise then
+      out := out.push { pf := ldecl.toExpr, ty }
+  return out
+
+/-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
+
+`EGraph.class_reprs` extracts every e-class's best representative as an s-expression string;
+parsing it through the reify state's inverse map (`symToExpr` + literals) yields an `Expr` that
+exists only *inside* the e-graph — a term egg derived (e.g. by congruence or rewriting) that is
+not a subterm of the goal or any hypothesis. Adding those to the E-match search space lets
+instantiation chains trigger on them, grind's e-graph-matching behavior. Imprecision is sound:
+a parsed term is only a *candidate* — every emitted instance still carries a closed proof, and
+an ill-typed candidate just fails unification. -/
+
+private inductive PTree where
+  | atom (s : String)
+  | node (head : String) (args : List PTree)
+
+private partial def parseSTree : List String → Option (PTree × List String)
+  | [] => none
+  | "(" :: h :: rest => go h [] rest
+  | ")" :: _ => none
+  | a :: rest => some (.atom a, rest)
+where
+  go (h : String) (args : List PTree) (cur : List String) : Option (PTree × List String) :=
+    match cur with
+    | ")" :: rest' => some (.node h args.reverse, rest')
+    | [] => none
+    | cur => do
+      let (t, rest') ← parseSTree cur
+      go h (t :: args) rest'
+
+private def tokenizeSexp (s : String) : List String :=
+  let s := s.replace "(" " ( " |>.replace ")" " ) "
+  (s.splitOn " ").filter (· ≠ "")
+
+private def symExpr? (st : ReifyState) (s : String) : Option Expr :=
+  if s.startsWith "#str:" then some (mkStrLit ((s.drop 5).toString))
+  else if s.startsWith "#" then ((s.drop 1).toString.toNat?).map fun n => .lit (.natVal n)
+  else st.symToExpr[s]?
+
+private partial def ptreeExpr? (st : ReifyState) : PTree → Option Expr
+  | .atom s => symExpr? st s
+  | .node h args => do
+    let f ← symExpr? st h
+    let as ← args.mapM (ptreeExpr? st)
+    return mkAppN f as.toArray
+
+/-- Parse one e-class representative line into an `Expr`, `none` on any unknown symbol. -/
+def parseClassRepr? (st : ReifyState) (line : String) : Option Expr := do
+  let (t, rest) ← parseSTree (tokenizeSexp line)
+  guard rest.isEmpty
+  ptreeExpr? st t
+
+/-- M7c — **e-class E-matching** via egg's own `Pattern::search`. A conditional equational
+source's LHS is reified as an egg *pattern* over the loop's shared atom table (binder `i` ↦
+`?v{i}`); egg searches it against the live e-graph, matching **inside** e-classes — a trigger
+like `f (g ?n)` may exist only as an e-node spanning two classes, invisible to any term-level
+subterm scan. Each substitution's variable classes come back as representative s-expressions,
+parsed to `Expr`s through the inverse table; the theorem is instantiated, premises discharged,
+and the instance emitted with its closed proof (a bad candidate just fails — sound). -/
+def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
+    (derived : Array (Expr × Expr)) : MetaM (Array MatchInst × ReifyState) := do
+  let (patStr?, rstate) ← forallTelescope src.ty fun xs body => do
+    let some (_, lhs, _) := body.eq? | return (none, rstate)
+    unless lhs.isApp do return (none, rstate)
+    let idxOf : Std.HashMap FVarId Nat :=
+      xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
+    let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) lhs) rstate
+    return (some p.render, rstate)
+  let some patStr := patStr? | return (#[], rstate)
+  let lines ← eg.search_pattern patStr
+  let attemptLine (line : String) : MetaM (Option MatchInst) := do
+    let src ← src.fresh
+    let (mvars, _, body) ← forallMetaTelescope src.ty
+    let some (_, lhsPat, rhsPat) := body.eq? | return none
+    for field in line.splitOn "\t" do
+      let parts := field.splitOn " "
+      let v :: sexpToks := parts | return none
+      unless v.startsWith "?v" do return none
+      let some i := (v.drop 2).toString.toNat? | return none
+      if h : i < mvars.size then
+        let some e := parseClassRepr? rstate (" ".intercalate sexpToks) | return none
+        unless ← isDefEq mvars[i] e do return none
+      else return none
+    unless ← dischargeAll mvars derived do return none
+    return some { lhs := ← instantiateMVars lhsPat, rhs := (← instantiateMVars rhsPat).headBeta,
+                  eqProof := ← instantiateMVars (mkAppN src.pf mvars) }
   let mut out : Array MatchInst := #[]
+  for line in lines.splitOn "\n" do
+    if line.isEmpty then continue
+    let s ← saveState
+    match ← try attemptLine line catch _ => pure none with
+    | some inst => out := out.push inst
+    | none => pure ()
+    restoreState s
+  return (out, rstate)
+
+/-- One round of Lean-level E-matching: the named theorems (built-ins, tactic arguments, match
+congruence equations) and eligible local hypotheses via conclusion matching, plus the
+DB theorems via **stored-pattern** matching (M7b). -/
+def ematchRound (thms : List Name) (stored : Array Lean.Meta.Grind.EMatchTheorem)
+    (known : Array Expr) (derived : Array (Expr × Expr)) : MetaM (Array MatchInst) := do
+  let mut out : Array MatchInst := #[]
+  let mut sources : Array MatchSource := #[]
   for thm in thms do
-    out := out ++ (← ematchEqCond thm known derived)
-    out := out ++ (← ematchForward thm derived)
+    sources := sources.push (← MatchSource.ofName thm)
+  sources := sources ++ (← gatherHypSources)
+  for src in sources do
+    out := out ++ (← ematchEqCond src known derived)
+    out := out ++ (← ematchForward src derived)
+  for thm in stored do
+    -- A malformed-for-us pattern (e.g. a projection over a don't-care of unknown type) throws
+    -- mid-match; skipping the theorem is sound (fewer instances, never a wrong one).
+    out := out ++ (← try ematchStored thm known derived catch _ => pure #[])
   return out
 
 /-- egg runaway caps, surfaced as `egrind` tactic options (M4). Each dimension overrides egg's
@@ -228,6 +465,7 @@ structure Loop where
   derived   : Array (Expr × Expr)               -- forward-derived (prop, proof) facts
   seen      : Std.HashSet Expr                  -- dedup instances by LHS
   lemmas    : List Name                         -- candidate theorems for the Lean matcher
+  stored    : Array Lean.Meta.Grind.EMatchTheorem := #[]  -- DB theorems, stored-pattern matched
   ruleNames : NameSet                           -- egg static rules already installed
   count     : Nat                               -- fresh assert-name counter
   onlyLocal : Bool := false                     -- `only`: suppress the ambient `@[grind]` DB
@@ -317,9 +555,30 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if let some pf ← closeRefutation a b hproof sa sb target st then
       goal.assign pf; return true
   if round ≥ maxRounds then return false
+  -- M7c: e-class E-matching — extend this round's search space with egg-*derived*
+  -- representative terms (terms that exist only inside the e-graph, e.g. through congruence),
+  -- parsed back through the shared atom table's inverse. Parse failures and already-known
+  -- terms are dropped.
+  let eclassTerms ← do
+    let reprs ← st.eg.class_reprs
+    let mut extra : Array Expr := #[]
+    for line in reprs.splitOn "\n" do
+      if line.isEmpty then continue
+      if let some e := parseClassRepr? st.rstate line then
+        if e.isApp && !st.known.contains e then extra := extra.push e
+    pure extra
   -- One Lean E-match round: fresh ground instances, each with a real proof.
-  let insts ← ematchRound st.lemmas st.known st.derived
+  let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived
+  -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
   let mut st := st
+  let mut insts := insts
+  let mut eclassSources : Array MatchSource := #[]
+  for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
+  eclassSources := eclassSources ++ (← gatherHypSources)
+  for src in eclassSources do
+    let (is, rstate') ← ematchEclass src st.eg st.rstate st.derived
+    st := { st with rstate := rstate' }
+    insts := insts ++ is
   let mut newAny := false
   for inst in insts do
     if st.seen.contains inst.lhs then continue
@@ -389,19 +648,35 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     eg.add sa; eg.add sb; eg.assert nm sa sb
     hypProofs := hypProofs.insert nm pf
   for (_, _, _, sa, sb) in neqs do eg.add sa; eg.add sb
-  -- Initial E-match search space and candidate theorems.
+  -- Initial E-match search space and candidate theorems. Propositional hypotheses are part of
+  -- it (grind internalizes every fact): stored-pattern matching (M7b) finds its triggers among
+  -- them — `Rel b c` in the context must be matchable, not just the goal's own subterms.
   let mut searchSpace : Array Expr := #[target]
   for (_, a, b, _, _, _) in hypInfos do searchSpace := (searchSpace.push a).push b
   for (a, b, _, _, _) in neqs do searchSpace := (searchSpace.push a).push b
+  for (ty, _) in ← propHyps do searchSpace := searchSpace.push ty
   let known := collectSubterms searchSpace
   -- `match` applications contribute their congruence equations (grind's `addMatchEqns`):
   -- conditional lemmas whose `discr = pattern` premises a split branch's equalities discharge,
   -- reducing the `match` to the selected alternative (M5).
-  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas (appHeads target))
+  -- The relevance horizon is the whole search space's application heads — a refutation goal is
+  -- often just `False`, so the useful symbols live in the *hypotheses*, not the target.
+  let knownHeads := searchSpace.foldl (fun s e => s.union (appHeads e)) ({} : NameSet)
+  -- The named (conclusion/premise-driven) path *and* the stored-pattern path both run: stored
+  -- patterns are grind-faithful but goal-directed (a bare `@[grind]` implication's pattern set
+  -- includes its conclusion), while the premise-enumerating `ematchForward` saturates pure
+  -- forward chains the stored trigger would miss. `seen` dedups shared instances.
+  let lemmas := (conditionalLemmas ++ extras ++ (← gatherGrindMatchLemmas knownHeads)
       ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
+  -- DB theorems for **stored-pattern** matching (M7b), activated grind-style: every pattern
+  -- symbol occurs among the goal/hypothesis application heads. Suppressed under `only`.
+  let stored ← if onlyLocal then pure #[] else
+    (·.filter fun t => match t.origin with
+        | .decl d => !erased.contains d
+        | _ => true) <$> gatherStoredThms knownHeads
   let st : Loop := {
-    eg, rstate, hypProofs, known,
+    eg, rstate, hypProofs, known, stored,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules

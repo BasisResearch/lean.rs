@@ -174,6 +174,16 @@ def gatherLocalFacts : MetaM LocalFacts := do
         | _ => none
       if let some (a, b) := neq? then
         facts := { facts with neqs := facts.neqs.push (a, b, ldecl.toExpr) }
+      else if ty.isAppOfArity ``Not 1 then
+        -- A general negated proposition `hn : ¬P` refutes through the `P = True` e-class: if
+        -- the loop (e.g. a forward instance) establishes `P = True`, the wrapper
+        -- `fun h => hn (of_eq_true h) : P = True → False` closes the goal — encoded as the
+        -- "disequality" `(P, True)` so the existing refutation path handles it unchanged.
+        let p := ty.appArg!
+        if ← isProp p then
+          let wrapper ← withLocalDeclD `h (← mkEq p (mkConst ``True)) fun h => do
+            mkLambdaFVars #[h] (mkApp ldecl.toExpr (← mkAppM ``of_eq_true #[h]))
+          facts := { facts with neqs := facts.neqs.push (p, mkConst ``True, wrapper) }
   return facts
 
 end Egrind

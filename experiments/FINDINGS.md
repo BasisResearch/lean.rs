@@ -968,3 +968,42 @@ fixpoint, so re-entry after recursion is a cheap no-op. Findings:
 - **Performance holds.** Clean re-elaboration of the paired 48-goal benchmark: egrind ≈ 0.23 s
   over the import floor vs grind ≈ 0.30 s (norm roughly doubled egrind's per-goal cost from
   ≈ 0.11 s but it remains *below* grind, which pays the same simp preprocessing).
+
+## M7 — E-matching completeness, landed
+
+The three planned gaps, all closed (`tests/EgrindTest/M7Ematch.lean`):
+
+- **(a) Local hypotheses as E-match sources.** `ematchEqCond`/`ematchForward` now take a
+  `MatchSource` (proof term + type) instead of a constant name, so `h : ∀ x, 0 < x → f x = x`
+  and `h : ∀ x, P x → Q x` E-match exactly like tagged lemmas, instances justified by `h`
+  itself. One universe subtlety: a *constant* source must refresh its level metavariables per
+  match attempt (a polymorphic lemma pinned at its first instantiation would refuse the second);
+  hypothesis sources have no level params and are reused as-is.
+- **(b) Stored-pattern matching.** DB theorems now also match via grind's own stored patterns:
+  the theorem telescope is opened with metavariables, each pattern's loose bvars map to them
+  (`#i` ↦ `mvars[numParams-1-i]`), `[grind_dontcare]` markers become fresh mvars, ground
+  annotations unwrap, and a backtracking product enumerates multi-pattern assignments (shared
+  variables constrain across patterns). Non-obvious findings: the DB entry's `symbols` field is
+  the *remaining-to-activate* set relative to grind's symbol index — **empty** for
+  already-indexed entries — so activation must be computed from the patterns' own head
+  constants; and a bare `@[grind]` implication's default pattern set *includes its conclusion*
+  (goal-directed), so the premise-enumerating forward path must keep running alongside or pure
+  forward chains (`Rel a b, Rel b c, Rel c d ⊢ Rel a d`) never fire. `dischargeAll` also
+  learned to **synthesize class instances** for unassigned non-`Prop` telescope variables,
+  as grind's instantiation does.
+- **(c) e-class E-matching.** Two mechanisms, both over a new inverse-reification surface
+  (`ReifyState.symToExpr`, recorded during normal reification): the e-graph's per-class best
+  representatives extend each round's search space, and — the real completeness win — egg's own
+  `Pattern::search` (`EGraph.search_pattern` FFI) matches a conditional lemma's reified LHS
+  *inside* the e-graph. The canonical case now closes: from `a = mf b`, `b = mg c`, the trigger
+  `mf (mg c)` exists only as an e-node spanning two classes — no goal/hypothesis subterm has
+  that shape — and `0 < n → mf (mg n) = n` fires on it, refuting `a ≠ c`. A design dead end
+  worth recording: extract-best inverse reification alone **cannot** surface such triggers
+  (derived terms are strictly larger than their class representative, so extraction never
+  chooses them); matching must happen inside egg, which is exactly what `Pattern::search` does.
+- **Two latent relevance bugs surfaced by the M7 tests:** the named-lemma gathering filtered by
+  the *target's* application heads — empty for a refutation goal (`False`), so conditional DB
+  lemmas were invisible exactly when refuting (fixed: the whole search space's heads); and a
+  general negated hypothesis `hn : ¬P` (P not an equality) was no refutation target at all —
+  now encoded as the "disequality" `(P, True)` with wrapper `fun h => hn (of_eq_true h)`, so a
+  forward-derived `P = True` closes through the existing path.
