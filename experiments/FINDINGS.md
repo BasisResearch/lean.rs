@@ -192,3 +192,32 @@ an **incremental e-graph handle** (add / assert_eq / saturate / search / read-ba
 M4 batched interface) and, for instance provenance, either **inverse reification** (egg e-class
 → Lean `Expr`) or Lean-level matching against goal subterms (a sound one-round subset that
 sidesteps both). This is the next milestone; the substrate (M1) it plugs into is done.
+
+**Conditional rewriting, landed (one-round E-match).** Conditional equational theorems (side
+condition opaque to egg, e.g. `0 < n → a*n/n = a`) are handled by E-matching the lemma LHS
+against the goal's subterms *in Lean*, discharging the condition (`assumption`/`decide`), and
+injecting the ground instance as a fact with its closed proof — reusing the hypothesis path, so
+no inverse reifier or incremental handle is needed. Sound by construction (every injected fact
+carries a real proof). `a*n/n = a` closes and composes with hypotheses. This is a sound
+one-round subset of grind's *saturating* E-matching; the fixpoint version wants the incremental
+handle.
+
+## Status (this session)
+
+Implemented and tested, all `#print axioms`-clean (no egg oracle):
+- **M0** — packaging (`by egrind` under `lake build`), grind DB read, vendoring audit.
+- **M1** — egg-backed refutation core: structured-explanation FFI, reconstruction by replay,
+  rules sourced from Lean/`@[grind]` equational theorems, hypotheses + refutation-to-`False`.
+- **M2 (part)** — case splitting on disjunction hypotheses; conditional rewriting via one-round
+  E-matching.
+
+The load-bearing finding for the plan's stop condition: **no fundamental design change was
+needed** at any milestone. egg's API (`union_trusted` with named justifications, `Pattern`/
+`Rewrite` at runtime, `Pattern::search`, structured `FlatTerm` explanations) supports the whole
+design, and imprecise reification stays *sound* because a wrong egg proof fails reconstruction
+rather than closing a false goal.
+
+Remaining (well-scoped engineering, not design risk): full saturating E-matching with the
+incremental e-graph handle + forward-to-`True` propagation and multi-pattern triggers (M2
+remainder); grind's theory solvers, vendored per `VENDORING_AUDIT.md` (M3); performance
+(batched handle), elab-time panic-safety, and a grind test-suite port (M4).
