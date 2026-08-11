@@ -592,6 +592,10 @@ def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet) :=
         let n ← realizeGlobalConstNoOverload id
         match ← getConstInfo n with
         | .defnInfo _ => extras := extras ++ ((← getEqnsFor? n).getD #[n])
+        | .inductInfo info =>
+          -- `grind [I]` on an inductive adds its intro rules: the constructors become
+          -- facts/rules (`Foo.one : Foo 1` seeds `Foo 1 = True`).
+          extras := extras ++ info.ctors.toArray
         | _           => extras := extras.push n
       | none => logWarningAt p m!"egrind: ignoring parameter (cannot extract a constant name)"
     | _ => pure ()   -- anchors (`#hex`) and anything else: no egrind counterpart

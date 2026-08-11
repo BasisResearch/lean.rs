@@ -204,13 +204,33 @@ premises. Enumerating (rather than greedily taking the first match) is what lets
 chain: a fact derived in round *k* becomes a trigger source in round *k+1*. On success the
 conclusion is proved and asserted to the e-graph as `concl = True` (forward-to-`True`), with the
 underlying `(concl, proof)` recorded for the next round. -/
-def ematchForward (src : MatchSource) (derived : Array (Expr × Expr))
+def ematchForward (src : MatchSource) (known : Array Expr) (derived : Array (Expr × Expr))
     (eqProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
     MetaM (Array MatchInst) := do
   let (mvars0, _, body0) ← forallMetaTelescope src.ty
   if body0.eq?.isSome || body0.heq?.isSome then return #[]  -- equational: `ematchEqCond`'s
   unless ← isProp body0 do return #[]
-  unless (← mvars0.anyM fun mv => do isProp (← inferType mv)) do return #[]  -- needs a premise
+  unless (← mvars0.anyM fun mv => do isProp (← inferType mv)) do
+    -- **Premiseless** prop rules (M10): a closed fact (`Foo.one : Foo 1`) seeds directly;
+    -- a ∀-fact (`∀ n, P (f n)`) instantiates by matching its *conclusion* against known
+    -- propositional terms.
+    if mvars0.isEmpty then
+      let pf := src.pf
+      return #[{ lhs := body0, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                 fact? := some (body0, pf) }]
+    let mut out : Array MatchInst := #[]
+    for sub in known do
+      unless sub.isApp do continue
+      unless (← try isProp sub catch _ => pure false) do continue
+      let src ← src.fresh
+      let (mvars, _, body) ← forallMetaTelescope src.ty
+      unless ← unifyPattern body sub do continue
+      unless ← dischargeAll mvars derived eqProver? do continue
+      let concl ← instantiateMVars body
+      let pf ← instantiateMVars (mkAppN src.pf mvars)
+      out := out.push { lhs := concl, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                        fact? := some (concl, pf) }
+    return out
   let sources := (← propHyps) ++ derived
   let mut out : Array MatchInst := #[]
   for (srcTy, srcPf) in sources do
@@ -473,7 +493,7 @@ def ematchRound (thms : List Name) (stored : Array Lean.Meta.Grind.EMatchTheorem
   sources := sources ++ (← gatherHypSources)
   for src in sources do
     out := out ++ (← ematchEqCond src known derived eqProver?)
-    out := out ++ (← ematchForward src derived eqProver?)
+    out := out ++ (← try ematchForward src known derived eqProver? catch _ => pure #[])
   for thm in stored do
     -- A malformed-for-us pattern (e.g. a projection over a don't-care of unknown type) throws
     -- mid-match; skipping the theorem is sound (fewer instances, never a wrong one).
