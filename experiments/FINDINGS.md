@@ -1143,3 +1143,9 @@ directly / instantiate by conclusion matching.
 
 Corpus v16: **73/341 strict** (+33 message-only ≈ 106 effective). Local `Function.Injective`
 hypotheses now feed the inj propagator alongside the `@[grind inj]` DB.
+
+Next M10 sub-items surfaced by file triage: **instance-projection unfolding** (grind's
+canonicalizer delta-reduces `NatCast.natCast (instNatCast …) n` through the instance literal;
+egrind's simp pass stops at non-reducible instance defs — the Quotient/Setoid corpus class,
+e.g. grind_10160, blocks on this), and `Grind.MatchCond` overlap discharge (port from
+`MatchCond.lean`). Both queued per the phase-3 plan.
