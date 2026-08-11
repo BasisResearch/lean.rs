@@ -546,9 +546,14 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
   imported — must **not** be renamed) while cutsat *also* re-`_root_`-defines *others* on the same
   type (which **must** be renamed to avoid the public clash). So the blanket method-rename transform
   used for CommRing/linarith actively corrupts cutsat's Init-pure `Poly` calls; cutsat needs its own
-  transform that renames *only* the methods it redefines. That analysis (the precise cutsat clash set)
-  is the remaining mechanical step before the core (`Util`/`Var`/`ToInt`/`EqCnstr`/`LeCnstr`/
-  `DvdCnstr`/`Search`/`Proof`/`Internalize`) and driver — no design fork, just careful bookkeeping.
+  transform that renames *only* the methods it redefines. The precise cutsat clash set is 18
+  `Int.Linear.Poly` methods. The deeper issue: cutsat *mixes three `Poly` types* — its own
+  `Int.Linear.Poly` (partly Init-pure, partly re-defined), the vendored `CommRing.Poly` (whose monadic
+  methods egrind renamed `…M`→`…RM`), and cross-type bridge calls — so a **regex** rename cannot
+  disambiguate `p.denoteExpr`/`p.eval?` by `p`'s type. The remaining step is a **type-aware** vendoring
+  of the cutsat core (`Util`/`Var`/`ToInt`/`EqCnstr`/`LeCnstr`/`DvdCnstr`/`Search`/`Proof`/
+  `Internalize`) + driver — no design fork, but careful hand-disambiguation rather than the blanket
+  transform that sufficed for the other four solvers.
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
