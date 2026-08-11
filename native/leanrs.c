@@ -27,6 +27,11 @@ void lrs_init_runtime(void)    { lean_initialize_runtime_module(); }
 void lrs_init_thread(void)     { lean_initialize_thread(); }
 void lrs_finalize_thread(void) { lean_finalize_thread(); }
 
+/* The Lean version this shim was COMPILED against (lean/version.h). The Rust side
+ * bakes its own expected version at build time and compares at startup, so an
+ * ABI-mismatched toolchain bump errors loudly instead of corrupting memory. */
+const char* lrs_lean_version(void) { return LEAN_VERSION_STRING; }
+
 
 
 uint64_t lrs_closure_max_args() { return LEAN_CLOSURE_MAX_ARGS; }

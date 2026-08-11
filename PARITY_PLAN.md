@@ -111,7 +111,17 @@ All trait impls on the M1 core, no macro changes:
 6. Stretch: when the Rust type implements `Display`, emit a `ToString` instance in the
    generated `.olean` — the `__repr__` analogue.
 
-## M4 — Seams that fail loud, not with a segfault
+## M4 — Seams that fail loud, not with a segfault ✅ landed
+
+> **As landed:** (1) `#derive_repr_def` emits a versioned envelope
+> `{"v":1,"hash":…,"types":…}` whose FNV-1a-64 layout fingerprint (ctor names, field
+> kinds, order — canonical form documented in both halves) `Schema::from_json`
+> recomputes and refuses on mismatch; legacy bare arrays still parse. (2)
+> `gen_bindings` dlopens the built dylib and resolves every `initialize_<Type>`,
+> extern symbol, and `l_*___boxed` wrapper (150 today), failing the build with the
+> missing symbol named. (3) `run_module_init` compares the crate's built-for Lean
+> version against `LEAN_VERSION_STRING` baked into the linked C shim and errors at
+> startup on drift (`handle::lean_version_check` is public for embedders).
 
 PyO3's failure modes are almost uniformly an exception; lean.rs has two UB-shaped seams:
 

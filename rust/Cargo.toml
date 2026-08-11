@@ -17,6 +17,9 @@ lean_derive = { path = "lean_derive" }
 # Compile-time registry: each handle type self-registers, so the binding generator
 # discovers them automatically instead of being handed an explicit list.
 inventory = "0.3"
+# `gen_bindings` dlopens the freshly built dylib and resolves every generated symbol,
+# so a binding that would link fine but fail at runtime fails the build instead.
+libloading = "0.8"
 # Case studies: real external Rust libraries whose runtime structures we hold + inspect
 # from Lean as opaque handles — `egg` (e-graphs / equality saturation) and `egglog`
 # (its Datalog-flavoured successor).

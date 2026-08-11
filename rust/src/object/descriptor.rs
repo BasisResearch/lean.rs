@@ -92,6 +92,50 @@ impl TypeRepr {
     }
 }
 
+/// The **layout fingerprint** of a schema: FNV-1a 64 (hex) over a canonical rendering
+/// of constructor names, field kinds, and order. The Lean side (`LeanRs/Repr.lean`)
+/// computes the same fingerprint over the same canonical form and embeds it in the
+/// descriptor JSON; [`Schema::from_json`](super::reflect::Schema::from_json) recomputes
+/// it from the parsed content, so a descriptor whose two halves disagree (a stale
+/// string, a drifted emitter/interpreter pair) is an `Err`, never a garbage read.
+///
+/// Canonical form: types joined by `|`; a type is `Name[ctor;ctor;…]`; a ctor is
+/// `name(tok,tok,…)`; field tokens are `o:Name` (object), `z` (USize), `u<width>`
+/// (unboxed int), `f` (Float).
+pub fn layout_fingerprint(types: &[TypeRepr]) -> String {
+    let canonical = types
+        .iter()
+        .map(|t| {
+            let ctors = t
+                .ctors
+                .iter()
+                .map(|c| {
+                    let fields = c
+                        .fields
+                        .iter()
+                        .map(|f| match f {
+                            FieldRepr::Object(n) => format!("o:{n}"),
+                            FieldRepr::USize => "z".to_string(),
+                            FieldRepr::UInt(n) => format!("u{n}"),
+                            FieldRepr::Float => "f".to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("{}({fields})", c.name)
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("{}[{ctors}]", t.name)
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.as_bytes() {
+        h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CtorRepr, FieldRepr::*, TypeRepr};

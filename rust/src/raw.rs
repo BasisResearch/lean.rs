@@ -161,6 +161,13 @@ unsafe extern "C" {
     /// Take the value out of an `ok` IO result (owned, inc'd). Borrowed arg.
     pub fn lrs_io_result_get_value(r: Obj) -> Obj;
 
+    // --- version pinning ---------------------------------------------------------
+    /// The Lean version the C shim was *compiled* against (`LEAN_VERSION_STRING`), i.e.
+    /// the runtime actually linked. Compared at startup against the version the Rust
+    /// side was built for, so an ABI-mismatched toolchain bump errors instead of
+    /// corrupting memory.
+    pub fn lrs_lean_version() -> *const c_char;
+
     // --- embedding: runtime init (host/test fixtures, not used under `lake exe`) -
     /// Initialise the Lean runtime once, globally (also inits the calling thread).
     pub fn lrs_init_runtime();

@@ -31,10 +31,49 @@ impl Schema {
         Schema(types.into_iter().map(|t| (t.name.clone(), t)).collect())
     }
 
-    /// Decode from JSON (one transport encoding of the descriptor contract): an
-    /// array of type descriptors.
-    pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        Ok(Schema::new(serde_json::from_str(json)?))
+    /// Decode from JSON (one transport encoding of the descriptor contract). Two forms:
+    ///
+    /// * the **versioned envelope** `#derive_repr_def` emits —
+    ///   `{"v":1,"hash":"…","types":[…]}` — whose layout hash (constructor names, field
+    ///   kinds, order; see [`layout_fingerprint`](super::descriptor::layout_fingerprint))
+    ///   is recomputed here and verified, so a stale or drifted descriptor is an `Err`
+    ///   instead of a read of garbage at wrong offsets;
+    /// * a legacy bare array of type descriptors (no hash to verify).
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        use super::descriptor::layout_fingerprint;
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("descriptor JSON: {e}"))?;
+        let types: Vec<TypeRepr> = if v.is_array() {
+            serde_json::from_value(v).map_err(|e| format!("descriptor JSON: {e}"))?
+        } else {
+            let version = v.get("v").and_then(|x| x.as_u64());
+            if version != Some(1) {
+                return Err(format!(
+                    "unsupported descriptor version {version:?} (this lean_rs reads v1)"
+                ));
+            }
+            let expected = v
+                .get("hash")
+                .and_then(|x| x.as_str())
+                .ok_or("descriptor envelope has no `hash`")?
+                .to_string();
+            let types: Vec<TypeRepr> = v
+                .get("types")
+                .cloned()
+                .ok_or("descriptor envelope has no `types`")
+                .and_then(|t| serde_json::from_value(t).map_err(|_| "malformed `types`"))
+                .map_err(|e| format!("descriptor JSON: {e}"))?;
+            let actual = layout_fingerprint(&types);
+            if actual != expected {
+                return Err(format!(
+                    "descriptor layout hash mismatch (Lean emitted {expected}, this \
+                     lean_rs computes {actual}): the descriptor emitter and the Rust \
+                     interpreter disagree about the layout contract — refusing to read"
+                ));
+            }
+            types
+        };
+        Ok(Schema::new(types))
     }
 
     /// Look up a type's descriptor by name (the typed reader's checked lookup).

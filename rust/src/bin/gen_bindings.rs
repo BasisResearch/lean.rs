@@ -23,4 +23,24 @@ fn main() {
     for path in paths {
         eprintln!("generated {path}");
     }
+
+    // Verify every generated symbol (initializers, extern symbols, ___boxed wrappers)
+    // resolves in the freshly built dylib — a missing one fails the build here, named,
+    // instead of failing at Lean runtime. Path overridable as the second argument.
+    let dylib = std::env::args().nth(2).unwrap_or_else(|| {
+        let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+        concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/liblean_rs.").to_string() + ext
+    });
+    if std::path::Path::new(&dylib).exists() {
+        let schemas = lean_rs::bindgen::all_schemas();
+        match lean_rs::bindgen::verify_symbols(&dylib, &schemas) {
+            Ok(n) => eprintln!("verified {n} binding symbols in {dylib}"),
+            Err(e) => {
+                eprintln!("binding verification FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        eprintln!("note: {dylib} not built; skipping symbol verification");
+    }
 }

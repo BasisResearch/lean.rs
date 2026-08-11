@@ -168,6 +168,42 @@ impl HandleSchema {
     }
 }
 
+/// Lean's C-symbol mangling for one name component: `_` → `__` (mirrors the macros).
+fn mangle(s: &str) -> String {
+    s.replace('_', "__")
+}
+
+/// Verify that every symbol the generated bindings will call actually resolves in the
+/// built library: `initialize_<TypeName>`, each member's compiled `extern_symbol`, and
+/// its interpreter `l_<Type>_<member>___boxed` wrapper. Closes the
+/// links-fine-fails-at-runtime hole — a missing symbol fails the *build*, named.
+/// Returns the number of symbols checked.
+pub fn verify_symbols(dylib_path: &str, schemas: &[HandleSchema]) -> Result<usize, String> {
+    let lib = unsafe { libloading::Library::new(dylib_path) }
+        .map_err(|e| format!("cannot open `{dylib_path}` to verify bindings: {e}"))?;
+    let mut checked = 0;
+    let mut resolve = |sym: &str, what: &str| -> Result<(), String> {
+        let cname = format!("{sym}\0");
+        unsafe { lib.get::<*const ()>(cname.as_bytes()) }.map_err(|_| {
+            format!(
+                "generated binding refers to {what} `{sym}`, but it does not resolve \
+                 in `{dylib_path}` — the Lean side would fail at runtime"
+            )
+        })?;
+        checked += 1;
+        Ok(())
+    };
+    for s in schemas {
+        resolve(&format!("initialize_{}", s.type_name), "module initializer")?;
+        for m in &s.members {
+            resolve(&m.extern_symbol, "extern symbol")?;
+            let boxed = format!("l_{}_{}___boxed", mangle(&s.type_name), mangle(&m.lean_name));
+            resolve(&boxed, "interpreter wrapper")?;
+        }
+    }
+    Ok(checked)
+}
+
 // ---------------------------------------------------------------------------------
 // Compile-time registry: each `#[derive(LeanType)]` type submits a `SchemaReg` and each
 // `#[lean_export] impl` submits a `MethodsReg`. `all_schemas` collects + merges them so

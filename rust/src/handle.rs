@@ -78,12 +78,37 @@ pub fn run_module_init(builtin: u8, initialized: &std::sync::atomic::AtomicBool)
         if initialized.swap(true, Ordering::SeqCst) {
             return raw::lrs_io_result_mk_ok(raw::lrs_box(0));
         }
+        // Fail at startup, not mid-marshal: the linked runtime must be the Lean version
+        // this crate's ABI assumptions were built against.
+        if let Err(e) = lean_version_check() {
+            return raw::lrs_io_result_mk_error(raw::lrs_mk_io_user_error(box_string(&e)));
+        }
         let res = initialize_Init(builtin, raw::lrs_io_mk_world());
         if !raw::lrs_io_result_is_ok(res) {
             return res; // propagate Init's initialization error
         }
         raw::lrs_dec(res);
         raw::lrs_io_result_mk_ok(raw::lrs_box(0))
+    }
+}
+
+/// Compare the Lean version this crate was **built** for against the version the linked
+/// runtime (via the C shim) was **compiled** with. A mismatch means the two halves were
+/// produced by different toolchains — an ABI hazard that should error at startup, not
+/// corrupt memory mid-marshal. Checked by every generated module initializer; embedders
+/// can call it directly after bringing the runtime up.
+pub fn lean_version_check() -> Result<(), String> {
+    let built_for = env!("LEAN_RS_BUILD_LEAN_VERSION");
+    let linked = unsafe { core::ffi::CStr::from_ptr(raw::lrs_lean_version()) }
+        .to_string_lossy()
+        .into_owned();
+    if built_for == linked {
+        Ok(())
+    } else {
+        Err(format!(
+            "lean_rs was built for Lean {built_for}, but the linked Lean runtime is \
+             {linked}; rebuild the Rust bindings against the active toolchain"
+        ))
     }
 }
 

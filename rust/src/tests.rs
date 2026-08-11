@@ -249,6 +249,29 @@ fn array_downcast_checks_array_ness_only() {
 // the job of `Main.lean` and the `tests/integration/` consumer projects.
 
 #[test]
+fn schema_verifies_versioned_envelope() {
+    use crate::object::descriptor::{layout_fingerprint, TypeRepr};
+    use crate::object::reflect::Schema;
+    let types_json = r#"[{"name":"Node","ctors":[
+        {"name":"leaf","fields":[{"uint":8}]},
+        {"name":"branch","fields":[{"object":"Node"},{"object":"Node"},{"uint":4}]}]}]"#;
+    let types: Vec<TypeRepr> = serde_json::from_str(types_json).unwrap();
+    let hash = layout_fingerprint(&types);
+    // A well-formed envelope round-trips…
+    let good = format!(r#"{{"v":1,"hash":"{hash}","types":{types_json}}}"#);
+    assert!(Schema::from_json(&good).is_ok());
+    // …a tampered hash is refused before any object memory could be touched…
+    let bad = format!(r#"{{"v":1,"hash":"0000000000000000","types":{types_json}}}"#);
+    let Err(err) = Schema::from_json(&bad) else { panic!("tampered hash accepted") };
+    assert!(err.contains("layout hash mismatch"), "unexpected error: {err}");
+    // …an unknown envelope version too, and the legacy bare array still parses.
+    let vfuture = format!(r#"{{"v":2,"hash":"{hash}","types":{types_json}}}"#);
+    let Err(err) = Schema::from_json(&vfuture) else { panic!("future version accepted") };
+    assert!(err.contains("version"), "unexpected error: {err}");
+    assert!(Schema::from_json(types_json).is_ok());
+}
+
+#[test]
 fn schema_decodes_from_descriptor_json() {
     use crate::object::descriptor::{FieldRepr, TypeRepr};
     // The encoding the Lean side must emit (JSON is one transport of the contract).

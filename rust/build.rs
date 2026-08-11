@@ -37,6 +37,10 @@ fn main() {
     // embedded in a plain binary, `lean_init_search_path` can't derive the builtin
     // path, so the kernel test puts this on `LEAN_PATH`.
     println!("cargo:rustc-env=LEAN_TOOLCHAIN_LIB={prefix}/lib/lean");
+    // Bake the Lean version this crate is built for; compared at startup against the
+    // version the linked C shim/runtime was compiled with (`lrs_lean_version`), so an
+    // ABI-mismatched toolchain bump errors loudly instead of corrupting memory.
+    println!("cargo:rustc-env=LEAN_RS_BUILD_LEAN_VERSION={}", lean_version(&prefix));
     println!("cargo:rustc-link-arg=-Wl,-rpath,{prefix}/lib/lean");
     if let Some(g) = &gmp {
         println!("cargo:rustc-link-search=native={g}/lib");
@@ -50,6 +54,18 @@ fn lean_prefix() -> String {
         .output()
         .expect("`lean --print-prefix` should run");
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// The toolchain's `LEAN_VERSION_STRING`, read from `include/lean/version.h` (the same
+/// header the C shim compiles against).
+fn lean_version(prefix: &str) -> String {
+    let header = std::fs::read_to_string(format!("{prefix}/include/lean/version.h"))
+        .expect("read lean/version.h from the toolchain");
+    header
+        .lines()
+        .find_map(|l| l.strip_prefix("#define LEAN_VERSION_STRING "))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .expect("LEAN_VERSION_STRING in lean/version.h")
 }
 
 /// Homebrew's GMP prefix on macOS, if present (Linux usually has it on the path).
