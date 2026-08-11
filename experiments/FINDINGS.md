@@ -1007,3 +1007,29 @@ The three planned gaps, all closed (`tests/EgrindTest/M7Ematch.lean`):
   general negated hypothesis `hn : ¬P` (P not an equality) was no refutation target at all —
   now encoded as the "disequality" `(P, True)` with wrapper `fun h => hn (of_eq_true h)`, so a
   forward-derived `P = True` closes through the existing path.
+
+## M8 — propagation + solver↔egg breadth, landed
+
+Both recorded M4Parity gaps close (`tests/EgrindTest/M8Prop.lean`); the milestone's two halves:
+
+- **Truth propagation is egg-native — no propagator table port needed.** grind's
+  `Propagate.lean` walks a truth table through `¬/∧/∨/ite` on every merge; egrind gets the same
+  effect from three ingredients already in the architecture: (1) every propositional fact is
+  seeded into egg as a ground fact `P = True` (`hn : ¬P` as `P = False`, via
+  `eq_true`/`eq_false`); (2) the `True`/`False` connective collapse lemmas (`true_and`,
+  `false_or`, `not_true_eq_false`, … — all *equalities* in `Init.SimpLemmas`) join the static
+  rule set, so egg's own saturation does upward *and* downward propagation ((`a ∨ b`) = True`
+  with `a = False` collapses to `b = True` through congruence + `false_or`); (3) a new closure
+  shape — egg merging the `True` and `False` classes — refutes any goal (`Eq.mp (True = False)
+  trivial : False`, the equality chain reconstructed as usual). `ite` propagation stays on the
+  M5 `Classical.em` + `if_pos`/`if_neg` path (an `ite_true` egg rule would need the pattern's
+  `Decidable` instance argument to match the goal term's — it doesn't, structurally).
+- **Reverse solver→egg exchange.** `orderDerivedEqs` runs the Order solver read-only and
+  returns its `pushEq`-derived equalities (antisymmetry); `egrindCore` asserts the genuinely
+  new ones as hypotheses and recurses — egg's congruence closure and every other solver then
+  build on them (`x ≤ y, y ≤ x ⊢ f x = f y` closes with axioms `[propext]` only). Termination:
+  the recursion re-derives the same equalities, finds them present, and moves on.
+- The forward solver→egg direction for AC/ring/linarith/cutsat needs no new plumbing: those
+  drivers already consume the goal context, and equality *facts* flow to them through the
+  context (including M8's derived-equality assertions). What remains theory-specific (Nat
+  offsets, `Module` scalars, `Field` inverses) is M9's per-domain tail.

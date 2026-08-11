@@ -56,7 +56,13 @@ any DB-sourced one — no hardcoded egg rules. -/
 def builtinLemmas : List Name :=
   [``Nat.mul_comm, ``Nat.add_comm, ``Nat.mul_one, ``Nat.one_mul,
    ``Nat.add_zero, ``Nat.zero_add, ``Nat.mul_zero, ``Nat.zero_mul,
-   ``Nat.add_assoc, ``Nat.mul_assoc]
+   ``Nat.add_assoc, ``Nat.mul_assoc,
+   -- M8 truth propagation: `True`/`False` collapse through the propositional connectives.
+   -- With every propositional fact seeded as `P = True` (`¬P` as `P = False`), these rules +
+   -- egg's congruence do grind's upward/downward propagation (`Propagate.lean`) in-graph.
+   ``true_and, ``and_true, ``false_and, ``and_false,
+   ``true_or, ``or_true, ``false_or, ``or_false,
+   ``not_true_eq_false, ``not_false_eq_true]
 
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
 declaration shares an application head with the goal. Returns their declaration names, to be

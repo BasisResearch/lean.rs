@@ -278,6 +278,31 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if p.en.ring     then if ← attempt "CommRing"     (trySolveRing goal)     then return
   if p.en.linarith then if ← attempt "linarith"     (trySolveLinarith goal) then return
   if p.en.lia      then if ← attempt "cutsat (lia)" (trySolveCutsat goal)   then return
+  -- M8 reverse exchange: equalities a solver *derives* without closing (Order's antisymmetry
+  -- `pushEq`) become hypotheses, so egg's congruence closure and the other solvers can build
+  -- on them (`x ≤ y, y ≤ x ⊢ f x = f y`). Only genuinely new equalities are asserted, so the
+  -- recursion re-derives them, finds them present, and moves on — terminating.
+  if p.en.order then
+    let fresh ← goal.withContext do
+      let eqs ← try orderDerivedEqs goal catch _ => pure #[]
+      let mut fresh : Array (Expr × Expr) := #[]
+      for (a, b, pf) in eqs do
+        let ty ← mkEq a b
+        let mut dup := false
+        for ldecl in ← getLCtx do
+          if !ldecl.isImplementationDetail && (← instantiateMVars ldecl.type) == ty then
+            dup := true
+        unless dup do fresh := fresh.push (ty, pf)
+      pure fresh
+    if fresh.size > 0 then
+      trace[Egrind] "asserting {fresh.size} solver-derived equality(ies)"
+      let mut goal := goal
+      for (ty, pf) in fresh do
+        goal ← goal.assert `heqd ty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
   if ← trySaturateClose goal (caps := p.caps) (onlyLocal := p.onlyLocal)
       (extras := p.extras) (erased := p.erased) then

@@ -541,7 +541,7 @@ def closeProp (target : Expr) (starget sTrue : Sexp) (st : Loop) : MetaM (Option
 `goal` and returns `true` on closure; `false` at a fixpoint or the round cap. -/
 partial def satLoop (goal : MVarId) (target : Expr)
     (goalEq? : Option (Expr × Expr × Sexp × Sexp))
-    (goalProp? : Option (Expr × Sexp)) (sTrue : Sexp)
+    (goalProp? : Option (Expr × Sexp)) (sTrue sFalse : Sexp)
     (neqs : Array (Expr × Expr × Expr × Sexp × Sexp))
     (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat) : MetaM Bool := do
   st.eg.saturate_with caps.iters caps.nodes caps.seconds
@@ -553,6 +553,17 @@ partial def satLoop (goal : MVarId) (target : Expr)
       goal.assign pf; return true
   for (a, b, hproof, sa, sb) in neqs do
     if let some pf ← closeRefutation a b hproof sa sb target st then
+      goal.assign pf; return true
+  -- M8: a truth-value clash — egg merged the `True` and `False` classes (e.g. `P = True` from a
+  -- fact and `P = False` propagated from `¬P`) — refutes any goal outright.
+  if ← st.eg.are_equal sTrue sFalse then
+    let expl ← st.eg.explain sTrue sFalse
+    let (cur, proof) ← reconstruct (mkConst ``True) expl st.hypProofs
+    if ← isDefEq cur (mkConst ``False) then
+      let proofTF ← mkExpectedTypeHint proof (← mkEq (mkConst ``True) (mkConst ``False))
+      let falseProof ← mkAppM ``Eq.mp #[proofTF, mkConst ``True.intro]
+      let pf ← if ← isDefEq target (mkConst ``False) then mkExpectedTypeHint falseProof target
+               else mkExpectedTypeHint (← mkAppOptM ``False.elim #[target, falseProof]) target
       goal.assign pf; return true
   if round ≥ maxRounds then return false
   -- M7c: e-class E-matching — extend this round's search space with egg-*derived*
@@ -594,7 +605,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if let some fact := inst.fact? then st := { st with derived := st.derived.push fact }
   unless newAny do return false
   let stNext ← st.refreshRules
-  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps stNext (round + 1)
+  satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
@@ -607,8 +618,9 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let eg ← EGraph.new
   -- Reify the goal, hypotheses, and disequalities on one shared atom table. A non-equational
   -- goal is also reified as a bare proposition, for forward-to-`True` closure.
-  let ((goalEq?, goalProp?, sTrue, hypInfos, neqs), rstate) ← ReifyM.run do
+  let ((goalEq?, goalProp?, sTrue, sFalse, hypInfos, neqs), rstate) ← ReifyM.run do
     let sTrue ← Egrind.reify (mkConst ``True)
+    let sFalse ← Egrind.reify (mkConst ``False)
     let goalEq? ← match target.eq? with
       | some (_, l, r) => do pure (some (l, r, ← Egrind.reify l, ← Egrind.reify r))
       | none => pure none
@@ -617,7 +629,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
       pure (nm, a, b, pf, ← Egrind.reify a, ← Egrind.reify b)
     let neqs ← facts.neqs.mapM fun (a, b, pf) => do
       pure (a, b, pf, ← Egrind.reify a, ← Egrind.reify b)
-    pure (goalEq?, goalProp?, sTrue, hypInfos, neqs)
+    pure (goalEq?, goalProp?, sTrue, sFalse, hypInfos, neqs)
   -- Local **∀-equation hypotheses** (`h : ∀ xs, l = r`, no `Prop` binders) become egg pattern
   -- rules, exactly like DB lemmas — reified over the *shared* atom table (their bodies mention
   -- goal fvars), named per-hypothesis, and resolved back to the hypothesis's own proof during
@@ -638,10 +650,33 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
         hypRules := hypRules.push r
         hypRuleProofs := hypRuleProofs.push (nm, ldecl.toExpr)
         hri := hri + 1
+  -- M8 truth propagation: seed every propositional fact as `P = True` (`hn : ¬P` as
+  -- `P = False`). Together with the `True`/`False` connective rules (`builtinLemmas`) and
+  -- egg's congruence, this is grind's upward/downward propagation (`Propagate.lean`) done
+  -- in-graph: `(a ∨ b) = True` and `a = False` collapse to `b = True` via `false_or`, etc.
+  let mut propFacts : Array (String × Sexp × Bool × Expr) := #[]  -- (name, sP, isNeg, eqProof)
+  let mut pi := 0
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    unless ← isProp ty do continue
+    if ty.eq?.isSome || ty.isForall then continue   -- equalities are ground rules; ∀s are rules/sources
+    let (isNeg, p) :=
+      if ty.isAppOfArity ``Not 1 then (true, ty.appArg!) else (false, ty)
+    let pfEq ← if isNeg then mkAppM ``eq_false #[ldecl.toExpr]
+               else mkAppM ``eq_true #[ldecl.toExpr]
+    let (sp, rstate') ← ReifyM.run (Egrind.reify p) rstate
+    rstate := rstate'
+    propFacts := propFacts.push (s!"prop{pi}", sp, isNeg, pfEq)
+    pi := pi + 1
   -- Seed the e-graph and assemble the loop's provenance.
   let mut hypProofs : Std.HashMap String Expr := {}
   for (nm, pf) in hypRuleProofs do
     hypProofs := hypProofs.insert nm pf
+  for (nm, sp, isNeg, pfEq) in propFacts do
+    eg.add sp
+    eg.assert nm sp (if isNeg then sFalse else sTrue)
+    hypProofs := hypProofs.insert nm pfEq
   if let some (_, _, sl, sr) := goalEq? then eg.add sl; eg.add sr
   if let some (_, sprop) := goalProp? then eg.add sprop
   for (nm, _, _, pf, sa, sb) in hypInfos do
@@ -680,6 +715,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules
-  satLoop goal target goalEq? goalProp? sTrue neqs maxRounds caps st 0
+  satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0
 
 end Egrind

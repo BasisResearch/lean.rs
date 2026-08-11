@@ -10,11 +10,10 @@ suite and assert `#print axioms` cleanliness across it*. Each theorem below clos
 egg core + a vendored grind theory solver, with a kernel-checked, egg-oracle-free proof; the
 `#print axioms` block at the end pins the whole slice to the standard axiom set.
 
-Goals grind closes that egrind does **not** yet (recorded for honesty, not ported): the
-antisymmetry→congruence chain `x ≤ y → y ≤ x → f x = f y` (grind_10622) — egrind's Order solver
-derives `x = y` but does not yet feed that equality back into egg's congruence closure; and
-disjunctive order goals needing a split whose branches close by `>` over `Nat` (grind_order_2, case
-3). Both are the reverse egg↔solver equality-exchange / split-branch-theory gaps noted in FINDINGS.
+The two goals this file once recorded as *not yet closing* — the antisymmetry→congruence chain
+`x ≤ y → y ≤ x → f x = f y` (grind_10622) and the disjunctive `>`-branch goal (grind_order_2,
+case 3) — both close since M8/M5; they are ported as regression tests in
+`tests/EgrindTest/M8Prop.lean`.
 -/
 
 open Egrind

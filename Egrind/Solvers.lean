@@ -259,6 +259,17 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
     goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
   return true
 
+/-- The equalities grind's Order solver **derives** from the current context (antisymmetry via
+`pushEq`), with their proofs — the reverse solver→egg exchange direction (M8). `egrindCore`
+asserts them as hypotheses, so egg's congruence closure (and every other solver) builds on them:
+`x ≤ y, y ≤ x ⊢ f x = f y` closes by deriving `x = y` here and congruence in egg. -/
+def orderDerivedEqs (goal : MVarId) : MetaM (Array (Expr × Expr × Expr)) := goal.withContext do
+  let some (type, hyps) ← collectOrderHyps | return #[]
+  if hyps.isEmpty then return #[]
+  let eqHyps ← collectEqHyps
+  let (_, gst) ← (runOrderSolver type hyps #[] eqHyps).run
+  return gst.pushedEqs
+
 /-- Spike tactic: close a goal with grind's vendored Order theory solver on the egg-backed shim. -/
 elab "egrind_order" : tactic => do
   let goal ← Elab.Tactic.getMainGoal
