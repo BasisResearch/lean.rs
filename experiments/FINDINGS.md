@@ -558,12 +558,20 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     needs `lia := true` — but grind's linarith `StructId` then *defers* integer types to cutsat, which
     would make `egrind_linarith` over `Int` find no structure. Resolved by patching linarith's
     `isCutsatType` to `false` (egrind dispatches solvers explicitly, so linarith keeps handling `Int`).
-  - **Remaining: a driver-level debugging pass to actually close goals.** With everything building, the
-    driver feeds ordering/equality facts and runs `check`, but goals do not yet close — the constraint
-    reification/assertion flow (`toPolyLe?`/`processNewIntEq` and the `ToIntM` routing that `propagateLt`
-    uses even for `Int`) needs the same reify/instance-check debugging each prior arith solver needed
-    (e.g. CommRing/linarith's `ptrEq`→`isDefEq` fix), just deeper. No design fork — a focused internals
-    pass on the feed→assert→search path.
+  - **Remaining, root cause pinpointed: cutsat's Int-direct path assumes grind's ineq
+    pre-normalization.** With everything building, the driver feeds facts and runs `check` but goals
+    don't yet close. The exact reason: cutsat's `toPolyLe?` (the `Int`-direct `propagateIntLe` path)
+    requires the inequality *already normalized* to `p ≤ 0` — it does `getIntValue? b` on the RHS and
+    bails unless it is the literal `0`. grind's **core normalizer** (a `Simp.Arith.Int` step) rewrites
+    `1 ≤ x` to `1 - x ≤ 0` before the fact ever reaches cutsat's propagator; egrind's shim stubs that
+    normalizer (`preprocess := identity`), so the raw `1 ≤ x` is rejected. (linarith did *not* hit this
+    because its `propagateIntModuleIneq` reifies **both** sides and subtracts — self-normalizing —
+    whereas cutsat's `Int`-direct path offloads normalization to grind's core.) The fix is a focused
+    driver step: normalize each fed ordering fact to `p ≤ 0` (or `p < 0`) with a proof
+    (`Int.sub_nonpos_of_le`-style) before feeding — or route `Int` through the self-normalizing
+    `toLinearExpr`-based assertion. The equality path (`processNewIntEq`, which self-normalizes via
+    `exprAsPoly`) needs a parallel check. **No design fork** — a bounded normalization pass in the
+    cutsat driver is the last mile.
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
