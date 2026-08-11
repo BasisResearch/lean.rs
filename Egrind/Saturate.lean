@@ -471,6 +471,7 @@ structure Loop where
   extras    : List Name := []                   -- tactic-argument lemmas (`egrind [thm, …]`)
   erased    : NameSet := {}                     -- tactic-argument erasures (`egrind [-thm]`)
   hypRules  : Array (String × String × String) := #[]  -- local ∀-equation hyps as egg rules
+  maxInstances : Nat := 1000                    -- grind's `Config.instances` budget (M10)
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
 advanced. -/
@@ -705,6 +706,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     insts := insts ++ is
   let mut newAny := false
   for inst in insts do
+    if st.count ≥ st.maxInstances then break   -- grind's `(instances := n)` budget (M10)
     if st.seen.contains inst.lhs then continue
     st := { st with seen := st.seen.insert inst.lhs, count := st.count + 1 }
     newAny := true
@@ -734,8 +736,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
 def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
-    (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {}) :
-    MetaM Bool := goal.withContext do
+    (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
+    (maxInstances : Nat := 1000) : MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
   -- M9 constructor distinctness: `noConfusion` disequalities between differently-headed
@@ -905,7 +907,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
         | .decl d => !erased.contains d
         | _ => true) <$> gatherStoredThms knownHeads
   let st : Loop := {
-    eg, rstate, hypProofs, known, stored,
+    eg, rstate, hypProofs, known, stored, maxInstances,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
     hypRules }
   let st ← st.refreshRules

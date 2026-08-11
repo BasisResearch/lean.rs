@@ -79,6 +79,10 @@ structure Params where
   splitImp     : Bool := false
   /-- grind's `splitIndPred`: case-split on inductive-predicate hypotheses. -/
   splitIndPred : Bool := false
+  /-- grind's `Config.gen`: maximum E-match generation (egrind: saturation rounds). -/
+  maxGen       : Nat := 8
+  /-- grind's `Config.instances`: maximum E-match instances per branch. -/
+  maxInstances : Nat := 1000
   /-- grind's normalization pipeline (M6): the simp context (`normExt` + grind's config) and
   simprocs (`pushNot`, `Simp.Arith`, …) built once per tactic call by `Grind.getSimpContext`/
   `Grind.getSimprocs`. `none` disables fact normalization. -/
@@ -448,8 +452,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       egrindCore goal p splits resolved
       return
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
-  if ← trySaturateClose goal (caps := p.caps) (onlyLocal := p.onlyLocal)
-      (extras := p.extras) (erased := p.erased) then
+  if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
+      (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
+      (maxInstances := p.maxInstances) then
     trace[Egrind] "closed via the egg saturation core"; return
   -- 3. M5: grind-parity case split — collect candidates (`∨` hyps, `[grind cases]` inductives,
   -- `ite`/`dite` conditions, `match` applications, `splitImp` antecedents), select the best by
@@ -612,6 +617,7 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let p : Params := {
     caps := caps, en := en, onlyLocal := onlyLocal, extras := extras, erased := erased,
     splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred,
+    maxGen := c.gen, maxInstances := c.instances,
     norm? := some (normCtx, normProcs), origGoal? := some origGoal }
   egrindCore goal p (splits := c.splits)
   replaceMainGoal []

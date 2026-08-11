@@ -111,6 +111,66 @@ def greeting : String := \"hi from lean\"
     eprintln!("ok: add_axiom(myAxiom : Nat) — kernel decl add, type_of = {}",
         k.type_of("myAxiom").expect("myAxiom has a type"));
 
+    // ---- nanoda: the pure-Rust kernel, swapped in ---------------------------------
+    // The dependency closure of live constants in lean4export NDJSON, read straight
+    // off the environment's heap — the in-memory replacement for the export-file +
+    // external-comparator pipeline.
+    let export = k.export_lean4export(&["myAxiom"]).expect("export closure of myAxiom");
+    assert!(export.contains("\"axiom\"") && export.contains("\"inductive\""),
+        "closure has the axiom line and the Nat inductive block");
+    eprintln!("ok: export_lean4export(myAxiom) = {} NDJSON lines", export.lines().count());
+
+    // Certify existing constants with nanoda, in-process: the fresh axiom (pulls in
+    // the Nat block) and an elaborated value of a user inductive (Tree block, UInt
+    // literals → the Nat kernel extension, structure projections).
+    let n = k.nanoda_certify(&["myAxiom"]).expect("nanoda certifies myAxiom's closure");
+    eprintln!("ok: nanoda_certify(myAxiom) checked {n} declarations");
+    let n = k.nanoda_certify(&["treeVal"]).expect("nanoda certifies treeVal's closure");
+    eprintln!("ok: nanoda_certify(treeVal) checked {n} declarations");
+    // Stdlib theorems: the closures reach through Eq / brecOn scaffolding, and
+    // `funext`'s proof goes through the `Quot` primitives (the quotient package
+    // is exported as a unit, like lean4export does).
+    let n = k.nanoda_certify(&["Nat.add_comm", "funext"]).expect("nanoda certifies stdlib thms");
+    eprintln!("ok: nanoda_certify(Nat.add_comm, funext) checked {n} declarations");
+
+    // Swap the kernel: subsequent adds skip Lean's C++ kernel (doCheck := false /
+    // debug.skipKernelTC) and are certified by nanoda instead.
+    k.set_kernel_backend(lean_rs::kernel::KernelBackend::Nanoda);
+    k.add_axiom("nanodaAx", "Nat").expect("add_axiom under the nanoda backend");
+    assert!(k.contains("nanodaAx"), "nanoda-certified axiom present");
+    eprintln!("ok: add_axiom under KernelBackend::Nanoda (nanoda checked it, not Lean)");
+
+    // An ill-formed declaration now slips past the (skipped) Lean kernel but is
+    // caught by nanoda, and the environment rolls back: `Nat.succ : Nat → Nat` is
+    // no Sort, so an axiom *typed* by it must be rejected.
+    eprintln!("--- expected nanoda rejection (axiom typed by Nat.succ) follows ---");
+    let bad = k.add_axiom("bogusAx", "Nat.succ");
+    assert!(bad.is_err(), "nanoda rejects an axiom whose type is not a type");
+    assert!(!k.contains("bogusAx"), "rejected declaration rolled back");
+    eprintln!("ok: nanoda rejected an ill-typed declaration; environment rolled back");
+
+    // Elaborate under the nanoda backend: the Lean kernel is off for the whole
+    // module; the named roots and their closures are certified by nanoda — a def,
+    // a proof by rfl, and a *nested* inductive (auxiliary recursors included).
+    k.elaborate_with(
+        "def double (n : Nat) : Nat := n + n\n\
+         theorem double_eq (n : Nat) : double n = n + n := rfl\n\
+         inductive Rose where | node : List Rose → Rose\n\
+         def aRose : Rose := .node []\n",
+    )
+    .main_module("NanodaDemo")
+    .certify(&["double", "double_eq", "aRose"])
+    .run()
+    .expect("nanoda-certified elaboration");
+    assert!(k.contains("double_eq") && k.contains("Rose"), "nanoda-certified decls present");
+    eprintln!("ok: elaborate under KernelBackend::Nanoda — checked by the Rust kernel");
+
+    // With the Lean kernel off, elaboration must name what nanoda should certify.
+    assert!(k.elaborate_with("def unchecked : Nat := 3").run().is_err(),
+        "nanoda backend refuses elaboration with nothing to certify");
+    k.set_kernel_backend(lean_rs::kernel::KernelBackend::Lean);
+    eprintln!("ok: nanoda backend refuses an uncertified elaboration");
+
     // ---- error / edge paths -------------------------------------------------------
     // type_of / eval on an absent constant report cleanly (no crash).
     assert!(k.type_of("noSuchConst").is_none(), "type_of of absent const is None");
@@ -122,13 +182,14 @@ def greeting : String := \"hi from lean\"
     assert!(!k.contains("badAxiom"), "rejected axiom is not added");
 
     // Elaboration of ill-typed source returns Err (errors reported as JSON here, which
-    // also exercises the builder's `json_output` option) and leaves the env intact.
+    // also exercises the builder's `json_output` option) and leaves the env intact —
+    // still the NanodaDemo environment elaborated above.
     eprintln!("--- expected elaboration diagnostics (ill-typed source) follow ---");
     let bad = k.elaborate_with("import LeanRs\ndef oops : Nat := \"not a Nat\"")
         .json_output(true)
         .run();
     assert!(bad.is_err(), "elaborate of ill-typed source should Err");
-    assert!(k.contains("fooVal"), "a failed elaborate leaves the previous env intact");
+    assert!(k.contains("double"), "a failed elaborate leaves the previous env intact");
     eprintln!("ok: error paths (absent const, bad axiom, failed elaborate) handled");
 
     // Builder `olean_out`: emit a module to a temp `.olean` (verifies the FilePath

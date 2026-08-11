@@ -12,6 +12,14 @@ directions.
 * **Lean ← Rust.** Embed the Lean elaborator and kernel as a linear `Kernel`
   resource: import modules, elaborate source, `#eval` constants to live objects,
   and add kernel declarations — all driven from Rust.
+* **Swappable kernel.** Check declarations with
+  [nanoda](https://github.com/ammkrn/nanoda_lib) — a pure-Rust Lean 4 kernel —
+  instead of Lean's built-in C++ one, in-process: no export files on disk, no
+  external comparator run. `k.set_kernel_backend(KernelBackend::Nanoda)` skips
+  the Lean kernel on the add/elaborate path and has nanoda certify the new
+  declarations (rolling back if it rejects them);
+  `k.nanoda_certify(&["Nat.add_comm"])` re-checks anything already in the
+  environment, dependency closure included.
 
 📖 **Documentation:** the [Verso manual](https://basisresearch.github.io/lean.rs/)
 (narrative tutorial) and the
