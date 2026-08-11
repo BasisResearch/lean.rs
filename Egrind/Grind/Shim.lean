@@ -349,10 +349,12 @@ end Egrind.Grind
 
 linarith's structure detection (`StructId`) asks `Cutsat.isSupportedType` whether an integer-like
 type should be routed to the cutsat (`lia`) solver instead of linarith. egrind's linarith slice does
-not wire cutsat, so this returns `false` — linarith handles every detected ordered structure. -/
+not wire cutsat, so this returns `false` — linarith handles every detected ordered structure. (When
+the cutsat solver is vendored, its `ToInt` defines the real `isSupportedType`, superseding this.) -/
 namespace Egrind.Grind.Arith.Cutsat
 open Lean Egrind.Grind
 
 def isSupportedType (_type : Expr) : GoalM Bool := return false
 
 end Egrind.Grind.Arith.Cutsat
+

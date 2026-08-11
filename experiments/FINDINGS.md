@@ -535,13 +535,28 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     now a *known pattern* to watch for in every vendored solver: any `isSameExpr` on a
     *synthesized* (non-goal) instance must become `==`/`isDefEq`.
 
+- **M3-F (cutsat solver) — foundation vendored; core needs a cutsat-specific rename pass.** The
+  integer-LP solver (grind's largest, ~4.7K lines) is scoped and **confirmed feasible** on the same
+  shim (no fundamental change): its heavy `getContext` use is cutsat-internal (its own `ProofM`),
+  `congr` is unused, and the only grind e-graph access (`getENode`) is confined to `Model.lean` — the
+  counterexample path, skippable like `Model`/`MBTC` for the other solvers. Vendored and building:
+  `ToIntInfo` + `Types` (the `Int.Linear` Var/Poly + constraint data model). One **new** vendoring
+  wrinkle surfaced, distinct from CommRing/linarith: cutsat operates on `Int.Linear.Poly`, and many of
+  its `Poly` methods (`isZero`/`pp`/`gcdCoeffs`/`denoteExpr`/…) live in `Init.Data.Int.Linear` (pure,
+  imported — must **not** be renamed) while cutsat *also* re-`_root_`-defines *others* on the same
+  type (which **must** be renamed to avoid the public clash). So the blanket method-rename transform
+  used for CommRing/linarith actively corrupts cutsat's Init-pure `Poly` calls; cutsat needs its own
+  transform that renames *only* the methods it redefines. That analysis (the precise cutsat clash set)
+  is the remaining mechanical step before the core (`Util`/`Var`/`ToInt`/`EqCnstr`/`LeCnstr`/
+  `DvdCnstr`/`Search`/`Proof`/`Internalize`) and driver — no design fork, just careful bookkeeping.
+
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
 CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
-then **cutsat** (the last arith-trio solver; it wraps the now-landed CommRing) on the same shim;
-performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
+then the **cutsat core + driver** (foundation vendored; needs the cutsat-specific method-rename pass
+described above) on the same shim; performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
 test-suite port (M4). **Four solvers (Order, AC, CommRing, linarith) now run vendored-unchanged on
 the one shim** — the "reuse grind's solvers" thesis is demonstrated across graph-, completion-,
 Gröbner-, and Fourier–Motzkin-style engines, with no fundamental design change at any point.
