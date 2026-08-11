@@ -39,13 +39,26 @@ def ruleProof? (rule : String) (hyps : Std.HashMap String Expr) : MetaM (Option 
     return none
 
 /-- egg-child `i` is Lean app-arg `i` (the reifier maps `f a₀ … aₙ` → `(f a₀' … aₙ')` over
-*every* argument), so navigation and positional replacement are uniform over `getAppArgs`. -/
+*every* argument), so navigation and positional replacement are uniform over `getAppArgs` —
+except `ite`/`dite`, reified without their type/`Decidable` children (`[cond, then, else]`). -/
 def childAt? (e : Expr) (i : Nat) : Option Expr :=
-  e.getAppArgs[i]?
+  if e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5 then
+    match i with
+    | 0 => e.getAppArgs[1]?
+    | 1 => e.getAppArgs[3]?
+    | 2 => e.getAppArgs[4]?
+    | _ => none
+  else e.getAppArgs[i]?
 
-/-- Replace the `i`-th argument of an application. -/
+/-- Replace the `i`-th argument of an application (the `ite`/`dite` mapping as `childAt?`). -/
 def setChild (e : Expr) (i : Nat) (c : Expr) : Expr :=
-  mkAppN e.getAppFn (e.getAppArgs.set! i c)
+  if e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5 then
+    match i with
+    | 0 => mkAppN e.getAppFn (e.getAppArgs.set! 1 c)
+    | 1 => mkAppN e.getAppFn (e.getAppArgs.set! 3 c)
+    | 2 => mkAppN e.getAppFn (e.getAppArgs.set! 4 c)
+    | _ => e
+  else mkAppN e.getAppFn (e.getAppArgs.set! i c)
 
 /-- Navigate `e` down `path` (egg child indices) to the subterm at the rewrite site. -/
 def navigate (e : Expr) : List Nat → MetaM Expr
@@ -87,6 +100,38 @@ def unifyPattern (pat sub : Expr) : MetaM Bool := do
     return true
   if ← checkpointDefEq tryFO then return true
   checkpointDefEq <| isDefEq pat sub
+
+/-- Lift `eq : site = next` at `path` within `cur` to a whole-term equality, folding up the
+path with positional congruence — except at an `ite` **condition** boundary, where the
+`Decidable` instance argument depends on the condition: a positional motive is ill-typed
+there (the instance still mentions the old condition), so the step is wrapped with
+`ite_congr` and the instance re-synthesized for the new condition (M11). -/
+partial def liftEq (cur : Expr) (path : List Nat) (next : Expr) (eq : Expr) :
+    MetaM (Expr × Expr) := do
+  match path with
+  | [] => return (next, eq)
+  | i :: rest => do
+    let some c := childAt? cur i
+      | throwError "egrind reconstruct: bad path at{indentExpr cur}"
+    let (c', ceq) ← liftEq c rest next eq
+    if cur.isAppOfArity ``ite 5 && i == 0 then
+      let args := cur.getAppArgs
+      let newInst ← synthInstance (mkApp (mkConst ``Decidable) c')
+      let cur' := mkAppN cur.getAppFn ((args.set! 1 c').set! 2 newInst)
+      let h2 ← withLocalDeclD `hc c' fun hc => do
+        mkLambdaFVars #[hc] (← mkEqRefl args[3]!)
+      let h3 ← withLocalDeclD `hnc (mkNot c') fun hnc => do
+        mkLambdaFVars #[hnc] (← mkEqRefl args[4]!)
+      -- `@ite_congr α b c x y u v s inst h₁ h₂ h₃` — the old-side instance `s` is a strict
+      -- implicit nothing forces, so both instances are supplied explicitly.
+      return (cur', ← mkAppOptM ``ite_congr
+        #[none, none, none, none, none, none, none,
+          some args[2]!, some newInst, some ceq, some h2, some h3])
+    else
+      let cur' := setChild cur i c'
+      let ty ← inferType c
+      let motive := mkLambda `x .default ty (setChild cur i (mkBVar 0))
+      return (cur', ← mkCongrArg motive ceq)
 
 /-- Apply one explanation step to `cur`: at `path`, use `rule` (forward/backward) to rewrite the
 site, and lift the site equality to the whole term. Returns the rewritten term and a proof
@@ -134,13 +179,7 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
           mv.mvarId!.assign inst
   let nextSite ← instantiateMVars otherSide
   let siteEq ← instantiateMVars siteProof  -- : site = nextSite
-  let next ← replaceAtPath cur path nextSite
-  -- Lift `siteEq` to `cur = next` by congruence through the motive `fun x => cur[path ← x]`.
-  let ty ← inferType site
-  let motiveBody ← replaceAtPath cur path (mkBVar 0)
-  let motive := mkLambda `x .default ty motiveBody
-  let stepProof ← mkCongrArg motive siteEq
-  return (next, stepProof)
+  liftEq cur path nextSite siteEq
 
 /-- Reconstruct a kernel-checked proof of `lhs = <egg's final term>` by replaying every step of
 egg's explanation onto the real `lhs : Expr`. `hyps` gives the proof term for each rule that is

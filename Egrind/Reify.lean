@@ -100,6 +100,14 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
     if e.isApp then
       let fn := e.getAppFn
       let args := e.getAppArgs
+      -- `ite`/`dite` reify WITHOUT their type/`Decidable` children: a rewrite inside the
+      -- instance argument is ill-typed until the condition child catches up, so egg must not
+      -- see the instance at all (replay re-synthesizes it via `ite_congr` when the condition
+      -- changes). Children: [cond, then, else] — `childAt?`/`setChild` know this mapping.
+      if (e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5) then
+        let op := if e.isAppOfArity ``ite 5 then "ITE" else "DITE"
+        let children ← [args[1]!, args[3]!, args[4]!].mapM (reifyWith patVar?)
+        return Sexp.mk op children
       match fn with
       | .const n _ =>
         recordSym (symOfName n) fn
