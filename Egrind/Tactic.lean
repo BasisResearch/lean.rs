@@ -359,11 +359,15 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | (``Ne, #[t, a, b]) => some (t, 3) |>.map fun x => (x.1, x.2)
           | _ => none
         let some (t, k) := sideTy? | continue
-        let .const tn _ := t | continue
-        let some (_, ns) := uintTys.find? (·.1 == tn) | continue
+        -- `UIntN`/`USize` are constants; `BitVec n` is an application — both bridge (M13's
+        -- `toNat` tier reuses this block with BitVec's `le_def`/`lt_def`).
+        let ns? : Option (Name × Bool) := match t with
+          | .const tn _ => (uintTys.find? (·.1 == tn)).map fun (_, ns) => (ns, false)
+          | _ => if t.isAppOf ``BitVec then some (``BitVec, true) else none
+        let some (ns, isBv) := ns? | continue
         let img? ← match k with
-          | 0 => mkIff2 (ns ++ `le_iff_toNat_le) pf ty
-          | 1 => mkIff2 (ns ++ `lt_iff_toNat_lt) pf ty
+          | 0 => mkIff2 (if isBv then ns ++ `le_def else ns ++ `le_iff_toNat_le) pf ty
+          | 1 => mkIff2 (if isBv then ns ++ `lt_def else ns ++ `lt_iff_toNat_lt) pf ty
           | 2 => try pure (some (← mkAppM ``congrArg #[mkConst (ns ++ `toNat), pf]))
                  catch _ => pure none
           | _ => (do   -- `a ≠ b` via `toNat_inj.mp`
