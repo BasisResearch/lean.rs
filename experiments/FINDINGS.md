@@ -1135,3 +1135,8 @@ Corpus v14: **70/341 strict PASS** (+33 message-text-only ≈ 103 effective), mo
   needs `f a = f b` as a ground merge, not `f a + -1 * f b = 0`); every arithmetic spelling
   matters (`Int.cast` is its own def — missing it from the head list silently regressed the
   cast files).
+
+Corpus v15: **72/341 strict** (+33 message-only ≈ 105 effective), still monotone. New:
+`egrind [I]` with `I` an inductive contributes its constructors as intro rules, and
+premiseless prop rules (constructor facts `Foo.one : Foo 1`, ∀-facts `∀ n, P (f n)`) seed
+directly / instantiate by conclusion matching.
