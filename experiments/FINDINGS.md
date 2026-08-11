@@ -678,7 +678,19 @@ Done:
   (`[propext, Classical.choice, Quot.sound]`, no egg oracle / `sorryAx`) of a representative theorem
   per solver via `#guard_msgs`, so any trusted-axiom regression fails the build.
 
+- **Performance vs grind (measured).** `tests/EgrindTest/Bench{Grind,Egrind,Base}.lean`: paired
+  modules over the same 48 goals (order/bound/cutsat/linarith/ring/AC), each closed by `grind` vs the
+  integrated `egrind`, plus an import-only floor. Clean re-elaboration (`find .lake/build -path
+  '*EgrindTest/BenchX.*' -delete; time lake build EgrindTest.BenchX`) at N=24 (144 goals), minus the
+  ~0.75 s `BenchBase` floor: **grind ≈ 2.4 ms/goal, egrind ≈ 34 ms/goal (~14×)**. The gap is a
+  *constant factor*, not pathological growth: egrind's cost is dominated by the egg e-graph
+  round-trip that `trySaturateClose` runs on *every* goal before the theory solvers, and the
+  coarse-grained batch-assert/one-saturate/read-back handle keeps FFI off the per-merge hot path (a
+  chatty per-merge FFI would have made this superlinear). ~34 ms/goal is interactively fine.
+  (Caveat: the `lean` *interpreter* — `lake env lean file.lean` — does **not** link the Rust
+  staticlib, so egg FFI symbols are absent there; benchmarks and the egg path must run under `lake
+  build`, which links it.)
+
 Remaining M4: surface egg's caps as **tactic options** (needs `egrind (iters := …)` syntax + FFI
-threading; explicit `Runner` caps are the internal guard today); a **performance** benchmark vs grind
-(the coarse-grained batch-assert/one-saturate/read-back handle is in place — now measure); and broader
-**parity** (a larger grind test-suite port, `grind only`, config-flag/diagnostics parity).
+threading; explicit `Runner` caps are the internal guard today); and broader **parity** (a larger
+grind test-suite port, `grind only`, config-flag/diagnostics parity).
