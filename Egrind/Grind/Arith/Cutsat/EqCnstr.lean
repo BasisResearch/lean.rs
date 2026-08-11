@@ -274,7 +274,7 @@ private def propagateNonlinearPow (x : Var) : GoalM Bool := do
   c'.assert
   return true
 
-@[export lean_cutsat_propagate_nonlinear]
+@[export egrind_cutsat_propagate_nonlinear]
 def propagateNonlinearTermImpl (y : Var) (x : Var) : GoalM Bool := do
   unless (← isVarEqConst? y).isSome do return false
   match_expr (← getVar x) with
@@ -336,7 +336,7 @@ partial def _root_.Int.Linear.Poly.updateOccsForElimEqC (p : Poly) (x : Var) : G
     go p
   go p
 
-@[export lean_grind_cutsat_assert_eq]
+@[export egrind_cutsat_assert_eq]
 def EqCnstr.assertImpl (c : EqCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
   pure ()

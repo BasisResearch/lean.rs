@@ -41,7 +41,7 @@ def inconsistent : GoalM Bool := do
   return (← get').conflict?.isSome
 
 /-- Creates a new variable in the cutsat module. -/
-@[extern "lean_grind_cutsat_mk_var"] -- forward definition
+@[extern "egrind_cutsat_mk_var"] -- forward definition
 opaque mkVar (e : Expr) : GoalM Var
 
 def getVars : GoalM (PArray Expr) :=
@@ -61,7 +61,7 @@ def isIntTerm (e : Expr) : GoalM Bool :=
 def eliminated (x : Var) : GoalM Bool :=
   return (← get').elimEqs[x]!.isSome
 
-@[extern "lean_grind_cutsat_assert_eq"] -- forward definition
+@[extern "egrind_cutsat_assert_eq"] -- forward definition
 opaque EqCnstr.assert (c : EqCnstr) : GoalM Unit
 
 /-- Resets the assignment of any variable bigger or equal to `x`. -/
@@ -113,7 +113,7 @@ def DiseqCnstr.throwUnexpected (c : DiseqCnstr) : GoalM α := do
 def DiseqCnstr.denoteExpr (c : DiseqCnstr) : GoalM Expr := do
   return mkNot (mkIntEq (← c.p.denoteExprPrimeC) (mkIntLit 0))
 
-@[extern "lean_grind_cutsat_assert_le"] -- forward definition
+@[extern "egrind_cutsat_assert_le"] -- forward definition
 opaque LeCnstr.assert (c : LeCnstr) : GoalM Unit
 
 def LeCnstr.isTrivial (c : LeCnstr) : Bool :=

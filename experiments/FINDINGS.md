@@ -579,6 +579,18 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     `Int`-equality reification gate — one layer deeper than fact-feeding. Still **no design fork**:
     the shim's `closeGoal`/state are wired (the other four solvers close through them); cutsat's
     search loop just needs the reify/propagation debugging carried one level further.
+  - **A genuinely new vendoring hazard unique to cutsat: C-symbol clashes.** cutsat resolves its
+    cross-file mutual recursion with `@[extern "lean_grind_cutsat_…"] opaque` *forward* declarations
+    (`Util` declares `opaque LeCnstr.assert`/`mkVar`/`EqCnstr.assert`) paired with `@[export
+    lean_grind_cutsat_…]` implementations in later files (`LeCnstr`/`EqCnstr`/`Var`). Those C-symbol
+    names **collide with grind's own** (compiled into the toolchain, loaded via `import Lean`), so
+    egrind's `opaque` forward-decls would dispatch at runtime to *grind's* native code — operating on
+    grind's `GoalM` state, not egrind's shim — silently no-op'ing the vendored logic. This is the
+    C-level analogue of the public-Lean-name clashes, and the fix is the same: **rename the C symbols**
+    (`lean_grind_cutsat_*`/`lean_cutsat_*` → `egrind_cutsat_*`) consistently across the `@[extern]`/
+    `@[export]` pairs, so egrind's opaque decls bind to egrind's own exports. Done in
+    `scripts/vendor_cutsat.sh`. (No prior solver used `@[extern]`/`@[export]` for its `assert`, so this
+    hazard first appears at cutsat — worth flagging for the re-vendor drift check.)
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`

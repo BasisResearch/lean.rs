@@ -18,6 +18,8 @@ awk '!/^module$/ && !/^prelude$/ && !/^public section$/' "$src" \
    s/Lean\.Meta\.Grind\.Arith\.Cutsat/Egrind.Grind.Arith.Cutsat/g;
    s/Lean\.Meta\.Grind\.Arith/Egrind.Grind.Arith/g;
    s/\bGrindM\b/GoalM/g;
+   s/lean_grind_cutsat_/egrind_cutsat_/g;
+   s/lean_cutsat_/egrind_cutsat_/g;
    s/\bupdateOccsForElimEq\b/updateOccsForElimEqC/g;
    s/\bdenoteExprUsingCurrVars\b/denoteExprUsingCurrVarsC/g;
    s/\bcheckNoElimVars\b/checkNoElimVarsC/g;
