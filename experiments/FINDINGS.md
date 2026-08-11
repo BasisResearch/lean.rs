@@ -389,9 +389,25 @@ straight to the goal — is the same recorder, wired to `EGraph.assert` instead;
 solver needs it.)
 
 **Still deferred (next M3 steps, no design fork in sight):** offset/ring support (`ringId?`) and
-grind's automatic structure detection; then the other four solvers (AC — a Knuth-Bendix completion
-solver — then the arith trio) on the same shim. AC/arith reason over the e-graph, so they lean on
-this (now bidirectional) equality exchange, unlike pure Order.
+grind's automatic structure detection; then the other four solvers (AC, then the arith trio) on the
+same shim. AC/arith reason over the e-graph, so they lean on this (now bidirectional) equality
+exchange, unlike pure Order.
+
+*Scoping the next solver (AC), from a source read (v4.29.1, `Grind/AC/`):* the shim **already
+covers AC's core coupling** — AC uses the same `SolverExtension State`/`GoalM`/`get'`/`modify'` the
+Order slice does, and feeds core through the same `pushEq`/`closeGoal`/`isEqv` the shim provides.
+The genuinely new work is AC-specific, not shim-level: (1) the **AC-operator model** (`Init.Grind.AC`
++ `asACExpr`/internalization — recognizing which `HMul`/`HAdd`/user op is associative-commutative
+via instances, and reifying a term into `AC.Seq`); (2) the **completion core** (`Seq`/`Eq` —
+superposition/Knuth-Bendix over the `EqCnstr` queue), which is self-contained like Order's graph;
+(3) **`EqCnstrProof` interpretation** (`AC/Proof.lean`, 287 lines) — a richer derivation tree than
+Order's straight-line proofs, but self-contained over `Init.Grind.AC` lemmas (same soundness shape:
+no grind proof-core needed). The driver would `asACExpr` the goal's AC terms, feed the goal's
+equalities via `processNewEq`, run completion, and read back the derived equality/`False` — the same
+driver-fed pattern Order used, now leaning on the bidirectional exchange. AC is thus a
+~1700-line but **mechanically similar** next milestone, with no new design fork in sight. The arith
+trio (linarith/cutsat/comm-ring) is larger (cutsat wraps CommRing) but the M0 audit already bounded
+its closure; same shim, same pattern.
 
 ## Status (this session)
 
