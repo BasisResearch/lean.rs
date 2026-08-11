@@ -1140,3 +1140,6 @@ Corpus v15: **72/341 strict** (+33 message-only ≈ 105 effective), still monoto
 `egrind [I]` with `I` an inductive contributes its constructors as intro rules, and
 premiseless prop rules (constructor facts `Foo.one : Foo 1`, ∀-facts `∀ n, P (f n)`) seed
 directly / instantiate by conclusion matching.
+
+Corpus v16: **73/341 strict** (+33 message-only ≈ 106 effective). Local `Function.Injective`
+hypotheses now feed the inj propagator alongside the `@[grind inj]` DB.
