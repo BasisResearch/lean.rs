@@ -287,8 +287,19 @@ impl EGraph {
         let mut inner = self.inner.borrow_mut();
         let EGraphInner { egraph, rules, facts } = &mut *inner;
         let taken = std::mem::replace(egraph, EGraphInner::fresh_egraph());
-        let runner = Runner::default().with_egraph(taken).run(rules.iter().chain(facts.iter()));
-        *egraph = runner.egraph;
+        // M4 elab-time panic-safety: `Runner::run` already bounds work by egg's default
+        // iteration/node/time caps (the runaway guard), but egg internals could still `panic!` on
+        // pathological input. Catch it at this FFI boundary so a panic *degrades* to the fresh
+        // (empty) e-graph left by the `replace` above — `are_equal` then returns `false` and the
+        // tactic fails cleanly — instead of unwinding across the C ABI into the Lean elaborator and
+        // aborting compilation. (`AssertUnwindSafe`: on panic the borrow is dropped and the handle's
+        // only observable state is the empty e-graph, so there is no broken invariant to witness.)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Runner::default().with_egraph(taken).run(rules.iter().chain(facts.iter())).egraph
+        }));
+        if let Ok(eg) = result {
+            *egraph = eg;
+        }
     }
 
     /// Are `a` and `b` in the same e-class now? Adds them if absent and rebuilds congruence
