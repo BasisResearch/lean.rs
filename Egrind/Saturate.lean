@@ -47,6 +47,50 @@ structure MatchInst where
   eqProof : Expr                    -- proof of `lhs = rhs`
   fact?   : Option (Expr × Expr) := none  -- (prop, proof) for forward-derived facts
 
+/-- Prove a **match-overlap condition** `∀ …, x₁ = pat₁ → … → False` (M10, grind's
+`MatchCond.lean`): after introducing the binders, find an equation whose LHS has a *known*
+value in the context (`x = c`) conflicting with the pattern — different constructors
+(`noConfusion`) or decidably distinct closed values — and close `False` from the clash. This
+is how a `match` congruence equation's overlap premises discharge when `casesMatch` did not
+provide them as hypotheses. -/
+def proveMatchCond? (ty : Expr) : MetaM (Option Expr) := do
+  let ty := if ty.isAppOfArity ``Lean.Grind.PreMatchCond 1 then ty.appArg! else ty
+  unless Lean.Meta.Grind.isMatchCondCandidate ty do return none
+  if ty.hasExprMVar then return none
+  let env ← getEnv
+  let isCtor (n : Name) : Bool := match env.find? n with
+    | some (.ctorInfo _) => true
+    | _ => false
+  forallTelescope ty fun xs body => do
+    unless body.isConstOf ``False do return none
+    for x in xs do
+      let xty ← instantiateMVars (← inferType x)
+      let some (_, l, r) := xty.eq? | continue
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let hty ← instantiateMVars ldecl.type
+        let some (_, hl, hr) := hty.eq? | continue
+        unless hl == l do continue
+        -- `hr` (the known value) vs `r` (the pattern instance): a decidable clash?
+        let pf? ← try
+          let eqCR ← mkEqTrans (← mkEqSymm ldecl.toExpr) x   -- : hr = r
+          match hr.getAppFn.constName?, r.getAppFn.constName? with
+          | some c1, some c2 =>
+            if c1 != c2 && isCtor c1 && isCtor c2 then
+              pure (some (← mkNoConfusion (mkConst ``False) eqCR))
+            else pure none
+          | _, _ =>
+            if !hr.hasFVar && !r.hasFVar then
+              let ne ← mkAppM ``Ne #[hr, r]
+              let dp ← mkDecideProof ne
+              Meta.check dp
+              pure (some (mkApp dp eqCR))
+            else pure none
+        catch _ => pure none
+        if let some fls := pf? then
+          return some (← mkLambdaFVars xs fls)
+    return none
+
 /-- Discharge a premise `ty` (which may still carry pattern metavariables — unification binds
 them): a matching local hypothesis, a matching **derived** fact from an earlier round, a
 reflexivity-provable equation (`a = b` with the sides unifiable — how a `match` congruence
@@ -69,6 +113,7 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr))
       let b ← instantiateMVars b
       unless a.hasExprMVar || b.hasExprMVar do
         if let some pf ← prover a b then return some pf
+  if let some pf ← proveMatchCond? (← instantiateMVars ty) then return some pf
   if !(← instantiateMVars ty).hasExprMVar then
     try
       -- `mkDecideProof` does not itself verify that `decide ty` evaluates to `true` (an open
