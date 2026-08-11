@@ -69,6 +69,25 @@ partial def replaceAtPath (e : Expr) (path : List Nat) (repl : Expr) : MetaM Exp
 def parsePath (s : String) : List Nat :=
   if s.isEmpty then [] else (s.splitOn "/").filterMap (·.toNat?)
 
+/-- Unify a theorem's LHS pattern with a goal subterm. When both sides are applications of the
+same constant, unify **argument-wise first**: plain `isDefEq` eagerly *reduces* a ground redex
+(e.g. a `match` application whose discriminant is a constructor collapses by iota) instead of
+assigning the pattern's metavariables, so a matcher-headed pattern would never match its own
+redex. Falls back to full `isDefEq`. Both attempts are checkpointed (no partial assignments
+leak on failure). -/
+def unifyPattern (pat sub : Expr) : MetaM Bool := do
+  let tryFO : MetaM Bool := do
+    let .const pn plvls := pat.getAppFn | return false
+    let .const sn slvls := sub.getAppFn | return false
+    unless pn == sn && pat.getAppNumArgs == sub.getAppNumArgs do return false
+    for pl in plvls, sl in slvls do
+      unless ← isLevelDefEq pl sl do return false
+    for pa in pat.getAppArgs, sa in sub.getAppArgs do
+      unless ← isDefEq pa sa do return false
+    return true
+  if ← checkpointDefEq tryFO then return true
+  checkpointDefEq <| isDefEq pat sub
+
 /-- Apply one explanation step to `cur`: at `path`, use `rule` (forward/backward) to rewrite the
 site, and lift the site equality to the whole term. Returns the rewritten term and a proof
 `cur = next`. -/
@@ -76,6 +95,17 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
     (hyps : Std.HashMap String Expr) : MetaM (Expr × Expr) := do
   let some lem ← ruleProof? rule hyps
     | throwError "egrind reconstruct: no Lean proof for egg rule `{rule}`"
+  -- Synthesized projection rules are closed, universe-*parametric* lambdas, but egg patterns
+  -- are level-erased — one pattern (and so one rule name) serves every instantiation the goal
+  -- mentions (`Prod.{u,v}` and `Prod.{v,u}` both occur around `Prod.swap`). Generalize the
+  -- stored proof's level params to fresh metavariables so the site match picks the right one.
+  let lem ← if rule.startsWith "projrule" then do
+      let lvlParams := (collectLevelParams {} lem).params
+      if lvlParams.isEmpty then pure lem
+      else do
+        let fresh ← lvlParams.toList.mapM fun _ => mkFreshLevelMVar
+        pure (lem.instantiateLevelParams lvlParams.toList fresh)
+    else pure lem
   let site ← navigate cur path
   -- Instantiate the equation's binders with metavariables; `L = R` is its equation.
   let (mvars, _, body) ← forallMetaTelescope (← inferType lem)
@@ -86,7 +116,9 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
   -- Forward: the site matches the lemma LHS and rewrites to the RHS; backward: the reverse.
   let (matchSide, otherSide, siteProof) :=
     if fwd then (lhs, rhs, lemApp) else (rhs, lhs, lemSymm)
-  unless (← isDefEq matchSide site) do
+  -- FO-first matching (`unifyPattern`): plain `isDefEq` eagerly iota-reduces a ground
+  -- proj-of-ctor / match redex at the site instead of assigning the lemma's metavariables.
+  unless (← unifyPattern matchSide site) do
     throwError "egrind reconstruct: rule `{rule}` {if fwd then "LHS" else "RHS"} \
       {indentExpr matchSide}\ndoes not match the site{indentExpr site}"
   let nextSite ← instantiateMVars otherSide

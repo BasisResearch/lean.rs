@@ -47,25 +47,6 @@ structure MatchInst where
   eqProof : Expr                    -- proof of `lhs = rhs`
   fact?   : Option (Expr × Expr) := none  -- (prop, proof) for forward-derived facts
 
-/-- Unify a theorem's LHS pattern with a goal subterm. When both sides are applications of the
-same constant, unify **argument-wise first**: plain `isDefEq` eagerly *reduces* a ground redex
-(e.g. a `match` application whose discriminant is a constructor collapses by iota) instead of
-assigning the pattern's metavariables, so a matcher-headed pattern would never match its own
-redex. Falls back to full `isDefEq`. Both attempts are checkpointed (no partial assignments
-leak on failure). -/
-def unifyPattern (pat sub : Expr) : MetaM Bool := do
-  let tryFO : MetaM Bool := do
-    let .const pn plvls := pat.getAppFn | return false
-    let .const sn slvls := sub.getAppFn | return false
-    unless pn == sn && pat.getAppNumArgs == sub.getAppNumArgs do return false
-    for pl in plvls, sl in slvls do
-      unless ← isLevelDefEq pl sl do return false
-    for pa in pat.getAppArgs, sa in sub.getAppArgs do
-      unless ← isDefEq pa sa do return false
-    return true
-  if ← checkpointDefEq tryFO then return true
-  checkpointDefEq <| isDefEq pat sub
-
 /-- Discharge a premise `ty` (which may still carry pattern metavariables — unification binds
 them): a matching local hypothesis, a matching **derived** fact from an earlier round, a
 reflexivity-provable equation (`a = b` with the sides unifiable — how a `match` congruence
@@ -745,8 +726,12 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
           if info.numParams + i < xs.size then
             let lhs := mkAppN (mkConst projFn lvls) (params.push inst)
             let rhs := xs[info.numParams + i]!
-            let ty ← mkForallFVars xs (← mkEq lhs rhs)
-            let pf ← mkLambdaFVars xs (← mkEqRefl lhs)
+            let eqTy ← mkEq lhs rhs
+            let ty ← mkForallFVars xs eqTy
+            -- Ascribe `lhs = rhs`: a bare `Eq.refl lhs` *infers* as `lhs = lhs`, and replay
+            -- (`applyStep`) reads the equation off the proof's type — the un-reduced RHS would
+            -- desynchronize the replayed term from egg's expected next term.
+            let pf ← mkLambdaFVars xs (← mkExpectedTypeHint (← mkEqRefl lhs) eqTy)
             pairs := pairs.push (ty, pf)
         pure pairs
     catch _ => pure #[]
