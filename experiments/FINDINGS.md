@@ -1245,3 +1245,10 @@ Session arc: **48 → 75 strict over 27 monotone sweeps**; mathlib 92 → 120. C
 M13 tier 1 (BitVec toNat), M14 funext+funCC, M15 DB cache + round gating. Remaining: M13
 testBit tier, M14 pattern-priority modifiers, M15 satLoop profiling (the ~112 s List-file
 item), M16 last mile.
+
+**M15 profile (measured):** a failing List-class goal costs ~383 ms in `egrindTac` (a closing
+one ~93 ms); the ~112 s file cost is the *recursion multiplier* — `by_contra` re-runs the full
+pipeline with one extra hypothesis, and split branches each pay the leaf again. The next M15
+step is multiplier-side (memoize the solver/egg attempt across the `by_contra` boundary, or
+carry the egg state into the negated attempt) rather than leaf-side. Leaf breakdown pending
+(`buildRuleSet` reify per refresh is the suspected term).
