@@ -31,10 +31,15 @@ set_option trace.Egrind true in
 theorem diag_order (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : False := by
   egrind
 
-/-- trace: [Egrind] closed by the cutsat (lia) solver -/
+-- (M6 note: a single-hypothesis parity conflict like `x + x = 1` is now refuted by grind's
+-- *normalizer* itself; the two-hypothesis form below still needs cutsat's divisibility search.)
+/--
+trace: [Egrind] normalized goal/hypotheses (grind normExt + simprocs)
+[Egrind] closed by the cutsat (lia) solver
+-/
 #guard_msgs in
 set_option trace.Egrind true in
-theorem diag_cutsat (x : Int) (h : x + x = 1) : False := by
+theorem diag_cutsat (x y : Int) (h1 : x + x = y) (h2 : y = 1) : False := by
   egrind
 
 /-- trace: [Egrind] closed via the egg saturation core -/

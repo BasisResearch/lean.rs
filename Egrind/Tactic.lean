@@ -79,6 +79,14 @@ structure Params where
   splitImp     : Bool := false
   /-- grind's `splitIndPred`: case-split on inductive-predicate hypotheses. -/
   splitIndPred : Bool := false
+  /-- grind's normalization pipeline (M6): the simp context (`normExt` + grind's config) and
+  simprocs (`pushNot`, `Simp.Arith`, …) built once per tactic call by `Grind.getSimpContext`/
+  `Grind.getSimprocs`. `none` disables fact normalization. -/
+  norm? : Option (Simp.Context × Simp.SimprocsArray) := none
+  /-- The goal as the user wrote it, for error reporting — normalization/`by_contra` may have
+  rewritten the live goal into a shape (`False`, a normal form) that would make the failure
+  message unrecognizable. -/
+  origGoal? : Option Expr := none
 
 /-- Close `goal`: run grind's refutation preamble (intro/destructure/negation-pushing/modus
 ponens), the vendored theory solvers, the egg saturation core, then — if all fail — a
@@ -135,6 +143,59 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     trace[Egrind] "introduced {intd.size} binder(s)"
     egrindCore goal p splits resolved
     return
+  -- 1a. **grind's normalization** (M6): rewrite the goal and every propositional hypothesis
+  -- with grind's own pipeline — the `normExt` simp set plus grind's simprocs (`pushNot`,
+  -- `Simp.Arith` int/nat normal forms, `GE`/`GT`/`Ne` unfolding, …), reached through the
+  -- toolchain's *public* `Grind.getSimpContext`/`Grind.getSimprocs`. Every rewrite carries a
+  -- simp proof (`applySimpResultTo…` composes it into the goal), so soundness is untouched.
+  -- simp is a fixpoint, so on re-entry nothing changes and the recursion terminates.
+  -- Top-level order constraints are exempt: `Simp.Arith` would linearize `a ≤ b` into its
+  -- `p ≤ 0` normal form, whose proof no longer has the edge shape the vendored Order solver's
+  -- proof composition needs (and egrind's cutsat driver already self-normalizes raw `≤`/`<`).
+  -- Everything else — `GE`/`GT`/`Ne` unfolding, `¬`-pushing, `Nat.succ`, ground reduction —
+  -- normalizes as in grind.
+  let isOrderShaped : Expr → Bool := fun ty =>
+    ty.isAppOfArity ``LE.le 4 || ty.isAppOfArity ``LT.lt 4
+  if let some (ctx, procs) := p.norm? then
+    let mut goal := goal
+    let mut changed := false
+    let fvarIds ← goal.withContext do
+      let mut a : Array FVarId := #[]
+      for ldecl in ← getLCtx do
+        unless ldecl.isImplementationDetail do a := a.push ldecl.fvarId
+      pure a
+    for fid in fvarIds do
+      let r? ← goal.withContext do
+        let ty ← instantiateMVars (← fid.getDecl).type
+        if isOrderShaped ty then return none
+        unless ← isProp ty do return none
+        let (r, _) ← Meta.simp ty ctx procs
+        if r.expr == ty then return none
+        pure (some r)
+      if let some r := r? then
+        -- `applySimpResultToLocalDecl` assumes the caller is already inside the goal's local
+        -- context (its docstring's contract) — without this, an `intro`'d hypothesis's fvar
+        -- is unknown in the ambient context and the call throws.
+        match ← goal.withContext <| applySimpResultToLocalDecl goal fid r (mayCloseGoal := true) with
+        | none =>
+          trace[Egrind] "normalization closed the goal (hypothesis became False)"
+          return
+        | some (_, goal') => goal := goal'; changed := true
+    let tgtBefore ← goal.withContext do instantiateMVars (← goal.getType)
+    unless isOrderShaped tgtBefore do
+      let (res, _) ← simpTarget goal ctx procs
+      match res with
+      | none =>
+        trace[Egrind] "normalization closed the goal"
+        return
+      | some goal' =>
+        let tgtAfter ← goal'.withContext do instantiateMVars (← goal'.getType)
+        if tgtAfter != tgtBefore then changed := true
+        goal := goal'
+    if changed then
+      trace[Egrind] "normalized goal/hypotheses (grind normExt + simprocs)"
+      egrindCore goal p splits resolved
+      return
   -- 1b. push a top-level hypothesis negation inward: `¬(A ∨ B) ↦ ¬A ∧ ¬B`, `¬(A ∧ B) ↦
   -- ¬A ∨ ¬B`, `¬∃ ↦ ∀¬`, `¬∀ ↦ ∃¬` (classical), `¬¬A ↦ A` — the shapes `by_contra` and
   -- nested logic leave behind. Each rewrite pushes the `¬` strictly inward (or removes it),
@@ -193,8 +254,13 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     let mut res : Option (Expr × Expr) := none
     for (ty, pf) in hyps do
       if res.isSome then break
-      let .forallE _ d b _ := ty | continue
-      if b.hasLooseBVar 0 then continue
+      -- `¬P` is an implication `P → False` behind the `Not` constant — modus ponens applies
+      -- (this is how a direct `P`/`¬P` contradiction surfaces as a `False` hypothesis).
+      let (d, b) ← match ty with
+        | .forallE _ d b _ => if b.hasLooseBVar 0 then continue else pure (d, b)
+        | _ =>
+          if ty.isAppOfArity ``Not 1 then pure (ty.appArg!, mkConst ``False)
+          else continue
       unless (← isProp d) && (← isProp b) do continue
       if hyps.any (fun (ty2, _) => ty2 == b) then continue
       for (ty2, pf2) in hyps do
@@ -288,11 +354,14 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       catch _ => pure false
       if closed then return
   goal.withContext do
-    match target.eq? with
+    -- Report against the goal the *user* wrote — normalization/`by_contra` may have rewritten
+    -- the live target into `False` or a normal form the user never saw.
+    let report := p.origGoal?.getD target
+    match report.eq? with
     | some (_, lhs, rhs) =>
       throwError "egrind: could not prove `{lhs} = {rhs}` (egg's e-graph left the sides in distinct e-classes)"
     | none =>
-      throwError "egrind: could not close goal (not an equality, no hypothesis contradiction, no split)\n  goal: {target}"
+      throwError "egrind: could not close goal (not an equality, no hypothesis contradiction, no split)\n  goal: {report}"
 
 /-- egrind's configuration is grind's own `Config` — so grind's whole config surface
 (`+flag`, `-flag`, `(field := v)`) parses unchanged. The solver toggles `order`/`ac`/`ring`/
@@ -366,10 +435,16 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let (extras, erased) ←
     if stx[3].isNone then pure (([], {}) : List Name × NameSet)
     else elabEgrindParams stx[3][1].getSepArgs
+  -- M6: grind's normalization context, built once per call (grind builds it per goal too).
+  let normCtx ← Lean.Meta.Grind.getSimpContext c.toConfig
+  let normProcs ← Lean.Meta.Grind.getSimprocs
+  let goal ← getMainGoal
+  let origGoal ← goal.withContext do instantiateMVars (← goal.getType)
   let p : Params := {
     caps := caps, en := en, onlyLocal := onlyLocal, extras := extras, erased := erased,
-    splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred }
-  egrindCore (← getMainGoal) p (splits := c.splits)
+    splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred,
+    norm? := some (normCtx, normProcs), origGoal? := some origGoal }
+  egrindCore goal p (splits := c.splits)
   replaceMainGoal []
 
 @[tactic egrindTac]      def evalEgrind      : Tactic := evalEgrindCore

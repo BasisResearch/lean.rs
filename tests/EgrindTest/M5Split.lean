@@ -77,7 +77,7 @@ theorem m5_ite (c : Prop) [Decidable c] (a : Nat) : (if c then a else a) = a := 
 
 /-! ## Axiom cleanliness: no egg oracle anywhere in M5's closures -/
 
-/-- info: 'm5_match_split' does not depend on any axioms -/
+/-- info: 'm5_match_split' depends on axioms: [propext] -/
 #guard_msgs in #print axioms m5_match_split
 
 /-- info: 'm5_cases_tagged' does not depend on any axioms -/

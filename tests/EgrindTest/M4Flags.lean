@@ -33,7 +33,13 @@ theorem flag_all_off_egg_core (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = 
 
 /-! ## Disabling the *needed* solver makes the goal fail — the flag genuinely bites. -/
 
-/-- error: egrind: could not prove `(a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2` (egg's e-graph left the sides in distinct e-classes) -/
+-- (M6 note: the old goal here, `(a+b)^2 = a^2 + 2ab + b^2`, is now closed by grind's
+-- *normalizer* (`Simp.Arith`) before any solver runs — matching grind — so the `-ring` bite
+-- test uses a substitution goal only the Gröbner engine closes.)
+theorem flag_ring_on (x y : Int) (h : x = y + 1) : x * x = y * y + 2 * y + 1 := by
+  egrind
+
+/-- error: egrind: could not prove `x * x = y * y + 2 * y + 1` (egg's e-graph left the sides in distinct e-classes) -/
 #guard_msgs in
-example (a b : Int) : (a + b) ^ 2 = a ^ 2 + 2 * a * b + b ^ 2 := by
+example (x y : Int) (h : x = y + 1) : x * x = y * y + 2 * y + 1 := by
   egrind -ring

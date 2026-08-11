@@ -885,3 +885,86 @@ closure is a kernel-checked egg-oracle-free proof, and M4's performance/safety/p
 The one honest remaining frontier is *coverage*, not design — the two ported grind goals egrind
 does not yet close (reverse egg↔solver equality exchange feeding congruence; theory closure inside
 split branches), tracked in `tests/EgrindTest/M4Parity.lean`.
+
+# Phase 2 — 100% native drop-in (M5–M9)
+
+## M5 — full case-split parity, landed
+
+egrind's split machinery is now a tactic-level port of grind's `Split.lean` (`Egrind/Split.lean`):
+**candidate collection** over the goal/context (`∨` hypotheses, `[grind cases]`-tagged inductives
+read from the same public extension state as the E-match DB, `ite`/`dite` conditions, `match`
+applications via `isMatcherAppCore?`, and `splitImp` antecedents), grind's **`isBetter` selection**
+(single-case non-recursive first, then fewer cases, then discovery order standing in for
+generation), and grind's **budget semantics** (`(splits := n)`; the first branch of a
+non-recursive split is free, every other branch decrements — the non-chronological-exploration
+counter rule). `splitIte`/`splitImp`/`splitIndPred` flags now *work* rather than parse-and-ignore.
+Tests: `tests/EgrindTest/M5Split.lean`, all `#print axioms`-clean. Findings:
+
+- **`match` splits reuse grind's own importable machinery end to end.** `Grind.casesMatch` (the
+  splitter application, public) performs the split; the matcher's **congruence equations**
+  (`Match.genMatchCongrEqns`, public — what grind's `addMatchEqns` activates) reduce the `match`
+  application in each branch. Those equations are conditional theorems with `discr = pattern`
+  premises and an **`HEq` conclusion** — exactly the shape egrind's Lean E-match loop already
+  handles once (a) premises can be discharged by *reflexivity with unification* (`h :: t = ?head
+  :: ?tail` binds the pattern vars after the branch `subst`s its discriminant equality) and (b)
+  `eq_of_heq` recovers the `Eq` (any non-dependent motive; genuinely heterogeneous instances are
+  soundly skipped). Branches `subst` their discriminant equalities so even a ground `match [] …`
+  reduces; the resulting proofs are axiom-*free* on the congruence fragment.
+- **Two latent soundness-adjacent bugs surfaced (both fail-safe, both fixed).** (1) `dischargePrem`'s
+  `mkDecideProof` fallback happily builds a proof for an *open* `Prop` (`decide c` with `c` a free
+  variable) that the **kernel** then rejects — the failure mode is a kernel error, never a wrong
+  closure, but it poisoned whole goals; a `Meta.check` on the decide proof degrades it to
+  "premise not discharged". (2) The M4-era `¬(A ∨ B) ↦ ¬A ∧ ¬B` preamble built its `Iff.mp`
+  application in a way `mkAppM` cannot elaborate (a bare lemma constant as an *argument* keeps
+  its implicit binders; and `mkAppM` unifies at a fresh mctx depth where the lemma's mvars are
+  frozen) — it had **never actually fired**; the corpus gains attributed to it came from the
+  other preamble steps. Fixed by metatelescoping the lemma and unifying its LHS at the current
+  depth. The generalized step now pushes `¬∨`/`¬∧`/`¬∃`/`¬∀`/`¬¬` inward (classical lemmas).
+- **First-order pattern unification is load-bearing for matcher-headed patterns.** Plain
+  `isDefEq pattern subterm` eagerly *iota-reduces* a ground `match` redex instead of assigning
+  the pattern's metavariables, so a congruence-equation LHS never matched its own redex.
+  `unifyPattern` unifies argument-wise first (checkpointed), falling back to full `isDefEq`.
+  A head-constant prefilter also keeps matcher patterns from `whnf`-unfolding against every
+  unrelated subterm (a measured heartbeat blowout otherwise).
+- The preamble also gained **modus ponens** (`h : A → B` + `ha : A` asserts `B`; `¬P` counts as
+  `P → False`, which is how a direct `P`/`¬P` contradiction becomes a `False` hypothesis) and
+  **0-constructor destructuring** (`False`/`Empty` hypotheses close outright); eager-tagged
+  single-constructor inductives destructure like `∧`/`∃`/`↔`.
+
+## M6 — normalization parity (`normExt` + `Simp.Arith`), landed
+
+egrind no longer stubs grind's preprocessing: each `egrindCore` entry now normalizes every
+propositional hypothesis and the goal with **grind's own pipeline**, reached through the
+toolchain's *public* `Grind.getSimpContext` (the `normExt` simp set + grind's `Config`-derived
+simp config) and `Grind.getSimprocs` (`pushNot`, `simpEq`/`simpOr`/`simpDIte`, the `Simp.Arith`
+int/nat linearizer, `GE`/`GT`/`Ne` unfolding, reducible unfolding). Rewrites are applied with
+`simpTarget`/`applySimpResultToLocalDecl`, so every change carries a simp proof and composes
+with reconstruction untouched — no new axioms (`#print axioms` gates unchanged). simp is a
+fixpoint, so re-entry after recursion is a cheap no-op. Findings:
+
+- **The normalizer is itself a closer.** `Simp.Arith` refutes single-hypothesis linear-int
+  conflicts (`x + x = 1` becomes `False` — the diag test had to move to a two-hypothesis
+  divisibility conflict that genuinely needs cutsat), proves ring-normal-form identities
+  (`(a+b)^2 = a^2+2ab+b^2` closes with `-ring`; the flag-bite test now uses a substitution goal
+  only the Gröbner engine closes), and `pushNot` subsumes the hand-rolled negation-pushing for
+  every shape it covers. This matches grind, whose simp preprocessing closes the same goals
+  before its solvers run.
+- **Top-level order constraints are exempted — deliberately.** `Simp.Arith` linearizes `a ≤ b`
+  (Int) into `a + -1*b ≤ 0`, whose proof no longer has the *edge* shape the vendored Order
+  solver's difference-logic proof composition needs; grind itself routes normalized Int order
+  goals to cutsat (its Order solver defers `isCutsatType`). egrind keeps raw `≤`/`<` facts for
+  its Order path (whose egg equality-exchange the other solvers don't yet have — M8) and its
+  self-normalizing arith drivers; everything else normalizes. Un-parsing the normal form back
+  into edges was tried and rejected: the parsed edge's *proof* is still of the normalized type,
+  which the vendored proof assembler rejects.
+- **`applySimpResultToLocalDecl` assumes the caller is inside the goal's local context** (its
+  documented contract) — called from the ambient tactic context it throws `unknown free
+  variable` for any `intro`'d hypothesis. Masked in early tests because the ambient context
+  happened to coincide; surfaced by `by_contra`-introduced hypotheses.
+- **Error reporting pins the goal the user wrote.** Normalization can rewrite a false goal
+  (`1 = 2`) to `False` before the failure surfaces; `egrindCore` now reports "could not prove"
+  against the original target (`Params.origGoal?`), keeping messages (and the `#guard_msgs`
+  negative gates) stable across preprocessing changes.
+- **Performance holds.** Clean re-elaboration of the paired 48-goal benchmark: egrind ≈ 0.23 s
+  over the import floor vs grind ≈ 0.30 s (norm roughly doubled egrind's per-goal cost from
+  ≈ 0.11 s but it remains *below* grind, which pays the same simp preprocessing).
