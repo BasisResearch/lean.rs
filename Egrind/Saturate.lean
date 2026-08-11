@@ -687,12 +687,20 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- `f ?x` that egg has *merged into one e-class* yield `x₁ = x₂`, justified by the inj
   -- theorem applied to the reconstructed `f x₁ = f x₂` proof.
   let mut injInsts : Array MatchInst := #[]
+  let mut injSources : Array Expr := #[]
   let injThms := (Lean.Meta.Grind.grindExt.getState (← getEnv)).inj
   for origin in injThms.getOrigins do
     for thm in injThms.find origin do
-      let injPf ← match thm.proof with
-        | .const n _ => mkConstWithFreshMVarLevels n
-        | pf => pure pf
+      match thm.proof with
+      | .const n _ => injSources := injSources.push (← mkConstWithFreshMVarLevels n)
+      | pf => injSources := injSources.push pf
+  -- Local `Injective f` hypotheses are inj sources too (M10) — grind internalizes them the
+  -- same way.
+  for ldecl in ← getLCtx do
+    unless ldecl.isImplementationDetail do
+      if (← instantiateMVars ldecl.type).isAppOfArity ``Function.Injective 3 then
+        injSources := injSources.push ldecl.toExpr
+  for injPf in injSources do
       -- Read `f` off the *un-telescoped* statement — `Function.Injective` is reducible, so a
       -- metatelescope would unfold it to `∀ a b, f a = f b → a = b` and `appArg!` would grab
       -- garbage. Only plain `Injective f` statements are taken (∀-quantified ones deferred).
