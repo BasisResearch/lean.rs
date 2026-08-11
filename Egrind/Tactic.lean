@@ -598,6 +598,19 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           i := i + 1
         return
   let target ← goal.withContext do instantiateMVars (← goal.getType)
+  -- 3c (M14). **Extensionality**: a function-equality goal splits pointwise (`funext`) — the
+  -- `countP p = length ∘ filter p` shape; grind's `@[grind ext]` behavior for the function
+  -- case. The introduced binder feeds the usual pipeline on recursion.
+  if let some (t, _, _) := target.eq? then
+    if (← goal.withContext do pure (← instantiateMVars t).isForall) then
+      trace[Egrind] "splitting a function equality pointwise (funext)"
+      let closed ← try
+        let subs ← goal.applyConst ``funext
+        for s in subs do
+          egrindCore s p splits resolved
+        pure true
+      catch _ => pure false
+      if closed then return
   -- 4. `∧`/`↔` goals: split into the components and recurse (grind's split, goal side).
   if target.isAppOfArity ``And 2 || target.isAppOfArity ``Iff 2 then
     trace[Egrind] "splitting a ∧/↔ goal"
