@@ -27,3 +27,26 @@ example (f : Nat → Nat) (a b : Nat) (h : a = b) (hne : f a ≠ f b) (P : Prop)
 -- Reconstructed proofs stay axiom-clean.
 theorem egrind_hyp_clean (f : Nat → Nat) (a b : Nat) (h : a = b) : f a = f b := by egrind
 #print axioms egrind_hyp_clean
+
+/-! ## Case splitting on a disjunction hypothesis (M2)
+
+egrind splits on an `Or` hypothesis and closes each branch, combining the per-branch proofs
+(`cases` builds the `Or.elim`). Each branch uses the branch's equality via the hypothesis path. -/
+
+-- Refutation under a disjunction: whichever branch holds, a disequality is contradicted.
+example (f : Nat → Nat) (a b c : Nat)
+    (h : a = b ∨ a = c) (h1 : f a ≠ f b) (h2 : f a ≠ f c) : False := by egrind
+
+-- An equality goal provable in every branch.
+example (f : Nat → Nat) (a b : Nat) (h : a = b ∨ a = b) : f a = f b := by egrind
+
+-- Genuinely nested split: both disjunctions must be case-split (2×2 = 4 leaves), each leaf
+-- contradicted by a different disequality.
+example (g : Nat → Nat → Nat) (x y a b : Nat)
+    (hx : x = a ∨ x = b) (hy : y = a ∨ y = b)
+    (h1 : g x y ≠ g a a) (h2 : g x y ≠ g a b)
+    (h3 : g x y ≠ g b a) (h4 : g x y ≠ g b b) : False := by egrind
+
+theorem egrind_split_clean (f : Nat → Nat) (a b c : Nat)
+    (h : a = b ∨ a = c) (h1 : f a ≠ f b) (h2 : f a ≠ f c) : False := by egrind
+#print axioms egrind_split_clean

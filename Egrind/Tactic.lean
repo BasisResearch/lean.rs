@@ -14,14 +14,15 @@ hypotheses (asserted as ground rewrites), and — when egg proves the sides equa
 **kernel-checked** proof from egg's explanation by replaying the rewrite chain onto the real
 goal term (see `Egrind.Reconstruct`). No trusted oracle: the kernel checks the result.
 
-Two closing shapes, mirroring grind:
+Three closing shapes, mirroring grind:
 - an **equality** goal `lhs = rhs` closed directly by egg's derivation;
 - any goal closed by **refutation** — a disequality hypothesis `a ≠ b` contradicted because egg
-  makes `a` and `b` equal, yielding `False`.
+  makes `a` and `b` equal, yielding `False`;
+- a **case split** on a disjunction hypothesis `A ∨ B`, recursing into each branch and combining
+  the per-branch proofs (grind's split logic).
 
-All ground terms (goal sides, hypothesis sides) are reified in one shared run, so a free variable
-reifies to the same egg symbol everywhere (atom names are assigned in encounter order, so
-separate runs would disagree).
+All ground terms are reified in one shared run, so a free variable reifies to the same egg symbol
+everywhere (atom names are assigned in encounter order, so separate runs would disagree).
 -/
 
 open Lean Meta Elab Tactic
@@ -60,42 +61,61 @@ def reifyGoal (target : Expr) : MetaM Reified := do
     facts.eqs.foldl (fun m (nm, _, _, pf) => m.insert nm pf) {}
   return { goalEq?, rules, hypProofs, neqs }
 
-/-- The `egrind` tactic. -/
-elab "egrind" : tactic => do
-  let goal ← getMainGoal
+/-- The first local hypothesis whose type is a disjunction `A ∨ B`, for case splitting. -/
+def findOrHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext do
+  for ldecl in (← getLCtx) do
+    if ldecl.isImplementationDetail then continue
+    if (← instantiateMVars ldecl.type).isAppOfArity ``Or 2 then
+      return some ldecl.fvarId
+  return none
+
+/-- Try to close `goal` directly (equality or refutation) via egg. Returns whether it closed. -/
+def tryCloseDirect (goal : MVarId) : MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let r ← reifyGoal target
   -- Path 1: an equality goal, closed directly by egg's derivation.
   if let some (lhs, rhs, sl, sr) := r.goalEq? then
     let expl := EggExpl.prove_with sl sr r.rules
-    trace[Egrind] "eq goal: {r.rules.len} rules, proven={expl.proven} steps={expl.num_steps}"
     if expl.proven then
       let (cur, proof) ← reconstruct lhs expl r.hypProofs
-      unless (← isDefEq cur rhs) do
-        throwError "egrind: reconstructed term does not match the goal RHS\n  got: {cur}\n  rhs: {rhs}"
-      goal.assign (← mkExpectedTypeHint proof target)
-      return
+      if ← isDefEq cur rhs then
+        goal.assign (← mkExpectedTypeHint proof target)
+        return true
   -- Path 2: refutation — a disequality hypothesis contradicted by egg (`a ≠ b` but `a = b`).
   for (a, b, hproof, sa, sb) in r.neqs do
     let expl := EggExpl.prove_with sa sb r.rules
     if expl.proven then
       let (cur, proof) ← reconstruct a expl r.hypProofs
-      unless (← isDefEq cur b) do continue
-      -- `hproof : a ≠ b` i.e. `(a = b) → False`; apply it to egg's proof of `a = b`.
-      let eqAB ← mkEq a b
-      let falseProof := mkApp hproof (← mkExpectedTypeHint proof eqAB)
-      trace[Egrind] "refuted `{a} ≠ {b}` via egg ({expl.num_steps} steps)"
-      if ← isDefEq target (mkConst ``False) then
-        goal.assign falseProof
-      else
-        goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
-      return
-  -- Nothing closed the goal.
-  match r.goalEq? with
-  | some (lhs, rhs, _, _) =>
-    throwError "egrind: could not prove `{lhs} = {rhs}` (egg's e-graph left the sides in distinct e-classes)"
-  | none =>
-    throwError "egrind: goal is not an equality and no hypothesis contradiction was found\n  goal: {target}"
+      if ← isDefEq cur b then
+        let eqAB ← mkEq a b
+        let falseProof := mkApp hproof (← mkExpectedTypeHint proof eqAB)
+        let pf ← if ← isDefEq target (mkConst ``False) then pure falseProof
+                 else mkAppOptM ``False.elim #[target, falseProof]
+        goal.assign (← mkExpectedTypeHint pf target)
+        return true
+  return false
+
+/-- Close `goal`: try egg directly; else split on a disjunction hypothesis and recurse into each
+branch, combining the per-branch proofs (`cases` builds the `Or.elim`). -/
+partial def egrindCore (goal : MVarId) : TacticM Unit := do
+  if ← tryCloseDirect goal then return
+  if let some fvarId ← findOrHyp goal then
+    let subs ← goal.cases fvarId
+    for s in subs do
+      egrindCore s.mvarId
+    return
+  goal.withContext do
+    let target ← instantiateMVars (← goal.getType)
+    match target.eq? with
+    | some (_, lhs, rhs) =>
+      throwError "egrind: could not prove `{lhs} = {rhs}` (egg's e-graph left the sides in distinct e-classes)"
+    | none =>
+      throwError "egrind: could not close goal (not an equality, no hypothesis contradiction, no split)\n  goal: {target}"
+
+/-- The `egrind` tactic. -/
+elab "egrind" : tactic => do
+  egrindCore (← getMainGoal)
+  replaceMainGoal []
 
 initialize registerTraceClass `Egrind
 
