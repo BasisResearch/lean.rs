@@ -6,6 +6,9 @@ import Egrind.Grind.Arith.CommRing.Internalize
 import Egrind.Grind.Arith.Linear.Search
 import Egrind.Grind.Arith.Linear.IneqCnstr
 import Egrind.Grind.Arith.Linear.Internalize
+import Egrind.Grind.Arith.Cutsat.Search
+import Egrind.Grind.Arith.Cutsat.EqCnstr
+import Egrind.Grind.Arith.Cutsat.LeCnstr
 import Egrind.Reify
 import Egrind.Reconstruct
 import EGraph
@@ -518,5 +521,74 @@ elab "egrind_linarith" : tactic => do
   let goal ← Elab.Tactic.getMainGoal
   unless ← trySolveLinarith goal do
     throwError "egrind_linarith: the linarith solver derived no contradiction"
+
+/-!
+## M3 cutsat driver — grind's vendored integer-linear-arithmetic solver on the shim
+
+The cutsat slice (`Egrind.Grind.Arith.Cutsat.*`) runs grind's **vendored, unchanged** integer
+decision procedure (Omega-style: tight bounds, divisibility, branch/resolve) against the shim.
+Unlike linarith (rational Fourier–Motzkin), cutsat is complete for `Int`: it refutes goals like
+`2*x = 1` that have no *integer* solution. The driver feeds ordering + equality/disequality facts
+(registering each proof for `mkEqTrueProof`/`mkEqFalseProof`/`mkEqProof`), then runs `check`. -/
+
+/-- Run grind's vendored cutsat search in `GoalM`: feed ordering facts (`propagateLe`/`propagateLt`),
+equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
+run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
+def runCutsatSolver (ords : Array OrdFact) (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+  for o in ords do
+    if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
+    if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
+      Egrind.Grind.Arith.Cutsat.propagateLt o.e o.eqTrue
+    else
+      Egrind.Grind.Arith.Cutsat.propagateLe o.e o.eqTrue
+  for e in eqs do
+    registerEqProof e.a e.b e.h
+    Egrind.Grind.Arith.Cutsat.processNewEq e.a e.b
+  for d in diseqs do
+    registerDiseqProof d.a d.b d.h
+    Egrind.Grind.Arith.Cutsat.processNewDiseq d.a d.b
+  discard <| Egrind.Grind.Arith.Cutsat.check
+  return (← get).falseProof?
+
+/-- Try to close `goal` with grind's vendored cutsat solver on the shim (same shapes as the other
+arith drivers: an ordering/equality goal is proved by refuting its negation; else refute directly). -/
+def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do
+  let ords ← collectOrdFacts
+  let (eqs, diseqs) ← collectACHyps
+  let target ← instantiateMVars (← goal.getType)
+  if (parseOrderCnstr? target).isSome then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let (fp?, _) ← (runCutsatSolver (ords.push { e := target, eqTrue := false, h := hfv }) eqs diseqs).run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)
+      | none    => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  if let some (_, a, b) := target.eq? then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let (fp?, _) ← (runCutsatSolver ords eqs (diseqs.push { a, b, h := hfv })).run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)
+      | none    => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty then return false
+  let (fp?, _) ← (runCutsatSolver ords eqs diseqs).run
+  let some falseProof := fp? | return false
+  if ← isDefEq target (mkConst ``False) then
+    goal.assign (← mkExpectedTypeHint falseProof target)
+  else
+    goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
+  return true
+
+/-- Spike tactic: close a goal with grind's vendored cutsat theory solver on the egg-backed shim. -/
+elab "egrind_cutsat" : tactic => do
+  let goal ← Elab.Tactic.getMainGoal
+  unless ← trySolveCutsat goal do
+    throwError "egrind_cutsat: the cutsat solver derived no contradiction"
 
 end Egrind

@@ -225,9 +225,10 @@ structure Config where
   exp : Nat := 256
   /-- Is the linear-arithmetic (linarith) solver enabled? Enabled: linarith's `StructId` gates on it. -/
   linarith : Bool := true
-  /-- Is the linear-integer-arithmetic (cutsat/`lia`) solver enabled? The cutsat driver reads it; the
-  linarith slice reads it too and leaves it `false` there so linarith does not defer to cutsat. -/
-  lia : Bool := false
+  /-- Is the linear-integer-arithmetic (cutsat/`lia`) solver enabled? Enabled: the cutsat driver's
+  `propagateLe`/`processNewEq`/… gate on it. (egrind dispatches solvers explicitly, so linarith's
+  `StructId` is patched not to defer integer types to cutsat despite this being `true`.) -/
+  lia : Bool := true
   /-- Accept rational models in cutsat's search (grind's `qlia`). egrind's cutsat driver leaves this
   `false` (integer models only). -/
   qlia : Bool := false

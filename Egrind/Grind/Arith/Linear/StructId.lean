@@ -55,11 +55,11 @@ private def isNonTrivialIsCharInst (isCharInst? : Option (Expr × Nat)) : Bool :
   | some (_, c) => c != 1
   | none => false
 
-private def isCutsatType (type : Expr) : GoalM Bool := do
-  if (← getConfig).lia then
-    if (← Cutsat.isSupportedType type) then
-      -- If `type` is supported by cutsat, let it handle
-      return true
+private def isCutsatType (_type : Expr) : GoalM Bool := do
+  -- egrind: never defer to cutsat here. grind routes integer types away from linarith to cutsat when
+  -- `lia` is on; egrind instead dispatches linarith vs cutsat explicitly in its driver (and `lia` is
+  -- `true` so the *cutsat* solver fires), so linarith must still handle the integer structures it
+  -- detects — otherwise `egrind_linarith` over `Int` would find no structure.
   return false
 
 private def getCommRingInst? (ringId? : Option Nat) : GoalM (Option Expr) := do

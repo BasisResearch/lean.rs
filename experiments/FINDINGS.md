@@ -535,33 +535,44 @@ solver state in the `Goal` (grind's own `sstates` mechanism), so each run is fre
     now a *known pattern* to watch for in every vendored solver: any `isSameExpr` on a
     *synthesized* (non-goal) instance must become `==`/`isDefEq`.
 
-- **M3-F (cutsat solver) — foundation vendored; core needs a cutsat-specific rename pass.** The
-  integer-LP solver (grind's largest, ~4.7K lines) is scoped and **confirmed feasible** on the same
-  shim (no fundamental change): its heavy `getContext` use is cutsat-internal (its own `ProofM`),
-  `congr` is unused, and the only grind e-graph access (`getENode`) is confined to `Model.lean` — the
-  counterexample path, skippable like `Model`/`MBTC` for the other solvers. Vendored and building:
-  `ToIntInfo` + `Types` (the `Int.Linear` Var/Poly + constraint data model). One **new** vendoring
-  wrinkle surfaced, distinct from CommRing/linarith: cutsat operates on `Int.Linear.Poly`, and many of
-  its `Poly` methods (`isZero`/`pp`/`gcdCoeffs`/`denoteExpr`/…) live in `Init.Data.Int.Linear` (pure,
-  imported — must **not** be renamed) while cutsat *also* re-`_root_`-defines *others* on the same
-  type (which **must** be renamed to avoid the public clash). So the blanket method-rename transform
-  used for CommRing/linarith actively corrupts cutsat's Init-pure `Poly` calls; cutsat needs its own
-  transform that renames *only* the methods it redefines. The precise cutsat clash set is 18
-  `Int.Linear.Poly` methods. The deeper issue: cutsat *mixes three `Poly` types* — its own
-  `Int.Linear.Poly` (partly Init-pure, partly re-defined), the vendored `CommRing.Poly` (whose monadic
-  methods egrind renamed `…M`→`…RM`), and cross-type bridge calls — so a **regex** rename cannot
-  disambiguate `p.denoteExpr`/`p.eval?` by `p`'s type. The remaining step is a **type-aware** vendoring
-  of the cutsat core (`Util`/`Var`/`ToInt`/`EqCnstr`/`LeCnstr`/`DvdCnstr`/`Search`/`Proof`/
-  `Internalize`) + driver — no design fork, but careful hand-disambiguation rather than the blanket
-  transform that sufficed for the other four solvers.
+- **M3-F (cutsat solver) — fully vendored + building; driver dispatches; closing goals is the last
+  step.** The integer-LP solver (grind's largest, ~4.7K lines, 19 files) is **entirely vendored and
+  building** on the same shim (`Egrind/Grind/Arith/Cutsat/*`), with a `runCutsatSolver`/`trySolveCutsat`
+  driver + `egrind_cutsat` tactic that build and are wired into `egrind`. **No fundamental design
+  change** — but cutsat stressed the vendoring mechanics hardest of all five, and its findings are the
+  richest:
+  - **Feasibility (confirmed):** heavy `getContext` use is cutsat-internal (its own `ProofM`), `congr`
+    is unused, and the only grind e-graph access (`getENode`) is confined to `Model.lean` — the
+    counterexample path, skipped like `Model`/`MBTC`/`PP` for every solver.
+  - **The type-aware rename problem (solved).** cutsat operates on `Int.Linear.Poly`, whose methods
+    split between `Init.Data.Int.Linear` (pure — leave alone) and cutsat's own `_root_` re-definitions
+    (rename to dodge the public clash), *and* it bridges to the vendored `CommRing.Poly` (methods
+    already renamed `…M`→`…RM`). A blanket regex can't disambiguate `p.denoteExpr`/`p.eval?` by `p`'s
+    type. Resolved with a cutsat-specific transform (`scripts/vendor_cutsat.sh`) that renames only the
+    methods `env.contains` confirms are public-and-clashing (`substVar` is grind-*private* → mangled →
+    no clash → must NOT rename), guards the shim's `Grind.getGeneration`, and treats `reorder`
+    specially (it names an `Int.Linear.Poly` method *and* four cutsat struct methods *and* a proof
+    constructor — only the Poly method + its Poly-receiver calls are renamed, by hand). The
+    `CommRing`-bridge call sites are hand-fixed; the one `builtin_grind_propagator` is dropped.
+  - **The `lia`/`linarith` config tension.** cutsat's entry points gate on `Config.lia`, so the driver
+    needs `lia := true` — but grind's linarith `StructId` then *defers* integer types to cutsat, which
+    would make `egrind_linarith` over `Int` find no structure. Resolved by patching linarith's
+    `isCutsatType` to `false` (egrind dispatches solvers explicitly, so linarith keeps handling `Int`).
+  - **Remaining: a driver-level debugging pass to actually close goals.** With everything building, the
+    driver feeds ordering/equality facts and runs `check`, but goals do not yet close — the constraint
+    reification/assertion flow (`toPolyLe?`/`processNewIntEq` and the `ToIntM` routing that `propagateLt`
+    uses even for `Int`) needs the same reify/instance-check debugging each prior arith solver needed
+    (e.g. CommRing/linarith's `ptrEq`→`isDefEq` fix), just deeper. No design fork — a focused internals
+    pass on the feed→assert→search path.
 
 Remaining (well-scoped engineering, not design risk): full **e-class** E-matching (matching
 against egg-derived terms, i.e. the inverse-reification extension) beyond the sound Lean-`Expr`
 subset; Order offset/ring support + grind's automatic structure detection; the AC `markTerm`
 linking (atomic terms that never appear as an operand) and feeding egg's congruence merges into AC;
 CommRing field/inverse reasoning (vendored but not exercised — its `pushNewFact` path is stubbed);
-then the **cutsat core + driver** (foundation vendored; needs the cutsat-specific method-rename pass
-described above) on the same shim; performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
+then a **cutsat driver-debugging pass** (the solver is fully vendored + building and the driver
+dispatches; the feed→assert→search path needs the reify/instance-check debugging described above to
+close goals) on the same shim; performance (the batched handle is in place — now measure), elab-time panic-safety, and a grind
 test-suite port (M4). **Four solvers (Order, AC, CommRing, linarith) now run vendored-unchanged on
 the one shim** — the "reuse grind's solvers" thesis is demonstrated across graph-, completion-,
 Gröbner-, and Fourier–Motzkin-style engines, with no fundamental design change at any point.
