@@ -583,8 +583,10 @@ def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp) :
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
 def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM (Option Expr) := do
-  let (ords0, eqs, diseqs) := canonCutsatFacts ords1 eqs1 diseqs1
-  let ords ← ords0.mapM fun o => normOrdFact o
+  -- Hash-cons fed terms so a variable shared across hypotheses is one canonical pointer (cutsat's
+  -- ptr-keyed `varMap`). No ineq pre-normalization is needed: egrind's `propagateIntLe` reifies raw
+  -- `a ≤ b` via `toLinearExpr` + the `.coreExpr` (`le_norm_expr`) reflection bridge.
+  let (ords, eqs, diseqs) := canonCutsatFacts ords1 eqs1 diseqs1
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
     if (parseOrderCnstr? o.e).any (·.1 matches .lt) then

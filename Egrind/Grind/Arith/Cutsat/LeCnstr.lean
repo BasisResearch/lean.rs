@@ -152,11 +152,17 @@ Given an expression `e` that is in `True` (or `False` equivalence class), if `e`
 integer inequality, asserts it to the cutsat state.
 -/
 def propagateIntLe (e : Expr) (eqTrue : Bool) : GoalM Unit := do
-  let some p ← toPolyLe? e | return ()
-  let c ← if eqTrue then
-    pure { p, h := .core e : LeCnstr }
-  else
-    pure { p := p.mul (-1) |>.addConst 1, h := .coreNeg e p : LeCnstr }
+  -- egrind: reify both sides with `toLinearExpr` (handles `HSub`/`Neg`) and bridge to the poly with
+  -- `Int.Linear.le_norm_expr`/`not_le_norm_expr` via the `.coreExpr` proof — so a *raw* `a ≤ b`
+  -- (not grind's `Simp.Arith.Int` pre-normalized `p ≤ 0`) can be fed directly. The poly must match
+  -- the reflection lemmas' certs: `(lhs - rhs).norm` for the true case, and
+  -- `((lhs - rhs).norm * -1) + 1` for the negated case (`¬(a ≤ b) ↔ (rhs - lhs) + 1 ≤ 0`).
+  let_expr LE.le _ _ a b := e | return ()
+  let gen ← getGeneration e
+  let lhs ← toLinearExpr a gen
+  let rhs ← toLinearExpr b gen
+  let p := if eqTrue then (lhs.sub rhs).norm else (((lhs.sub rhs).norm).mul (-1)).addConst 1
+  let c := { p, h := .coreExpr e eqTrue lhs rhs : LeCnstr }
   c.assertCore
 
 def propagateNatLe (e : Expr) (eqTrue : Bool) : GoalM Unit := do

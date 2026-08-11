@@ -179,6 +179,10 @@ inductive LeCnstrProof where
   | core (e : Expr)
   | coreNeg (e : Expr) (p : Poly)
   | coreToInt (e : Expr) (pos : Bool) (toIntThm : Expr) (lhs rhs : Int.Linear.Expr)
+  -- egrind: a pure-`Int` core inequality reified via `toLinearExpr` (bridged to the poly by
+  -- `Int.Linear.le_norm_expr`/`not_le_norm_expr`), so the driver can feed a raw `a ≤ b` without
+  -- grind's `Simp.Arith.Int` pre-normalization (which egrind stubs). `lhs`/`rhs` reify `a`/`b`.
+  | coreExpr (e : Expr) (pos : Bool) (lhs rhs : Int.Linear.Expr)
   | ofNatNonneg (a : Expr)
   | bound (h : Expr)
   | dec (h : FVarId)

@@ -453,6 +453,16 @@ private partial def LeCnstr.toExprProof (c' : LeCnstr) : ProofM Expr := caching 
     let h ← if pos then pure <| mkOfEqTrueCore e (← mkEqTrueProof e) else pure <| mkOfEqFalseCore e (← mkEqFalseProof e)
     let h := mkApp toIntThm h
     return mkApp6 (mkConst ``Int.Linear.le_norm_expr) (← getContext) (← mkExprDecl lhs) (← mkExprDecl rhs) (← mkPolyDecl c'.p) eagerReflBoolTrue h
+  | .coreExpr e pos lhs rhs =>
+    -- egrind: pure-`Int` core ineq. `h : a ≤ b` (resp. `¬(a ≤ b)`) is defeq to
+    -- `lhs.denote ctx ≤ rhs.denote ctx` (`toLinearExpr` reflection), so `le_norm_expr`/`not_le_norm_expr`
+    -- bridge it to `p.denote' ctx ≤ 0` with no `toInt` cast.
+    if pos then
+      let h := mkOfEqTrueCore e (← mkEqTrueProof e)
+      return mkApp6 (mkConst ``Int.Linear.le_norm_expr) (← getContext) (← mkExprDecl lhs) (← mkExprDecl rhs) (← mkPolyDecl c'.p) eagerReflBoolTrue h
+    else
+      let h := mkOfEqFalseCore e (← mkEqFalseProof e)
+      return mkApp6 (mkConst ``Int.Linear.not_le_norm_expr) (← getContext) (← mkExprDecl lhs) (← mkExprDecl rhs) (← mkPolyDecl c'.p) eagerReflBoolTrue h
   | .ofNatNonneg a =>
     return mkApp (mkConst ``Nat.ToInt.toNat_nonneg) a
   | .bound h => return h
@@ -653,7 +663,7 @@ partial def DvdCnstr.collectDecVars (c' : DvdCnstr) : CollectDecVarsM Unit := do
 
 partial def LeCnstr.collectDecVars (c' : LeCnstr) : CollectDecVarsM Unit := do unless (← alreadyVisited c') do
   match c'.h with
-  | .core .. | .coreNeg .. | .coreToInt .. | .ofNatNonneg .. | .bound .. => return ()
+  | .core .. | .coreNeg .. | .coreToInt .. | .coreExpr .. | .ofNatNonneg .. | .bound .. => return ()
   | .dec h => markAsFound h
   | .commRingNorm c .. | .reorder c | .cooper c
   | .norm c | .divCoeffs c => c.collectDecVars
