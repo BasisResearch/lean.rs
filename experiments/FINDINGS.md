@@ -1844,3 +1844,7 @@ Corpus v69: **114/341 held, timeouts 23 → 16** — the split-branch round cap 
 cut a third of the corpus timeout tail with zero losses. The two M15 budget cuts (by_contra
 retry min 4, split branches min 5) are safe; mathlib v13 measures them against the
 245-file timeout population.
+
+Mathlib v13: **308/1,039 — all-time high** (previous peak 306), with the timeout population
+245 → 210. The M15 budget cuts (by_contra retry cap min-4, split-branch cap min-5) translate
+at scale with zero corpus losses. Net: corpus 48 → 114, mathlib 92 → 308.

@@ -29,7 +29,15 @@ impl CostFunction<SymbolLang> for GroundPreferring {
         let is_atom = op.len() > 1
             && op.starts_with('a')
             && op[1..].chars().all(|c| c.is_ascii_digit());
-        let base = if is_atom { 4 } else { 1 };
+        // Recursor-adjacent internals (foldr/rec/matchers) are definitional unfoldings of
+        // surface operators; extracting them poisons instantiation spelling (a pattern
+        // instance built from a `foldr` repr never congruence-merges with the goal's `++`).
+        let seg = op.rsplit('.').next().unwrap_or(op);
+        let internal = matches!(
+            seg,
+            "foldr" | "foldl" | "rec" | "brecOn" | "casesOn" | "below" | "ibelow"
+        ) || seg.starts_with("match_");
+        let base = if is_atom { 4 } else if internal { 16 } else { 1 };
         enode.children().iter().fold(base, |acc, c| acc + costs(*c))
     }
 }
