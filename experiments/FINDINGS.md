@@ -1584,3 +1584,10 @@ hypotheses and re-enabled — countP lost 3 goals again while pow still failed (
 merge `2^(2+1) ~ 8` exists in-graph but the exchange pair never surfaces in time to matter).
 Reverted to disabled; the widened gate stays in place for a future generation-tracked pass.
 grind_cutsat_pow joins the deferred egg→cutsat-crossing class.
+
+grind_ac_4 2 → 1: **AC-exchange** — pairs of same-associative-operator known terms the AC
+solver proves equal become ground merges (acProver threaded from the tactic layer into
+`satLoop`, since Solvers imports Saturate), letting congruence see through wrappers like
+`f (f ((c∘a)∘((b∘u)∘c)))`. Plus `List.append_nil/nil_append` builtins (only-mode suppresses
+the DB; grind's AC handles identity elements instance-wise). grind_ac_2 6 → 3. The remaining
+ac_4 case (`++ []` inside AC chains under `only`) and ac_5's classes are recorded queue items.

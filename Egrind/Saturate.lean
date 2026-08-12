@@ -766,7 +766,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
     (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat)
     (graphConds? : Option (IO.Ref (Array Expr)) := none)
     (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
-    (goalAliases? : Option (IO.Ref (Array Expr)) := none) : MetaM Bool := do
+    (goalAliases? : Option (IO.Ref (Array Expr)) := none)
+    (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM Bool := do
   -- On a non-closing exit, expose the graph-derived ite conditions using the *current* atom
   -- table — the caller's pre-loop table cannot parse atoms interned mid-loop.
   let exitOpen (st : Loop) : MetaM Bool := do
@@ -1236,6 +1237,42 @@ partial def satLoop (goal : MVarId) (target : Expr)
                 pure (some ({ lhs := a, rhs := b, eqProof := pf } : MatchInst))
             catch _ => pure none
             if let some inst := inst? then injInsts := injInsts.push inst
+  -- **AC-exchange** (grind's in-egraph AC): pairs of same-operator known terms the AC
+  -- solver proves equal become ground merges, so congruence sees through wrappers —
+  -- `f (f ((c∘a)∘(b∘u)∘c))` needs the ∘-subterms merged, which no top-level AC goal covers.
+  let mut acInsts : Array MatchInst := #[]
+  if deep then
+    let mut acGroups : Std.HashMap Expr (Array Expr) := {}
+    for sub in st.known do
+      if sub.isApp && sub.getAppNumArgs == 2 then
+        let fn := sub.getAppFn
+        if fn.isConst || fn.isFVar then
+          acGroups := acGroups.insert fn ((acGroups.getD fn #[]).push sub)
+    for (fn, terms) in acGroups.toList do
+      -- Only operators with an `Std.Associative` instance (cheap prefilter — the solver
+      -- would check anyway, at higher cost).
+      let assoc ← try
+        match ← trySynthInstance (← mkAppM ``Std.Associative #[fn]) with
+        | .some _ => pure true
+        | _ => pure false
+      catch _ => pure false
+      unless assoc do continue
+      let terms := terms[0:6].toArray
+      for i in [0:terms.size] do
+        for j in [i+1:terms.size] do
+          let a := terms[i]!
+          let b := terms[j]!
+          if a == b then continue
+          -- Skip pairs egg already merged.
+          let already ← try
+            let ((sa, sb), _) ← ReifyM.run (do pure (← Egrind.reify a, ← Egrind.reify b)) st.rstate
+            st.eg.are_equal sa sb
+          catch _ => pure true
+          if already then continue
+          let some acProver := acProver? | continue
+          let pf? ← try acProver a b catch _ => pure none
+          if let some pf := pf? then
+            acInsts := acInsts.push { lhs := a, rhs := b, eqProof := pf }
   -- **Constructor injectivity** (grind's core upward propagator): same-ctor terms merged
   -- in-graph yield componentwise merges (`(a==b, c) ~ (true, true)` ⇒ `a==b ~ true`,
   -- `c ~ true`), proved by casting the merge along the ctor's `injEq` equation and
@@ -1289,7 +1326,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     trace[Egrind] "injectivity: {injInsts.size} derived equalit(ies)"
   -- One Lean E-match round: fresh ground instances, each with a real proof.
   let mut insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
-  insts := insts ++ injInsts ++ propInsts ++ decideInsts
+  insts := insts ++ injInsts ++ acInsts ++ propInsts ++ decideInsts
   -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
   let mut eclassSources : Array MatchSource := #[]
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
@@ -1327,7 +1364,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   if !newAny && deep then return (← exitOpen st)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
-    graphConds? derivedEqs? goalAliases?
+    graphConds? derivedEqs? goalAliases? acProver?
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
@@ -1336,7 +1373,8 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
     (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none)
     (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
-    (goalAliases? : Option (IO.Ref (Array Expr)) := none) :
+    (goalAliases? : Option (IO.Ref (Array Expr)) := none)
+    (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
     MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
@@ -1599,6 +1637,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     hypRules }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
-    derivedEqs? goalAliases?
+    derivedEqs? goalAliases? acProver?
 
 end Egrind

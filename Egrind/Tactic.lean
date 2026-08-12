@@ -687,7 +687,12 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
-      (derivedEqs? := none) (goalAliases? := some goalAliases) then
+      (derivedEqs? := none) (goalAliases? := some goalAliases)
+      (acProver? := if p.en.ac then
+        some (fun a b => do
+          let m ← mkFreshExprMVar (← mkEq a b)
+          if ← trySolveAC m.mvarId! then pure (some (← instantiateMVars m)) else pure none)
+      else none) then
       -- Forward exchange stays disabled even under the (widened) arith gate: measured twice,
       -- it costs more than it gains (grind_countP loses 3 goals to the per-branch scan while
       -- grind_cutsat_pow still fails — its eval-merge never surfaces in time). The gate +

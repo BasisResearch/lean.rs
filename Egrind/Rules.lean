@@ -98,6 +98,9 @@ def builtinLemmas : List Name :=
    -- Bool + Prop idempotence (nonlinear egg patterns — egg supports repeated vars).
    ``Bool.and_self, ``Bool.or_self, ``Bool.not_not,
    ``and_self, ``or_self, ``Classical.not_not,
+   -- List append units — `only` mode suppresses the DB, but grind's AC handles identity
+   -- elements instance-wise, so the units must hold as builtins.
+   ``List.append_nil, ``List.nil_append,
    -- `BEq`/`LawfulBEq` bridging (M11): boolean equality tests collapse to propositional
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]
