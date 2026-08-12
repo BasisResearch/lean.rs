@@ -267,6 +267,75 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     let goal ← goal.clear fid
     egrindCore goal p splits resolved
     return
+  -- 2a-pre. **Eager constructor-equality injection** (grind's assertInjEqs): a hypothesis
+  -- `C a… = C b…` (same constructor) decomposes into component equalities via the ctor's
+  -- `injEq` — `[a+c] = [5-c]` must reach cutsat as `a+c = 5-c`, and the integer solvers
+  -- only read the local context. New-fact gating terminates.
+  do
+    let inj? ← goal.withContext do
+      let env ← getEnv
+      let mut tys : Array Expr := #[]
+      for ldecl in ← getLCtx do
+        unless ldecl.isImplementationDetail do
+          tys := tys.push (← instantiateMVars ldecl.type)
+      let mut out : Array (Expr × Expr) := #[]
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        let some (_, l, r) := ty.eq? | continue
+        let .const lc _ := l.getAppFn | continue
+        let .const rc _ := r.getAppFn | continue
+        unless lc == rc do continue
+        let some (.ctorInfo ci) := env.find? lc | continue
+        unless l.getAppNumArgs == ci.numParams + ci.numFields && ci.numFields > 0 do continue
+        let injEqName := lc ++ `injEq
+        unless env.contains injEqName do continue
+        let comps? ← try
+          let ie ← mkConstWithFreshMVarLevels injEqName
+          let (mvs, _, ieBody) ← forallMetaTelescope (← inferType ie)
+          match ieBody.eq? with
+          | none => pure none
+          | some (_, outerL, _) =>
+          if !(← isDefEq outerL ty) then pure none else do
+          let mut conjPf ← mkAppM ``Eq.mp #[← instantiateMVars (mkAppN ie mvs), ldecl.toExpr]
+          let mut conjTy ← instantiateMVars (← inferType conjPf)
+          let mut comps : Array (Expr × Expr) := #[]
+          for _ in [0:16] do
+            if conjTy.isAppOfArity ``And 2 then
+              comps := comps.push (conjTy.appFn!.appArg!, ← mkAppM ``And.left #[conjPf])
+              conjPf ← mkAppM ``And.right #[conjPf]
+              conjTy := conjTy.appArg!
+            else
+              comps := comps.push (conjTy, conjPf)
+              break
+          pure (some comps)
+        catch _ => pure none
+        let some comps := comps? | continue
+        for (cty, cpf) in comps do
+          unless cty.eq?.isSome do continue
+          -- Normalize like the M6 pass will, so the presence check matches the *asserted*
+          -- forms (the raw form re-asserts every recursion — a loop).
+          let mut cty := cty
+          let mut cpf := cpf
+          if let some (nctx', nprocs') := p.norm? then
+            let (r, _) ← Meta.simp cty nctx' nprocs'
+            if let some rp := r.proof? then
+              if r.expr != cty then
+                cpf ← mkAppM ``Eq.mp #[rp, cpf]
+                cty := r.expr
+          if cty.isConstOf ``True then continue
+          if !tys.contains cty && !(out.map (·.1)).contains cty then
+            out := out.push (cty, cpf)
+      pure out
+    if inj?.size > 0 then
+      trace[Egrind] "asserting {inj?.size} constructor-injection fact(s)"
+      let mut goal := goal
+      for (ty, pf) in inj? do
+        goal ← goal.assert `hinj ty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2. destructure a `∧`/`∃`/`↔`/eager-inductive hypothesis (non-branching `cases`; a
   -- 0-constructor hypothesis — `False`, `Empty` — closes the goal here with no subgoals).
   if let some fvarId ← findDestructHyp goal then

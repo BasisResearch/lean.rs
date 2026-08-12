@@ -1771,3 +1771,10 @@ Timeouts 15 → 21: the export-recursion re-runs failing arith pipelines — add
 cost ledger. Session arc: 48 → 112 strict.
 
 Modulo-texts at v62: 19 pure-guard files → **131/341 modulo message texts** (112 strict).
+
+grind_cutsat_eq_1 proving residuals CLOSED — **eager constructor-equality injection** in the
+preamble (grind's assertInjEqs): a hypothesis `C a… = C b…` (same ctor) decomposes into
+component equalities via `injEq` and asserts them as hypotheses, M6-normalized before the
+presence check (the raw form re-asserted every recursion — heartbeat death). The integer
+solvers only read the local context, so `[a+c] = [5-c]` must reach them as `a+c = 5-c`;
+the in-graph injectivity pass alone cannot cross that boundary.
