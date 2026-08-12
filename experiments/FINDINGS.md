@@ -1438,3 +1438,5 @@ either sees distinct atoms or would pass through ill-typed intermediates. Also r
 the ¬P-wrapper "neqs" (bridge P, then wrapper + eq_true refutes). New builtin egg rules:
 `Int.ediv_zero/ediv_one/ediv_neg/zero_ediv/neg_neg` (the `a / -1 = -a` chain needs `neg_neg`
 after `ediv_neg`'s `-b` pattern matches literal `-1`).
+
+Corpus v38: **95/341 strict** (+grind_9907 via dependent-app bridging, no losses).
