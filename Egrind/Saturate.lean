@@ -488,11 +488,27 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
     MetaM (Array MatchInst × ReifyState) := do
   let (patStr?, rstate) ← try
       forallTelescope src.ty fun xs body => do
-        let some (_, lhs, _) := body.eq? | return (none, rstate)
-        unless lhs.isApp do return (none, rstate)
+        -- Equational sources pattern on the LHS; **prop-conclusion** sources (premiseless
+        -- ∀-facts like `prefix_append : l <+: l ++ t`) pattern on the conclusion itself —
+        -- the matching instance may exist only in-graph (`l₁ ++ (l₂ ++ l₃)` matches the
+        -- pattern only through its assoc-variant node).
+        let pat ← match body.eq? with
+          | some (_, lhs, _) => pure lhs
+          | none =>
+            if (← Meta.isProp body) && body.isApp && !body.eq?.isSome then pure body
+            else return (none, rstate)
+        unless pat.isApp do return (none, rstate)
         let idxOf : Std.HashMap FVarId Nat :=
           xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
-        let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) none lhs) rstate
+        -- Instance wildcards, numbered past the binders (matching-only: any binding is
+        -- fine, reconstruction re-unifies) — the lemma's concrete instance spelling would
+        -- never match the goal node's.
+        let instCtr ← IO.mkRef xs.size
+        let instVar? : Expr → ReifyM (Option Nat) := fun _ => do
+          let i ← instCtr.get
+          instCtr.set (i + 1)
+          return some i
+        let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) (some instVar?) pat) rstate
         return (some p.render, rstate)
     catch _ => pure (none, rstate)
   let some patStr := patStr? | return (#[], rstate)
@@ -507,6 +523,7 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
       let v :: sexpToks := parts | return none
       unless v.startsWith "?v" do return none
       let some i := (v.drop 2).toString.toNat? | return none
+      if i ≥ mvars.size then continue   -- instance wildcard: unconstrained
       if h : i < mvars.size then
         let some e := parseClassRepr? rstate (" ".intercalate sexpToks) | return none
         -- The inverse map keeps one universe instantiation per symbol, so a parsed candidate
@@ -519,13 +536,38 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
     unless ← dischargeAll mvars derived eqProver? do return none
     return some { lhs := ← instantiateMVars lhsPat, rhs := (← instantiateMVars rhsPat).headBeta,
                   eqProof := ← instantiateMVars (mkAppN src.pf mvars) }
+  let attemptPropLine (line : String) : MetaM (Option MatchInst) := do
+    let src ← src.fresh
+    let (mvars, _, body) ← forallMetaTelescope src.ty
+    if body.eq?.isSome then return none
+    for field in line.splitOn "\t" do
+      if field.startsWith "#" then continue
+      let parts := field.splitOn " "
+      let v :: sexpToks := parts | return none
+      unless v.startsWith "?v" do return none
+      let some i := (v.drop 2).toString.toNat? | return none
+      if i ≥ mvars.size then continue   -- instance wildcard: unconstrained
+      if h : i < mvars.size then
+        let some e := parseClassRepr? rstate (" ".intercalate sexpToks) | return none
+        let some e ← relevelChecked e | return none
+        unless ← isDefEq mvars[i] e do return none
+      else return none
+    unless ← dischargeAll mvars derived eqProver? do return none
+    let concl ← instantiateMVars body
+    if concl.hasExprMVar then return none
+    let pf ← instantiateMVars (mkAppN src.pf mvars)
+    return some { lhs := concl, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                  fact? := some (concl, pf) }
   let mut out : Array MatchInst := #[]
   for line in lines.splitOn "\n" do
     if line.isEmpty then continue
     let s ← saveState
     match ← try attemptLine line catch _ => pure none with
     | some inst => out := out.push inst
-    | none => pure ()
+    | none =>
+      match ← try attemptPropLine line catch _ => pure none with
+      | some inst => out := out.push inst
+      | none => pure ()
     restoreState s
   return (out, rstate)
 
@@ -1508,6 +1550,22 @@ partial def satLoop (goal : MVarId) (target : Expr)
   let mut eclassSources : Array MatchSource := #[]
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
   eclassSources := eclassSources ++ (← gatherHypSources)
+  -- Stored DB theorems with **prop conclusions** (premiseless ∀-facts like `prefix_append`)
+  -- join the e-class sources: their matching instance may exist only in-graph (the
+  -- assoc-variant node), invisible to term-level conclusion matching.
+  for thm in st.stored do
+    let src? ← try
+      let proof ← match thm.proof with
+        | .const n _ => mkConstWithFreshMVarLevels n
+        | p => do
+          let us ← thm.levelParams.toList.mapM fun _ => mkFreshLevelMVar
+          pure (p.instantiateLevelParams thm.levelParams.toList us)
+      let ty ← inferType proof
+      let isPropConcl ← forallTelescope ty fun _ body =>
+        pure (!body.eq?.isSome && !body.iff?.isSome && body.isApp) <&&> Meta.isProp body
+      if isPropConcl then pure (some ({ pf := proof, ty } : MatchSource)) else pure none
+    catch _ => pure none
+    if let some src := src? then eclassSources := eclassSources.push src
   for src in (if deep then eclassSources else #[]) do
     let (is, rstate') ← ematchEclass src st.eg st.rstate st.derived (some eqProver)
     st := { st with rstate := rstate' }

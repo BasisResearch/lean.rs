@@ -244,6 +244,9 @@ site, and lift the site equality to the whole term. Returns the rewritten term a
 def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
     (hyps : Std.HashMap String Expr) (expectedSite? : Option Expr := none) :
     MetaM (Expr × Expr) := do
+  -- A `!rev`-suffixed rule is the bidirectional twin: same lemma, opposite direction.
+  let (rule, fwd) :=
+    if rule.endsWith "!rev" then (rule.dropEnd 4 |>.toString, !fwd) else (rule, fwd)
   let some lem ← ruleProof? rule hyps
     | throwError "egrind reconstruct: no Lean proof for egg rule `{rule}`"
   -- Synthesized projection rules are closed, universe-*parametric* lambdas, but egg patterns

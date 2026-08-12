@@ -269,6 +269,20 @@ def gatherGrindMatchLemmas (goalSyms : NameSet) : MetaM (List Name) := do
               seen := seen.insert d
   return out.toList
 
+/-- Is the rendered rule a *structural rearrangement* — both sides apps whose pattern-variable
+sets coincide (`append_assoc`, `mul_comm`)? Those install **bidirectionally**: grind's ematch
+works modulo the e-graph in both directions, and a one-way assoc rule never creates the
+left-associated variant a conclusion pattern needs. The reverse rule replays as the original
+lemma with the direction flipped (`!rev` suffix, `applyStep`). -/
+def isRearrangement (l r : String) : Bool := Id.run do
+  unless l.startsWith "(" && r.startsWith "(" do return false
+  let vars (s : String) : List String :=
+    ((s.replace "(" " ").replace ")" " ").splitOn " " |>.filter (·.startsWith "?v")
+  let lv := (vars l).eraseDups
+  let rv := (vars r).eraseDups
+  return lv.length == rv.length && lv.all rv.contains && rv.all lv.contains
+    && lv.length > 1
+
 /-- Build an egg `RuleSet` by reifying each lemma, skipping those that don't fit egg's
 static-rewrite model. -/
 def buildRuleSet (lemmas : List Name) : MetaM RuleSet := do
@@ -276,6 +290,8 @@ def buildRuleSet (lemmas : List Name) : MetaM RuleSet := do
   for name in lemmas do
     if let some (rn, l, r) ← reifyLemma name then
       rs := rs.push rn l r
+      if isRearrangement l r then
+        rs := rs.push (rn ++ "!rev") r l
   return rs
 
 /-- The relevant facts in the local context, for the refutation loop: equality hypotheses (to

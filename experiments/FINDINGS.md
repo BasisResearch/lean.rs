@@ -1815,3 +1815,18 @@ dynamic search cost — M15 ledger). Running state at this point: 113 strict / 1
 texts; mathlib 306/1,039 (v10/v12 clean); median egrind/grind time ratio 1.08×; every closure
 kernel-checked; axiom set pinned; suite green (260 jobs) at every one of ~135 commits;
 no design fork needed at any point.
+
+Two mechanisms landed for the sublist/prefix class (goal not yet closed — precise blocker
+found): (1) **bidirectional rearrangement rules** — structural rearrangements (both sides
+apps, identical pattern-variable sets: assoc/comm) install both egg directions (`!rev`
+suffix; replay strips it and flips the direction flag) — a one-way assoc rule never CREATES
+the left-associated variant a conclusion pattern needs; (2) **prop-conclusion e-class
+matching** — premiseless ∀-facts (`prefix_append`) pattern on their conclusion and stored DB
+theorems with prop conclusions join the e-class sources, with instance wildcards in the
+search patterns and wildcard fields skipped at parse. With both, the `IsPrefix ?l (?l ++ ?t)`
+pattern MATCHES in-graph (nonlinear, through the rev-assoc variant) — but the instantiation
+binds the class REPR, and extraction picks the `foldr` unfolding of `++` (5-arg node beats
+the 6-arg `HAppend`), so the emitted instance is spelled in foldr form and never congruence-
+merges with the goal. NEXT: extraction-cost tuning in rust/src/egrind.rs (penalize
+definitional unfoldings / prefer surface operators), or resolve reprs against st.known
+spellings before instantiation.
