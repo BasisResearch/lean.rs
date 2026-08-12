@@ -1368,3 +1368,11 @@ mathlib's terms are saturated with `Fin`/`Subtype`/`Decidable`-adjacent proof ar
 every one of them had been splitting e-classes. Session standing: corpus **48 → 94 strict**
 (≈127 effective) across 33 monotone sweeps; mathlib **92 → 290**; suite green throughout;
 no design fork anywhere.
+
+**Forward-exchange negative result (recorded):** the gated egg→solver equality exchange
+(cross-shape arithmetic pairs, cap 8) *lost* one file (grind_9467, recovered on disable) and
+gained none — the reconstruction cost lands on every failing goal's exit path and perturbs
+the recursion. The plumbing (satLoop `derivedEqs?` out-param) is retained, disabled at the
+call site; re-gating ideas: run only when an arith-typed goal failed all solvers AND the egg
+round derived new instances, or reconstruct lazily (probe `are_equal` first, reconstruct only
+pairs that survive a head filter). `sizeOf_spec` constructor rules stayed (harmless).
