@@ -291,6 +291,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | (``LT.lt, #[t, _, a, b]) => if t == natTy then some (a, b, 1) else none
           | (``Eq, #[t, a, b]) => if t == natTy then some (a, b, 2) else none
           | (``Ne, #[t, a, b]) => if t == natTy then some (a, b, 3) else none
+          | (``Not, #[q]) => match q.getAppFnArgs with   -- `by_contra` leaves `Not (a = b)`
+            | (``Eq, #[t, a, b]) => if t == natTy then some (a, b, 3) else none
+            | _ => none
           | _ => none
         let some (a, b, k) := sides? | continue
         if hasBad a || hasBad b then continue
@@ -299,11 +302,12 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | 1 => mkIff ``Int.ofNat_lt pf ty
           | 2 => try pure (some (← mkAppM ``congrArg #[mkConst ``Int.ofNat, pf]))
                  catch _ => pure none
-          | _ => (do   -- `a ≠ b` lifts via constructor injectivity
+          | _ => (do   -- `a ≠ b` lifts via constructor injectivity; ascribe `¬(…)` so the
+              -- disequality machinery recognizes it (a bare `… → False` arrow is invisible).
               let eqI ← mkEq (mkApp (mkConst ``Int.ofNat) a) (mkApp (mkConst ``Int.ofNat) b)
               let lam ← withLocalDeclD `h eqI fun h => do
                 mkLambdaFVars #[h] (mkApp pf (← mkAppM ``Int.ofNat.inj #[h]))
-              try pure (some lam) catch _ => pure none)
+              try pure (some (← mkExpectedTypeHint lam (mkNot eqI))) catch _ => pure none)
         let some img := img? | continue
         cands := cands.push (img, ← inferType img)
       -- Normalize each image now (the order-shape exemption would skip `≤` images later) and
@@ -356,7 +360,10 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | (``LE.le, #[t, _, _, _]) => some (t, 0)
           | (``LT.lt, #[t, _, _, _]) => some (t, 1)
           | (``Eq, #[t, _, _]) => some (t, 2)
-          | (``Ne, #[t, a, b]) => some (t, 3) |>.map fun x => (x.1, x.2)
+          | (``Ne, #[t, _, _]) => some (t, 3)
+          | (``Not, #[q]) => match q.getAppFnArgs with
+            | (``Eq, #[t, _, _]) => some (t, 3)
+            | _ => none
           | _ => none
         let some (t, k) := sideTy? | continue
         -- `UIntN`/`USize` are constants; `BitVec n` is an application — both bridge (M13's
@@ -370,9 +377,15 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | 1 => mkIff2 (if isBv then ns ++ `lt_def else ns ++ `lt_iff_toNat_lt) pf ty
           | 2 => try pure (some (← mkAppM ``congrArg #[mkConst (ns ++ `toNat), pf]))
                  catch _ => pure none
-          | _ => (do   -- `a ≠ b` via `toNat_inj.mp`
-              match ty.getAppFnArgs with
-              | (``Ne, #[_, a, b]) =>
+          | _ => (do   -- `a ≠ b` (or `by_contra`'s `Not (a = b)`) via `toNat_inj.mp`
+              let ab? : Option (Expr × Expr) := match ty.getAppFnArgs with
+                | (``Ne, #[_, a, b]) => some (a, b)
+                | (``Not, #[q]) => match q.getAppFnArgs with
+                  | (``Eq, #[_, a, b]) => some (a, b)
+                  | _ => none
+                | _ => none
+              match ab? with
+              | some (a, b) =>
                 try
                   let toNat := mkConst (ns ++ `toNat)
                   let eqN ← mkEq (mkApp toNat a) (mkApp toNat b)
@@ -383,9 +396,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
                     unless ← isDefEq lhsI eqN do throwError "egrind: no unify"
                     let ab ← mkAppM ``Iff.mp #[← instantiateMVars (mkAppN inj iargs), h]
                     mkLambdaFVars #[h] (mkApp pf ab)
-                  pure (some lam)
+                  pure (some (← mkExpectedTypeHint lam (mkNot eqN)))
                 catch _ => pure none
-              | _ => pure none)
+              | none => pure none)
         let some img := img? | continue
         cands := cands.push img
       let mut fresh : Array (Expr × Expr) := #[]
