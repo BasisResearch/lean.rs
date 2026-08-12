@@ -1869,3 +1869,12 @@ STORED-theorem source block registers nothing (`propsrc` trace silent): either
 pattern's head constants against knownHeads) or the block's proof-instantiation `try` throws
 for every stored thm (validate by hoisting the try). ONE of those two — a small fix once
 identified. This is the entry point for the next session on this file.
+
+Sublist entry-point refined to a single probe: `gatherAllRelevant` (Rules.lean ~line 218)
+gates stored theorems on `active && reified?.isNone` — for `List.prefix_append` verify (a)
+whether it appears in `dbStored` at all for the sub1 goal (trace `thm.origin` per push), (b)
+its `thm.kind` (if the kind falls outside fwd/default/user AND the eq-kinds, `relevantKind`
+is false — the stored push still runs, so kind is likely NOT the blocker), and (c) whether
+its patterns' heads pass `knownHeads`. One trace line in the stored-push branch answers all
+three. Then the propline path (already validated for dbConds sources) should complete the
+`IsPrefix` chain end-to-end.
