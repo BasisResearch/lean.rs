@@ -1857,3 +1857,7 @@ first trace, cause not yet isolated (attempts run when entry-traced, nothing whe
 field-traced; likely an exception in the fresh-telescope path swallowed by the per-line
 catch). Fresh-eyes item; the corpus effect of the chase's mechanisms is +grind_assoc,
 +grind_attrs.
+
+Corpus v70: **114/341 held, timeouts 15** — the extraction internals-penalty is safe (and
+trims another timeout). Standing records: corpus 114/341 strict (~133 modulo texts), mathlib
+308/1,039, timeout tails 15 corpus / 210 mathlib, median time ratio 1.08×.
