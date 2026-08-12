@@ -1385,3 +1385,10 @@ makes an eq-hypothesis's stored proof present a non-equation type at replay; lik
 name/entry collision introduced by one of the recent seeding passes (`prop*/unfold*/hyp*`
 share one map — check for an overwrite when a seeded name coincides). Reproduce by extracting
 goal 27 with its full section context.
+
+Corpus v35: **94/341 strict** (grind_9467 recovered after the exchange-disable; ≈133/341 with
+message-text exclusions). New root-cause fix: `induction`-created hypotheses carry
+**delayed-assignment metavariable types** (`?m head tail`), which made every such hypothesis's
+replay rule read as "not an equation" until `instantiateMVars` was added before the replay
+telescope — the whole `induction … with egrind` class was silently broken (grind_list_count:
+44 → 39 goal errors, the induction exemplar closes).
