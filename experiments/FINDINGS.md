@@ -1292,3 +1292,12 @@ first grind_9467 goal closes); the blocker is the vendored cutsat path's treatme
 (grind's `toInt` machinery) and the driver misses the corresponding step (nonneg constraints
 for cast atoms, or the internalize gate). This is the last link for the grind_9467 file and
 the Nat-via-Int class generally.
+
+**Thread sharpened:** cutsat closes cast-atom bounds (`(x:Int) ≤ (y:Int), (y:Int) ≤ (x:Int),
+≠ ⊢ False`) and fvar-atom subtraction bounds — but not their combination: any fact of the form
+`(x:Int) - (y:Int) ≤ 0` (cast inside `HSub`, kept raw by the keepShape exemption) blocks the
+close even alongside otherwise-working facts (`/tmp/ztw3.lean`, both variants). Suspects, in
+order: the raw-form `propagateLe`/`toPolyLe?` path bailing on the sub while the `coreExpr`
+reflection route mis-fires for cast leaves; variable identity between the cast-atom inside the
+sub-poly and the standalone diseq sides across the `canonCutsatFacts` pass. Next probe: dump
+cutsat's `vars`/bounds on the two-fact case (the M3-F diagnostic pattern).
