@@ -1769,3 +1769,5 @@ Corpus v62: **112/341 strict** (+grind_arith_nonstd_insts, +grind_cutsat_instanc
 +grind_norm — instance canonicalization + export-and-recurse landing broadly; no losses).
 Timeouts 15 → 21: the export-recursion re-runs failing arith pipelines — added to the M15
 cost ledger. Session arc: 48 → 112 strict.
+
+Modulo-texts at v62: 19 pure-guard files → **131/341 modulo message texts** (112 strict).
