@@ -641,7 +641,7 @@ arith drivers: an ordering/equality goal is proved by refuting its negation; els
 def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefault do
   let ords ← collectOrdFacts
   let (eqs, diseqs) ← collectACHyps
-  trace[Egrind] "cutsat sees: ords={ords.map (·.e)} eqs={eqs.size} diseqs={diseqs.map (·.a)}"
+  trace[Egrind.debug] "cutsat sees: ords={ords.map (·.e)} eqs={eqs.size} diseqs={diseqs.map (·.a)}"
   let target ← instantiateMVars (← goal.getType)
   if (parseOrderCnstr? target).isSome then
     let notP := mkNot target
@@ -665,7 +665,7 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
     return true
   if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty then return false
   let (fp?, _) ← (runCutsatSolver ords eqs diseqs).run
-  trace[Egrind] "cutsat search: {fp?.isSome}"
+  trace[Egrind.debug] "cutsat search: {fp?.isSome}"
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then
     goal.assign (← mkExpectedTypeHint falseProof target)

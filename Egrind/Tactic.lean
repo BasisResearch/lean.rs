@@ -752,5 +752,6 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
 @[tactic egrindTraceTac] def evalEgrindTrace : Tactic := evalEgrindCore
 
 initialize registerTraceClass `Egrind
+initialize registerTraceClass `Egrind.debug
 
 end Egrind
