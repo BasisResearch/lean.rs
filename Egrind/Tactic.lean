@@ -73,6 +73,9 @@ structure Params where
   onlyLocal    : Bool := false
   extras       : List Name := []
   erased       : NameSet := {}
+  /-- Inductive predicates named as tactic arguments (`egrind [HasType]`): case-split on
+  hypotheses of these, exactly as `[grind cases]`-tagged types (grind's behavior). -/
+  casesExtra   : NameSet := {}
   /-- grind's `splitIte`: case-split on `ite`/`dite` conditions. -/
   splitIte     : Bool := true
   /-- grind's `splitImp`: case-split on propositional implication antecedents. -/
@@ -99,6 +102,7 @@ remaining split budget for this branch (grind's `Config.splits`); `resolved` the
 split on (grind's `markCaseSplitAsResolved`). -/
 partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     (resolved : Array Expr := #[]) : TacticM Unit := do
+
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
   -- Each is gated by an `Enabled` flag (grind's `-order`/`-ac`/`-ring`/`-linarith`/`-lia` parity).
   --
@@ -714,7 +718,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- branch of a non-recursive split is free; every other branch decrements.
   if splits > 0 then
     let mut cands ← goal.withContext <|
-      collectSplitCandidates goal resolved p.splitIte p.splitImp p.splitIndPred
+      collectSplitCandidates goal resolved p.splitIte p.splitImp p.splitIndPred p.casesExtra
     -- M11: `ite` conditions that exist only inside the e-graph (from rule instances the
     -- subterm scan cannot see) are split candidates too.
     if p.splitIte && cands.isEmpty then
@@ -854,9 +858,10 @@ add (`extras`) and the names to erase (`erased`). The grind modifiers (`=`, `←
 select *how* grind E-matches; egrind's matcher decides that from the theorem's shape, so only
 the named declaration matters here. A definition contributes its equation lemmas (grind's
 `grind [f]` unfolding). -/
-def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet) := do
+def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet × NameSet) := do
   let mut extras : Array Name := #[]
   let mut erased : NameSet := {}
+  let mut casesExtra : NameSet := {}
   for p in params do
     let alt := if p.getKind == ``Lean.Parser.Tactic.grindParam then p[0] else p
     match alt.getKind with
@@ -871,12 +876,15 @@ def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet) :=
         | .defnInfo _ => extras := extras ++ ((← getEqnsFor? n).getD #[n])
         | .inductInfo info =>
           -- `grind [I]` on an inductive adds its intro rules: the constructors become
-          -- facts/rules (`Foo.one : Foo 1` seeds `Foo 1 = True`).
+          -- facts/rules (`Foo.one : Foo 1` seeds `Foo 1 = True`) — and on an inductive
+          -- *predicate* it also enables case-splitting its hypotheses (grind's behavior;
+          -- `HasType.det` needs the `h₂` inversion, not just the intro rules).
           extras := extras ++ info.ctors.toArray
+          if ← isInductivePredicate n then casesExtra := casesExtra.insert n
         | _           => extras := extras.push n
       | none => logWarningAt p m!"egrind: ignoring parameter (cannot extract a constant name)"
     | _ => pure ()   -- anchors (`#hex`) and anything else: no egrind counterpart
-  return (extras.toList, erased)
+  return (extras.toList, erased, casesExtra)
 
 /-- Shared evaluator for `egrind` and `egrind?`: elaborate the grind-surface config, map the
 solver toggles, split controls, and egg caps, collect the bracket parameters, and run
@@ -888,8 +896,8 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let en : Enabled :=
     { order := c.order, ac := c.ac, ring := c.ring, linarith := c.linarith, lia := c.lia }
   let onlyLocal := !stx[2].isNone
-  let (extras, erased) ←
-    if stx[3].isNone then pure (([], {}) : List Name × NameSet)
+  let (extras, erased, casesExtra) ←
+    if stx[3].isNone then pure (([], {}, {}) : List Name × NameSet × NameSet)
     else elabEgrindParams stx[3][1].getSepArgs
   -- M6: grind's normalization context, built once per call (grind builds it per goal too).
   let normCtx ← Lean.Meta.Grind.getSimpContext c.toConfig
@@ -898,6 +906,7 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let origGoal ← goal.withContext do instantiateMVars (← goal.getType)
   let p : Params := {
     caps := caps, en := en, onlyLocal := onlyLocal, extras := extras, erased := erased,
+    casesExtra := casesExtra,
     splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred,
     maxGen := c.gen, maxInstances := c.instances,
     norm? := some (normCtx, normProcs), origGoal? := some origGoal }

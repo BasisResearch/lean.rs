@@ -1481,3 +1481,13 @@ linarith counterexample-model traces on goals egrind closes silently). v40: 17/3
 qualify → **113/341 modulo message texts** (96 strict). The 22 residual guard files mostly
 test grind *tooling* (grind_interactive: 102 errors, try?/suggestions/lint/trace UX), plus a
 tail of one-residual proving files (grind_ring_1 5/6, grind_split 1/3 …).
+
+grind_split proving residuals CLOSED — two fixes to inductive-predicate splitting. (1)
+**Inversion-first selection**: split-candidate `numCases` for ind-pred/cases hypotheses now
+counts only the constructors a `cases` keeps (conclusion's ctor-headed index positions must
+agree with the hypothesis's), so `selectSplit?`'s fewest-cases preference picks the near-free
+inversion (`h₂ : HasType (.plus a b) t₂`, 1 viable) over a generative variable-indexed sibling
+— before, `HasType.det`'s branches split `ha : HasType a .nat` forever (each split minting new
+HasType hyps) until the budget died. (2) **`egrind [I]` on an inductive predicate** now also
+enables case-splitting its hypotheses (grind's behavior) via `Params.casesExtra`, alongside
+the existing intro-rules seeding.

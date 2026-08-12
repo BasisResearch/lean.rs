@@ -105,7 +105,8 @@ internalizes them first — then goal/hypothesis subterms). `resolved` carries t
 split on along this branch (grind's `markCaseSplitAsResolved`), so a `match` split is not
 re-selected in its own branches. -/
 def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
-    (splitIte : Bool := true) (splitImp : Bool := false) (splitIndPred : Bool := false) :
+    (splitIte : Bool := true) (splitImp : Bool := false) (splitIndPred : Bool := false)
+    (casesExtra : NameSet := {}) :
     MetaM (Array SplitCandidate) := goal.withContext do
   let casesTypes ← grindCasesTypes
   let env ← getEnv
@@ -122,14 +123,37 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
       -- `[grind cases]`-tagged inductives; inductive predicates under `+splitIndPred`.
       -- The eager set (`And`/`Exists`/…) is destructured by the preamble, not split here.
       if declName != ``Or && !Lean.Meta.Grind.isBuiltinEagerCases declName then
-        let tagged := casesTypes.isSplit declName
+        let tagged := casesTypes.isSplit declName || casesExtra.contains declName
         let indPred ← if !tagged && splitIndPred then
           pure (← isInductivePredicate? declName).isSome
         else pure false
         if tagged || indPred then
           if let some (.inductInfo info) := env.find? declName then
+            -- Inversion refinement: count only the constructors a `cases` keeps — those whose
+            -- conclusion's ctor-headed index positions agree with the hypothesis's. Selection
+            -- then prefers the near-free *inversion* (`h₂ : HasType (.plus a b) t₂`, 1 viable
+            -- case) over a generative split on a variable-indexed sibling — grind's order.
+            let args := ty.getAppArgs
+            let viable ← (do
+              let mut viable := 0
+              for ctor in info.ctors do
+                let some (.ctorInfo ci) := env.find? ctor | viable := viable + 1
+                let ok ← try
+                  forallTelescopeReducing ci.type fun _ concl => do
+                    let cargs := concl.getAppArgs
+                    let mut ok := true
+                    for a in args, ca in cargs do
+                      if let .const an _ := a.getAppFn then
+                        if let .const cn _ := ca.getAppFn then
+                          let aCtor := (env.find? an).any fun i => i matches .ctorInfo _
+                          let cCtor := (env.find? cn).any fun i => i matches .ctorInfo _
+                          if aCtor && cCtor && an != cn then ok := false
+                    pure ok
+                catch _ => pure true
+                if ok then viable := viable + 1
+              pure viable)
             out := out.push
-              { kind := .hyp ldecl.fvarId, numCases := info.ctors.length, isRec := info.isRec, idx }
+              { kind := .hyp ldecl.fvarId, numCases := viable, isRec := info.isRec, idx }
             idx := idx + 1
     -- grind's `splitImp`: an implication hypothesis `p → q` with a propositional antecedent
     -- splits on `Classical.em p` (the `p` branch then derives `q` by modus ponens).
