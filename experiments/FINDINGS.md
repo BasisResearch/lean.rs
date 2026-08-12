@@ -1830,3 +1830,8 @@ the 6-arg `HAppend`), so the emitted instance is spelled in foldr form and never
 merges with the goal. NEXT: extraction-cost tuning in rust/src/egrind.rs (penalize
 definitional unfoldings / prefer surface operators), or resolve reprs against st.known
 spellings before instantiation.
+
+Corpus v67: **113/341** held with assoc-only rev gating (+grind_attrs; canon_bug is a
+load-flake, 0 solo). Timeouts 17 → 24 across the mechanism batch — the M15 debt now gates
+mechanism work: every added pass charges the failing tail. Pivoting to M15 (the plan's
+by_contra short-circuit + retry budgets) before more coverage classes.
