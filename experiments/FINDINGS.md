@@ -1347,3 +1347,14 @@ before `ShareCommon` and `varMap` see them. `grind_9467` flips; corpus **77/341 
 across 31 monotone sweeps, zero regressions ever. The debugging chain for the record:
 probe-vs-pipeline divergence → five environmental hypotheses eliminated empirically →
 per-step feed traces identical → pre-check state dump revealed the variable split.
+
+### Proof-irrelevant reification — the session's largest single unlock (corpus v33 = 94)
+
+Interning proofs by their *proposition* (all proofs of one `Prop` share an egg atom; replay
+sound because proof irrelevance is definitional in Lean's kernel) flipped **seventeen corpus
+files at once**: `grind_fin_bug`, `grind_fin_zero`, `grind_countP`, `grind_smul_issue`,
+`grind_preord_module`, `grind_linarith_rational`, `grind_cutsat_commring`,
+`grind_human_eval_114`, `grind_append_issue`, nested-proof and `proveEq` issues, and more.
+Nested proof arguments had been silently splitting e-classes across a wide swath of the
+corpus — every `Fin`/`Subtype`-adjacent term carries one. Corpus: **48 → 94 strict** across
+33 monotone, regression-free sweeps (≈127/341 with the message-text exclusion).
