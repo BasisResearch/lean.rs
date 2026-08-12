@@ -1885,3 +1885,10 @@ different positions, and "first child" is the type argument), prop-conclusion e-
 matching, extraction internals-penalty, plus `List.append_assoc` as a builtin (the DB
 eq-gather misses it — gather-gap recorded as a follow-up: check gatherGrindEqLemmas' filter
 against assoc-family registrations). Prefix/suffix/infix append goals close.
+
+Corpus v71: **115/341 strict** (+grind_ac_4 — the long-chased `++ []` closes via the assoc
+chain — and +grind_assoc; −grind_dvd_propagate_issue, a REAL trade: bidirectional assoc
+densifies append-heavy graphs and its induction goals now die at whnf heartbeats, 2 errors
+solo). Timeouts 14. Queued: dvd_propagate joins the M15 tail (its goals are
+heartbeat-marginal; the incremental-scan work should recover it). Session arc: 48 → 115
+strict, mathlib 92 → 308.
