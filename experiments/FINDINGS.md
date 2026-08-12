@@ -1514,3 +1514,5 @@ grind_bool_diseq CLOSED (all 8) — **Bool exhaustion** in the Eq-node downward 
 equality-with-a-Bool-literal prop proven *False* in-graph (`(x = false) ~ False` through
 `x = false ↔ q`, `¬q`) flips to the other literal as a ground merge, via `Or.resolve` on
 `Bool.eq_false_or_eq_true` (either literal orientation). grind's Bool propagator equivalent.
+
+Corpus v44: **98/341 strict** (+grind_bool_diseq, no losses).
