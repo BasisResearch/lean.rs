@@ -1802,3 +1802,10 @@ grind_cutsat_toint_1 20 — the ToInt bridge class (UInt/Fin via ToIntM, shim su
 (6) M15 incremental deep rounds (245 mathlib timeouts + 16 corpus); (7) deferred designs:
 generation-tracked chaining (Even 16), ring-nf into ineqs (nonlinear-pow), full HEq (`▸`),
 grind tooling parity (interactive/try?/lint, ~20 files).
+
+grind_ctorIdx 14 → 12 — the ord-node search GENERALIZED to **dynamic prop-head patterns**:
+every const-headed Prop among the known terms contributes a node search (`(Nat.hasNotBit ?v0
+?v1)` alongside the LE/LT hardcodes), with the whnf-unfold decide fallback attached — seeded
+facts' class reprs are `True`, so only node-level search sees congruence-closed ground
+variants like `hasNotBit 1 0`. The 12 residuals are the HEq-indexed-type class (`(x : IT m) ≍
+IT.con1 4` — the full-HEq design item).

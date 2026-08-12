@@ -1088,29 +1088,44 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- closed form (`6 ≤ ctorIdx (double n)` with `ctorIdx ~ 0`). Search the ord nodes,
   -- rebuild from child reprs, decide, and assert — congruence merges the rebuilt prop with
   -- the original node, closing through the True~False clash.
-  for (pat, hd) in [("(LE.le ?v0 ?v1 ?v2 ?v3)", ``LE.le), ("(LT.lt ?v0 ?v1 ?v2 ?v3)", ``LT.lt),
-                    ("(GE.ge ?v0 ?v1 ?v2 ?v3)", ``GE.ge), ("(GT.gt ?v0 ?v1 ?v2 ?v3)", ``GT.gt)] do
+  -- Dynamic prop-head patterns: every const-headed Prop among the known terms contributes a
+  -- node search (`(LE.le ?…)`, `(Nat.hasNotBit ?…)`, …) — a seeded fact's class repr is
+  -- `True`, so only node-level search sees the congruence-closed ground variants.
+  let mut propHeads : Std.HashMap Name Nat := {}
+  if scanDeep then
+    for sub in st.known do
+      if sub.isApp && sub.getAppNumArgs ≤ 6 then
+        if let .const n _ := sub.getAppFn then
+          if ← (try isProp sub catch _ => pure false) then
+            propHeads := propHeads.insert n sub.getAppNumArgs
+  for (hd, arity) in propHeads.toList do
+    let pat := "(" ++ symOfName hd ++ " " ++
+      " ".intercalate ((List.range arity).map fun i => s!"?v{i}") ++ ")"
     let lines ← if scanDeep then st.eg.search_pattern pat else pure ""
-    for line in lines.splitOn "
-" do
+    for line in lines.splitOn "\n" do
       if line.isEmpty then continue
       let mut vals : Std.HashMap String Expr := {}
-      for f in line.splitOn "	" do
+      for f in line.splitOn "\t" do
         if f.startsWith "#" then continue
         let toks := f.splitOn " "
         let v :: rest := toks | continue
         if let some e0 := parseClassRepr? st.rstate (" ".intercalate rest) then
           if let some e ← relevelChecked e0 then
             vals := vals.insert v e
-      let some a := vals["?v2"]? | continue
-      let some b := vals["?v3"]? | continue
-      if a.hasFVar || b.hasFVar || a.hasExprMVar || b.hasExprMVar then continue
-      if hasProofMarker a || hasProofMarker b then continue
+      let args? : Option (Array Expr) := Id.run do
+        let mut out : Array Expr := #[]
+        for i in [0:arity] do
+          let some v := vals[s!"?v{i}"]? | return none
+          out := out.push v
+        return some out
+      let some args := args? | continue
+      if args.any (fun a => a.hasFVar || a.hasExprMVar || hasProofMarker a) then continue
       let prop? ← try
-        let p ← mkAppOptM hd #[none, none, some a, some b]
-        pure (some p)
+        let p := mkAppN (← mkConstWithFreshMVarLevels hd) args
+        relevelChecked p
       catch _ => pure none
       let some prop := prop? | continue
+      unless ← (try isProp prop catch _ => pure false) do continue
       if st.seen.contains prop || st.decideFailed.contains prop then continue
       let hb ← IO.getNumHeartbeats
       let dec? ← tryCatchRuntimeEx
@@ -1125,7 +1140,22 @@ partial def satLoop (goal : MVarId) (target : Expr)
             let pf ← mkDecideProof (mkNot prop)
             Meta.check pf
             pure (some (false, pf))
-          catch _ => pure none)
+          catch _ =>
+          -- whnf-unfold fallback (props without Decidable instances, e.g. `Nat.hasNotBit`).
+          (do
+            let u ← whnf prop
+            if u == prop then pure none else
+            try
+              let pf ← mkDecideProof u
+              Meta.check pf
+              pure (some (true, ← mkExpectedTypeHint pf prop))
+            catch _ =>
+            try
+              let pf ← mkDecideProof (mkNot u)
+              Meta.check pf
+              pure (some (false, ← mkExpectedTypeHint pf (mkNot prop)))
+            catch _ => pure none)
+          <|> pure none)
         (fun _ => pure none)
       match dec? with
       | some (true, pf) =>
