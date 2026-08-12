@@ -98,8 +98,13 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
       nextIdx.set (i + 1)
       instMap.modify (·.insert inst i)
       return some i
+    -- RHS instances wildcard ONLY when the LHS bound the same instance — an RHS-only
+    -- wildcard is an unbound egg variable and the whole rule is rejected (the rewrite
+    -- *creates* the RHS node, so a concrete spelling there is ours to choose).
+    let instVarRhs? : Expr → ReifyM (Option Nat) := fun inst => do
+      pure (← instMap.get)[inst]?
     let (lpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVar?) lhs) rstate
-    let (rpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVar?) rhs) rstate
+    let (rpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVarRhs?) rhs) rstate
     return (some (ruleName, lpat.render, rpat.render), rstate)
 
 /-- Reify an equational theorem `name : ∀ xs, lhs = rhs` into an egg rewrite `(ruleName, lhsPat,

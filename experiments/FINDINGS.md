@@ -1711,3 +1711,10 @@ LHS/RHS stay linked and egg's rewrite is well-formed; goal reification keeps con
 instances, and replay re-checks with `isDefEq`, so the added laxness is sound. The Grind
 algebra axioms (zero/one collapse + comm) join the builtins as spelling-blind egg rules.
 Every class-generic rule in the DB was spelling-brittle before this.
+
+Corpus v58: 107 (+commsemiring, −grind_9562). The 9562 loss was the wildcard mechanism's
+edge: an Iff rule whose RHS mentions instances the LHS never binds (`Collinear ?p ?q ?r ↔
+… angle … = 0 …`) produced unbound egg variables and the whole rule was rejected. RHS
+instances now wildcard only when the LHS bound the same instance expr; otherwise they stay
+concrete (the rewrite creates the RHS node, so the spelling is ours to choose). Both files
+close solo.
