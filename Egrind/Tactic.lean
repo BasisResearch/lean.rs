@@ -671,15 +671,27 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     | (``GT.gt, #[_, _, a, _]) => chk a
     | (``Eq, #[_, a, _]) => chk a
     | (``Ne, #[_, a, _]) => chk a
+    | (``False, _) =>
+      -- Refutation mode: a `False` goal with an ord hypothesis is the arith case too
+      -- (`2^(n+1) > 8` with `2^(n+1) ~ 8` known only to egg).
+      (← getLCtx).anyM fun ldecl => do
+        if ldecl.isImplementationDetail then return false
+        let hty ← instantiateMVars ldecl.type
+        match hty.getAppFnArgs with
+        | (``LE.le, #[_, _, a, _]) => chk a
+        | (``LT.lt, #[_, _, a, _]) => chk a
+        | (``GE.ge, #[_, _, a, _]) => chk a
+        | (``GT.gt, #[_, _, a, _]) => chk a
+        | _ => return false
     | _ => pure false
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
       (derivedEqs? := none) (goalAliases? := some goalAliases) then
-      -- Forward exchange stays disabled even under the arith gate: with sizeOf preamble
-      -- seeding covering its target class, the per-branch quadratic scan only costs (it
-      -- re-tipped grind_countP into heartbeat exhaustion). The gate + loop-safe assert
-      -- machinery above/below stays, ready if a future class needs it.
+      -- Forward exchange stays disabled even under the (widened) arith gate: measured twice,
+      -- it costs more than it gains (grind_countP loses 3 goals to the per-branch scan while
+      -- grind_cutsat_pow still fails — its eval-merge never surfaces in time). The gate +
+      -- loop-safe machinery stays for a future generation-tracked pass.
     trace[Egrind] "closed via the egg saturation core"; return
   -- M16 **goal-alias proving**: the goal is a bare prop egg equates with an ord-shaped
   -- arith prop (through an `↔`/`=` hypothesis). Prove the alias as its own goal with the

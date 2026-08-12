@@ -1578,3 +1578,9 @@ grind_decide_bool_issues 5 → 4 (+ grind_bool_prop's remaining classes recorded
 **Prop idempotence** as builtin nonlinear egg rules (`Bool.and_self/or_self/not_not`,
 `and_self/or_self/Classical.not_not`) — grind's normalizer turns `X = true ↔ Y = true` into a
 *Prop equality* `(P ∧ P) = P` (not an Iff), which closes only through the prop-level rule.
+
+Second exchange measurement (grind_cutsat_pow): widened the arith gate to False-goals with ord
+hypotheses and re-enabled — countP lost 3 goals again while pow still failed (the ground-eval
+merge `2^(2+1) ~ 8` exists in-graph but the exchange pair never surfaces in time to matter).
+Reverted to disabled; the widened gate stays in place for a future generation-tracked pass.
+grind_cutsat_pow joins the deferred egg→cutsat-crossing class.
