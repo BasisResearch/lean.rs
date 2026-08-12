@@ -468,10 +468,11 @@ def gatherHypSources : MetaM (Array MatchSource) := do
     let ty ← instantiateMVars ldecl.type
     unless ty.isForall do continue
     unless ← isProp ty do continue
-    let hasPremise ← forallTelescope ty fun xs _ => do
-      xs.anyM fun x => do isProp (← inferType x)
-    if hasPremise then
-      out := out.push { pf := ldecl.toExpr, ty }
+    -- Premise-carrying implications AND premiseless ∀-facts (`h : ∀ x, p x` instantiates by
+    -- conclusion-matching known props — grind activates local foralls the same way). The
+    -- equational ∀-hyps also land here; `ematchForward` returns nothing for them (they ride
+    -- the hypRules egg path instead).
+    out := out.push { pf := ldecl.toExpr, ty }
   return out
 
 /-- M7c — **e-class E-matching** via egg's own `Pattern::search`. A conditional equational
