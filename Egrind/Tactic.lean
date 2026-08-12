@@ -485,6 +485,40 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         goal := g
       egrindCore goal p splits resolved
       return
+  -- 2a⁗ (M16). **HEq → Eq**: a heterogeneous-equality hypothesis whose sides' types are
+  -- definitionally equal converts to a plain equality (`eq_of_heq`), joining the ground-
+  -- rewrite machinery. New-fact gating terminates the recursion.
+  do
+    let heqs ← goal.withContext do
+      let mut tys : Array Expr := #[]
+      let mut out : Array (Expr × Expr) := #[]
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        tys := tys.push (← instantiateMVars ldecl.type)
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        if let some (tA, a, tB, b) := ty.heq? then
+          if ← isDefEq tA tB then
+            let pf? ← try
+              let pf ← mkAppM ``eq_of_heq #[ldecl.toExpr]
+              let pty ← inferType pf
+              if tys.contains pty || (out.map (·.2)).contains pty then pure none
+              else pure (some (pf, pty))
+            catch _ => pure none
+            if let some (pf, pty) := pf? then
+              out := out.push (pf, pty)
+          else pure ()
+      pure out
+    if heqs.size > 0 then
+      trace[Egrind] "converting {heqs.size} HEq hypothesis(es) to Eq"
+      let mut goal := goal
+      for (pf, pty) in heqs do
+        goal ← goal.assert `heq pty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2b. modus ponens on local implications: `h : A → B` with `ha : A` present and `B` absent
   -- asserts `h ha : B` (grind derives this by truth propagation in its e-graph; egrind's
   -- solvers and E-matcher want the fact explicit). An implication fires at most once — after
