@@ -131,12 +131,18 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- the same fail-cleanly guarantee the Rust `catch_unwind` gives the egg core. Never unsound: a
   -- caught solver only ever means a goal *doesn't* close, never a wrong proof.
   let attempt (name : String) (tac : MetaM Bool) : TacticM Bool := do
-    try
-      if ← tac then trace[Egrind] "closed by the {name} solver"; return true
-      return false
-    catch e =>
-      trace[Egrind] "the {name} solver was skipped ({e.toMessageData})"
-      return false
+    -- `tryCatchRuntimeEx`: a solver-internal recursion/heartbeat bomb (`maxRecDepth` is a
+    -- *runtime* exception plain `catch` skips) degrades to "solver skipped", not a dead goal.
+    tryCatchRuntimeEx
+      (try
+        if ← tac then trace[Egrind] "closed by the {name} solver"; return true
+        return false
+      catch e =>
+        trace[Egrind] "the {name} solver was skipped ({e.toMessageData})"
+        return false)
+      (fun e => do
+        trace[Egrind] "the {name} solver died ({e.toMessageData})"
+        return false)
   -- **grind's refutation preamble** (coverage, M4+): grind intros the goal's binders, negates
   -- what remains, and destructures propositional structure before saturating; without this,
   -- any `∀`/`→`/`¬`/`≠`/`∧`/`↔` goal — the modal corpus/mathlib failure shape — never even
@@ -594,6 +600,22 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
                 pure (some #[← mkAppM ``Egrind.sub_ident #[a, b],
                              ← mkAppM ``Egrind.sub_total #[a, b]])
               else pure none
+            else if (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``HDiv.hDiv 6) then
+              -- Nat `%`/`/` sites (the existing div/mod block is Int-only): the Euclidean
+              -- identity + the mod upper bound, omega's Nat encoding.
+              let a := sub.getAppArgs[4]!
+              let k := sub.getAppArgs[5]!
+              if (← inferType a).isConstOf ``Nat then
+                let mut pfs : Array Expr := #[← mkAppM ``Nat.div_add_mod #[a, k]]
+                let hkPos? ← try
+                  let pf ← mkDecideProof (← mkAppM ``LT.lt #[mkNatLit 0, k])
+                  Meta.check pf
+                  pure (some pf)
+                catch _ => pure none
+                if let some hk := hkPos? then
+                  pfs := pfs.push (← mkAppM ``Nat.mod_lt #[a, hk])
+                pure (some pfs)
+              else pure none
             else if sub.isAppOfArity ``Int.natAbs 1 then
               let a := sub.appArg!
               pure (some #[← mkAppM ``Int.natAbs_eq #[a],
@@ -847,7 +869,10 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         trace[Egrind] "case-splitting on a hypothesis ({c.numCases} case(s))"
         let subs ← goal.cases fvarId
         for h : i in [0:subs.size] do
-          egrindCore subs[i].mvarId p (branchBudget i) resolved
+          -- Fresh seeded-sites ref per branch: the memo is per-*context* — a sibling branch
+          -- never saw the facts the first branch's seeding asserted.
+          egrindCore subs[i].mvarId { p with seeded? := some (← IO.mkRef {}) }
+            (branchBudget i) resolved
         return
       | .em cond =>
         trace[Egrind] "splitting on a condition via Classical.em: {cond}"
@@ -858,7 +883,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         let (fv, goal) ← goal.intro1P
         let subs ← goal.cases fv
         for h : i in [0:subs.size] do
-          egrindCore subs[i].mvarId p (branchBudget i) resolved
+          egrindCore subs[i].mvarId { p with seeded? := some (← IO.mkRef {}) }
+            (branchBudget i) resolved
         return
       | .matchApp e =>
         trace[Egrind] "splitting a match application ({c.numCases} alternative(s))"
@@ -877,7 +903,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
               if ty.isEq then Lean.Meta.subst s fv   -- picks the substitutable side itself
               else pure s
             catch _ => pure s
-          egrindCore s p (branchBudget i) (resolved.push e)
+          egrindCore s { p with seeded? := some (← IO.mkRef {}) }
+            (branchBudget i) (resolved.push e)
           i := i + 1
         return
   let target ← goal.withContext do instantiateMVars (← goal.getType)
@@ -890,7 +917,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       let closed ← try
         let subs ← goal.applyConst ``funext
         for s in subs do
-          egrindCore s p splits resolved
+          egrindCore s { p with seeded? := some (← IO.mkRef {}) } splits resolved
         pure true
       catch _ => pure false
       if closed then return
@@ -900,7 +927,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     let ctor := if target.isAppOfArity ``And 2 then ``And.intro else ``Iff.intro
     let subs ← goal.applyConst ctor
     for s in subs do
-      egrindCore s p splits resolved
+      egrindCore s { p with seeded? := some (← IO.mkRef {}) } splits resolved
     return
   -- 5. refutation fallback: negate a still-open `Prop` goal (grind's core move) and derive
   -- `False` — `¬goal` lands in the context, where the solvers/egg/E-matching can use it.

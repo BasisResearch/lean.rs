@@ -1722,3 +1722,12 @@ close solo.
 Corpus v59: **108/341 strict** (+grind_commsemiring via instance wildcards, no losses —
 the corrected LHS-bound-only scoping holds). Session arc: 48 → 108 strict; mathlib at the
 306 peak with the wildcard effect unmeasured — v11 next.
+
+grind_cutsat_nat_dvd 4 → 1 (only the nonlinear `7 ∣ (660+i)*(1319-i)` remains). Three fixes:
+(1) solver `attempt` now catches *runtime* exceptions (`maxRecDepth` from a cutsat-internal
+recursion escaped plain `catch` and killed goals); (2) **Nat `%`/`/` seeding** — the div/mod
+block was Int-only; Nat sites seed `Nat.div_add_mod` + `Nat.mod_lt` (literal-positive divisor,
+decided); (3) the once-per-site seeded ref was leaking across SPLIT BRANCHES — branch 1 marks
+the site, sibling branch 2 (fresh context, no facts) skipped seeding. Every multi-goal
+recursion (cases/em/matchApp/funext/∧-split) now hands branches a fresh ref; linear
+assert-recursions keep the shared one.
