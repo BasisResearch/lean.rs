@@ -156,10 +156,12 @@ per constant symbol, so a parsed term can pair, say, `List.nil.{u}` with `Nat` �
 Replace every constant's levels with fresh metavariables and let `Meta.check` solve them from
 the actual argument types; `none` if the term doesn't check even then. -/
 def relevelChecked (e : Expr) : MetaM (Option Expr) := do
-  let e' ← Core.transform e (pre := fun s => do
-    match s with
-    | .const n ls => return .done (.const n (← ls.mapM fun _ => mkFreshLevelMVar))
-    | _ => return .continue)
+  -- Proof-irrelevant atoms parse back as applications of the `«egrind.proof»` *marker* — not a
+  -- real constant, so `check` can never succeed on a term containing one. Those pass through
+  -- unchecked (the pre-relevel behavior); rejecting them wholesale regressed every
+  -- proof-carrying theory (`Fin.mk` literals, cutsat certificates).
+  if (e.find? fun s => s.isConstOf `«egrind.proof»).isSome then
+    return some e
   -- `check` can `whnf` its way into a heartbeat blowup — a *runtime* exception plain `catch`
   -- skips, killing the whole goal. Give it its own small budget and swallow the timeout.
   let hb ← IO.getNumHeartbeats
@@ -168,6 +170,13 @@ def relevelChecked (e : Expr) : MetaM (Option Expr) := do
         ctx with
         maxHeartbeats := 20000 * 1000
         initHeartbeats := hb }) do
+      -- Fast path: most candidates are already well-typed as stored.
+      if ← (try Meta.check e; pure true catch _ => pure false) then
+        return some e
+      let e' ← Core.transform e (pre := fun s => do
+        match s with
+        | .const n ls => return .done (.const n (← ls.mapM fun _ => mkFreshLevelMVar))
+        | _ => return .continue)
       try
         Meta.check e'
         return some (← instantiateMVars e')

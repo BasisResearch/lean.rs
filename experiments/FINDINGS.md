@@ -1398,3 +1398,23 @@ fixes hold at scale. Session ledger at this point: corpus **48 → 94 strict** (
 transient regression immediately reverted), mathlib **92 → 292 (3.2×)**, benchmark at grind
 parity or better, every closure kernel-checked, suite green across ~87 commits, no design
 fork at any point.
+
+2026-08-12. **The "imprecision is sound" assumption for inverse parses was FALSE.** The
+`symToExpr` inverse map keeps *one* universe instantiation per constant symbol, so a parsed
+e-class representative can be ill-typed (`List.nil.{u_1} Nat` — goal-level universe paired
+with a `Type 0` argument). The doc comment claimed such candidates "just fail unification
+later"; they don't. `unifyPattern`'s argwise FO mode assigns a lemma's metavariables piecemeal
+(`?α := Nat` from one argument, `?u := u_1` from the level list) with nothing enforcing
+`Nat : Type u_1`, minting ill-typed *instances* whose equations then poison replay several
+steps downstream — the grind_list_count `List.map_nil` "RHS does not match the site" errors,
+where both sides pretty-print as `[]` and differ only in the nil's universe. Fix in two parts:
+(1) `relevelChecked` (Reconstruct) rebuilds every constant with fresh level mvars and lets
+`Meta.check` solve them from actual argument types, applied at all six inverse-parse
+consumption sites; (2) replay's `applyStep` now binds residual step mvars — a rule side that
+drops binders, e.g. `sum_nil` used backward has RHS `0` and constrains *nothing* — against the
+explanation's own step term at the site (inverse-parsed + releveled), before class synthesis.
+Also: the ground-eval `whnf` and the relevel `check` each get a private heartbeat budget via
+`tryCatchRuntimeEx` (heartbeat exhaustion is a *runtime* exception that plain `catch` skips —
+it was killing whole goals), and relevel results + failed ground decisions are cached across
+rounds in `Loop`. grind_list_count: `countP_flatten` closes; failing-line set otherwise
+unchanged; suite green.
