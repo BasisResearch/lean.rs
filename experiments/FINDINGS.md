@@ -1650,3 +1650,6 @@ div/mod-seeding pattern): each site asserts its linear identity + case split —
 `Int.natAbs_eq` + cast-nonneg per natAbs, `Int.self_le_toNat` + `Egrind.toNat_cases` +
 cast-nonneg per toNat. cutsat gets the linear couplings; the splitter decides the
 disjunctions. The truncated-sub ord goals close.
+
+Corpus v54: **108/341 strict** stable (sub/natAbs/toNat seedings land goal-level inside
+still-failing files; timeouts 13 → 14 — seeding cost on marginal files).
