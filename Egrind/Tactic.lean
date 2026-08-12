@@ -982,7 +982,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         for h : i in [0:subs.size] do
           -- Fresh seeded-sites ref per branch: the memo is per-*context* — a sibling branch
           -- never saw the facts the first branch's seeding asserted.
-          egrindCore subs[i].mvarId { p with seeded? := some (← IO.mkRef {}) }
+          egrindCore subs[i].mvarId
+            { p with seeded? := some (← IO.mkRef {}), maxGen := min p.maxGen 5 }
             (branchBudget i) (resolved.push hypTy)
         return
       | .em cond =>
@@ -994,7 +995,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         let (fv, goal) ← goal.intro1P
         let subs ← goal.cases fv
         for h : i in [0:subs.size] do
-          egrindCore subs[i].mvarId { p with seeded? := some (← IO.mkRef {}) }
+          egrindCore subs[i].mvarId
+            { p with seeded? := some (← IO.mkRef {}), maxGen := min p.maxGen 5 }
             (branchBudget i) resolved
         return
       | .matchApp e =>
