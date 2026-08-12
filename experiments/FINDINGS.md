@@ -1454,3 +1454,9 @@ file), collector now admits fvars and caps at 16 terms. Landmine defused: the ex
 presence check used raw `mkEq` forms while M6 normalizes asserted hypotheses — an infinite
 re-assert loop (M5Split suite timeouts) fixed by normalizing before the check, exactly the
 div/mod discipline.
+
+Exchange re-disabled after measurement: with sizeOf seeding in place, the arith-gated forward
+exchange only cost — its per-branch quadratic scan re-tipped grind_countP into heartbeat
+exhaustion (v39: +11259/−countP). Seeding alone closes grind_11259 AND countP recovers
+(both 0 errors solo). The gate + normalized loop-safe assert machinery stays in place,
+disabled, for any future class that needs egg→solver equality transport beyond sizeOf.

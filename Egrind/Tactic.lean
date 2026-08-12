@@ -670,7 +670,11 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
-      (derivedEqs? := if arithGoal then some derivedEqs else none) then
+      (derivedEqs? := none) then
+      -- Forward exchange stays disabled even under the arith gate: with sizeOf preamble
+      -- seeding covering its target class, the per-branch quadratic scan only costs (it
+      -- re-tipped grind_countP into heartbeat exhaustion). The gate + loop-safe assert
+      -- machinery above/below stays, ready if a future class needs it.
     trace[Egrind] "closed via the egg saturation core"; return
   -- M16 forward exchange: egg-derived ground equalities become hypotheses for the solvers.
   do
