@@ -1301,3 +1301,13 @@ order: the raw-form `propagateLe`/`toPolyLe?` path bailing on the sub while the 
 reflection route mis-fires for cast leaves; variable identity between the cast-atom inside the
 sub-poly and the standalone diseq sides across the `canonCutsatFacts` pass. Next probe: dump
 cutsat's `vars`/bounds on the two-fact case (the M3-F diagnostic pattern).
+
+**Thread narrowed to its endpoint:** `trySolveCutsat` closes the exact post-normalization
+context when driven directly (probe: `falseProof: true, trySolveCutsat: true` on
+`{↑x-↑y ≤ 0, ↑y ≤ ↑x, ¬(↑x = ↑y)}`), but the same goal fails through `egrind` even with all
+other solvers disabled and no preamble assertions (trace shows only the normalization step).
+The one remaining difference: normalization *replaces* the `Ne` hypothesis via
+`applySimpResultToLocalDecl`, so its type's `↑x`/`↑y` subterms are fresh `Expr` pointers —
+the M3-F cross-hypothesis pointer-identity hazard, again; verify `canonCutsatFacts` covers
+the ord-facts' *sub-poly* leaves and not just the eq/diseq sides. This is a one-function fix
+once confirmed (extend the ShareCommon pass), and it unblocks the Nat-via-Int class.
