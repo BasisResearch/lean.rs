@@ -57,18 +57,34 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
     -- arguments only) stay egg rules.
     if let .const lh _ := lhs.getAppFn then
       if lhs.isApp then
+        let lhsArgs := lhs.getAppArgs
+        let hasPatVar (e : Expr) : Bool :=
+          Option.isSome <| e.find? fun v =>
+            match v with
+            | .fvar fid => idxOf.contains fid
+            | _ => false
+        -- Positional growth analysis against the LHS arguments: an index *grows* when a bare
+        -- LHS variable maps to a composite (non-lh-headed) term over pattern variables
+        -- (`f ?n ↦ f (?n+1)`); it *shrinks* when an LHS composite maps to a bare variable it
+        -- contains (`foldl op init (?x :: ?xs) ↦ foldl op (op init ?x) ?xs` — the list
+        -- argument shrinks, so egg's unfolding is structurally bounded and stays a rule).
         let growing := Option.isSome <| rhs.find? fun sub =>
           match sub.getAppFn with
           | .const n _ =>
-            n == lh && sub.getAppArgs.any fun a =>
-              a.isApp &&
-              (match a.getAppFn with
-               | .const m _ => m != lh
-               | _ => true) &&
-              (Option.isSome <| a.find? fun v =>
-                match v with
-                | .fvar fid => idxOf.contains fid
-                | _ => false)
+            if n != lh || sub.getAppNumArgs != lhsArgs.size then false
+            else Id.run do
+              let rargs := sub.getAppArgs
+              let mut grows := false
+              let mut shrinks := false
+              for la in lhsArgs, ra in rargs do
+                if la.isFVar && ra.isApp then
+                  let raOther := match ra.getAppFn with
+                    | .const m _ => m != lh
+                    | _ => true
+                  if raOther && hasPatVar ra then grows := true
+                if la.isApp && ra.isFVar && hasPatVar la then
+                  if (la.find? (· == ra)).isSome then shrinks := true
+              return grows && !shrinks
           | _ => false
         if growing then return (none, rstate)
     let patVar? := fun fid => idxOf[fid]?
