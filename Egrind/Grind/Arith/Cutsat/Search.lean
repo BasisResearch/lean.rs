@@ -55,7 +55,7 @@ private def checkIsNextVar (x : Var) : GoalM Unit := do
     throwError "`grind` internal error, assigning variable out of order"
 
 private def traceAssignment (x : Var) (v : Rat) : GoalM Unit := do
-  pure ()
+  trace[grind.debug.lia.search.assign] "{quoteIfArithTerm (← getVar x)} := {v}"
 
 private def setAssignment (x : Var) (v : Rat) : GoalM Unit := do
   checkIsNextVar x
@@ -206,7 +206,7 @@ def DvdCnstr.getSolutions? (c : DvdCnstr) : SearchM (Option DvdSolution) := do
   return some { d, b := -b*a' }
 
 def resolveDvdConflict (c : DvdCnstr) : GoalM Unit := do
-  pure ()
+  trace[grind.debug.lia.search.conflict] "{← c.ppC}"
   let d := c.d
   let .add a _ p := c.p | c.throwUnexpected
   { d := a.gcd d, p, h := .elim c : DvdCnstr }.assert
@@ -292,12 +292,12 @@ partial def findRatVal (lower upper : Rat) (diseqVals : Array (Rat × DiseqCnstr
     v
 
 def resolveRealLowerUpperConflict (c₁ c₂ : LeCnstr) : GoalM Bool := do
-  pure ()
+  trace[grind.debug.lia.search.conflict] "{← c₁.ppC}, {← c₂.ppC}"
   let .add a₁ _ p₁ := c₁.p | c₁.throwUnexpected
   let .add a₂ _ p₂ := c₂.p | c₂.throwUnexpected
   let p := p₁.mul a₂.natAbs |>.combine (p₂.mul a₁.natAbs)
   if (← p.satisfiedLeC) != .false then
-    pure ()
+    trace[grind.lia.conflict] "not resolved"
     return false
   else
     let k := p.gcdCoeffs'
@@ -305,7 +305,7 @@ def resolveRealLowerUpperConflict (c₁ c₂ : LeCnstr) : GoalM Bool := do
       { p, h := .combine c₁ c₂ : LeCnstr }
     else
       { p := p.div k, h := .combineDivCoeffs c₁ c₂ k : LeCnstr }
-    pure ()
+    trace[grind.debug.lia.search.conflict] "resolved: {← c.ppC}"
     c.assert
     return true
 
@@ -322,7 +322,7 @@ def resolveCooperUnary (pred : CooperSplitPred) : SearchM Bool := do
   return true
 
 def resolveCooperPred (pred : CooperSplitPred) : SearchM Unit := do
-  pure ()
+  trace[grind.debug.lia.search.conflict] "[{pred.numCases}]: {← pred.ppC}"
   if (← resolveCooperUnary pred) then
     return
   let n := pred.numCases
@@ -339,11 +339,11 @@ def resolveCooperDvd (c₁ c₂ : LeCnstr) (c₃ : DvdCnstr) : SearchM Unit := d
 
 def DiseqCnstr.split (c : DiseqCnstr) : SearchM LeCnstr := do
   let fvarId ← if let some fvarId := (← get').diseqSplits.find? c.p then
-    pure ()
+    trace[grind.debug.lia.search.split] "{← c.ppC}, reusing {fvarId.name}"
     pure fvarId
   else
     let fvarId ← mkCase (.diseq c)
-    pure ()
+    trace[grind.debug.lia.search.split] "{← c.ppC}, {fvarId.name}"
     modify' fun s => { s with diseqSplits := s.diseqSplits.insert c.p fvarId }
     pure fvarId
   let p₂ := c.p.addConst 1
@@ -383,7 +383,7 @@ def resolveRatDiseq (c₁ : LeCnstr) (c : DiseqCnstr) : SearchM Unit := do
 
 def processVar (x : Var) : SearchM Unit := do
   if (← eliminated x) then
-    pure ()
+    trace[grind.debug.lia.search] "eliminated: {← getVar x}"
     /-
     Variable has been eliminated, and will be assigned later after we have assigned
     variables that have not been eliminated.
@@ -396,7 +396,7 @@ def processVar (x : Var) : SearchM Unit := do
     if let some solutions ← c.getSolutions? then
       pure solutions
     else
-      pure ()
+      trace[grind.debug.lia.search] "dvd conflict: {← c.ppC}"
       resolveDvdConflict c
       return ()
   else
@@ -411,15 +411,15 @@ def processVar (x : Var) : SearchM Unit := do
   | some (lower, _), none =>
     let lower := lower.ceil
     let v := dvdSol.geAvoiding lower diseqVals
-    pure ()
+    trace[grind.debug.lia.search] "{lower} ≤ {quoteIfArithTerm (← getVar x)} := {v}"
     setAssignment x v
   | none, some (upper, _) =>
     let upper := upper.floor
     let v := dvdSol.leAvoiding upper diseqVals
-    pure ()
+    trace[grind.debug.lia.search] "{quoteIfArithTerm (← getVar x)} := {v} ≤ {upper}"
     setAssignment x v
   | some (lower, c₁), some (upper, c₂) =>
-    pure ()
+    trace[grind.debug.lia.search] "{lower} ≤ {lower.ceil} ≤ {quoteIfArithTerm (← getVar x)} ≤ {upper.floor} ≤ {upper}"
     if lower > upper then
       let .true ← resolveRealLowerUpperConflict c₁ c₂
         | throwError "`grind` internal error, conflict resolution failed"
@@ -463,46 +463,46 @@ private def findCase (decVars : FVarIdSet) : SearchM Case := do
     if decVars.contains case.fvarId then
       return case
     -- Conflict does not depend on this case.
-    pure ()
+    trace[grind.debug.lia.search.backtrack] "skipping {case.fvarId.name}"
   unreachable!
 
 def resolveConflict (h : UnsatProof) : SearchM Unit := do
-  pure ()
+  trace[grind.debug.lia.search.backtrack] "resolve conflict, decision stack: {(← get).cases.toList.map fun c => c.fvarId.name}"
   let decVars := h.collectDecVars.run (← get).decVars
-  pure ()
+  trace[grind.debug.lia.search.backtrack] "dec vars: {decVars.toList.map (·.name)}"
   if decVars.isEmpty then
-    pure ()
+    trace[grind.debug.lia.search.backtrack] "close goal: {← h.ppC}"
     closeGoal (← h.toExprProof)
     return ()
   let c ← findCase decVars
   modify' fun _  => c.saved
-  pure ()
+  trace[grind.debug.lia.search.backtrack] "backtracking {c.fvarId.name}"
   let decVars := decVars.erase c.fvarId
   match c.kind with
   | .diseq c₁ =>
     let decVars := decVars.toArray
     let p' := c₁.p.mul (-1) |>.addConst 1
     let c' := { p := p', h := .ofDiseqSplit c₁ c.fvarId h decVars : LeCnstr }
-    pure ()
+    trace[grind.debug.lia.search.backtrack] "resolved diseq split: {← c'.ppC}"
     c'.assert
   | .cooper pred hs decVars' =>
     let decVars' := decVars.merge decVars'
     let n := pred.numCases
     let hs := hs.push (c.fvarId, h)
-    pure ()
+    trace[grind.debug.lia.search.backtrack] "cooper #{hs.size + 1}, {← pred.ppC}, {hs.map fun p => p.1.name}"
     let s ← if hs.size + 1 < n then
       let fvarId ← mkCase (.cooper pred hs decVars')
       pure { pred, k := n - hs.size - 1, h := .dec fvarId : CooperSplit }
     else
       let decVars' := decVars'.toArray
-      pure ()
+      trace[grind.debug.lia.search.backtrack] "cooper last case, {← pred.ppC}, dec vars: {decVars'.map (·.name)}"
       pure { pred, k := 0, h := .last hs decVars' : CooperSplit }
     s.assert
 
 /-- Search for an assignment/model for the linear constraints. -/
 private def searchAssignmentMain : SearchM Unit := do
   repeat
-    pure ()
+    trace[grind.debug.lia.search] "main loop"
     checkSystem "cutsat"
     if (← hasAssignment) then
       return ()
@@ -513,7 +513,7 @@ private def searchAssignmentMain : SearchM Unit := do
       resolveConflict c
     else
       let x : Var := (← get').assignment.size
-      pure ()
+      trace[grind.debug.lia.search] "next var: {← getVar x}, {x}, {(← get').assignment.toList}"
       processVar x
 
 private def resetDecisionStack : SearchM Unit := do
@@ -538,13 +538,13 @@ private def traceActiveCnstrs : GoalM Unit := do
   for x in [: s.vars.size] do
     unless (← eliminated x) do
       if let some dvd := s.dvds[x]! then
-        pure ()
+        trace[grind.debug.lia.search.cnstrs] "{← dvd.ppC}"
       for c in s.lowers[x]! do
-        pure ()
+        trace[grind.debug.lia.search.cnstrs] "{← c.ppC}"
       for c in s.uppers[x]! do
-        pure ()
+        trace[grind.debug.lia.search.cnstrs] "{← c.ppC}"
       for c in s.diseqs[x]! do
-        pure ()
+        trace[grind.debug.lia.search.cnstrs] "{← c.ppC}"
 
 private def searchLiaAssignment : GoalM Unit := do
   let go : SearchM Unit := do
@@ -560,10 +560,10 @@ def searchAssignment : GoalM Unit := do
   if (← isInconsistent) then return ()
   if !(← getConfig).qlia && !precise then
     -- Search for a new model using `.int` mode.
-    pure ()
+    trace[grind.debug.lia.search] "restart using Cooper resolution"
     modify' fun s => { s with assignment := {} }
     searchLiaAssignment
-    pure ()
+    trace[grind.debug.lia.search] "after search int model, inconsistent: {← isInconsistent}"
     if (← isInconsistent) then return ()
   -- TODO: constructing a model is only worth if `grind` will **not** continue searching.
   assignElimVars

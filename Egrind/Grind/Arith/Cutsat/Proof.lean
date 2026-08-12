@@ -329,7 +329,7 @@ private def mkPowEqProof (ka : Int) (ca? : Option EqCnstr) (kb : Nat) (cb? : Opt
 
 mutual
 private partial def EqCnstr.toExprProofImpl (c' : EqCnstr) : ProofM Expr := caching c' do
-  pure ()
+  trace[grind.debug.lia.proof] "{← c'.ppC}"
   match c'.h with
   | .core0 a zero =>
     mkEqProof a zero
@@ -381,7 +381,7 @@ private partial def EqCnstr.toExprProofImpl (c' : EqCnstr) : ProofM Expr := cach
   | .pow ka ca? kb cb? => mkPowEqProof ka ca? kb cb? c'
 
 private partial def DvdCnstr.toExprProof (c' : DvdCnstr) : ProofM Expr := caching c' do
-  pure ()
+  trace[grind.debug.lia.proof] "{← c'.ppC}"
   match c'.h with
   | .core e =>
     mkOfEqTrue (← mkEqTrueProof e)
@@ -445,7 +445,7 @@ private partial def DvdCnstr.toExprProof (c' : DvdCnstr) : ProofM Expr := cachin
     return mkApp6 (mkConst ``Int.Linear.dvd_norm_poly) (← getContext) (toExpr c.d) (← mkPolyDecl c.p) (← mkPolyDecl c'.p) h (← c.toExprProof)
 
 private partial def LeCnstr.toExprProof (c' : LeCnstr) : ProofM Expr := caching c' do
-  pure ()
+  trace[grind.debug.lia.proof] "{← c'.ppC}"
   match c'.h with
   | .core e =>
     mkOfEqTrue (← mkEqTrueProof e)

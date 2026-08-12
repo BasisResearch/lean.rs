@@ -23,7 +23,7 @@ private def _root_.Int.Linear.Poly.substVar (p : Poly) : GoalM (Option (Var × E
   let some (a, x, c) ← p.findVarToSubstC | return none
   let b := c.p.coeff x
   let p' := p.mul (-b) |>.combine (c.p.mul a)
-  pure ()
+  trace[grind.debug.lia.subst] "{← p.ppC}, {a}, {← getVar x}, {← c.ppC}, {b}, {← p'.ppC}"
   return some (x, c, p')
 
 def EqCnstr.norm (c : EqCnstr) : EqCnstr :=
@@ -46,12 +46,12 @@ def DiseqCnstr.applyEq (a : Int) (x : Var) (c₁ : EqCnstr) (b : Int) (c₂ : Di
   let p := c₁.p
   let q := c₂.p
   let p := p.mul b |>.combine (q.mul (-a))
-  pure ()
+  trace[grind.debug.lia.subst] "{← getVar x}, {← c₁.ppC}, {← c₂.ppC}"
   return { p, h := .subst x c₁ c₂ }
 
 partial def DiseqCnstr.applySubsts (c : DiseqCnstr) : GoalM DiseqCnstr := withIncRecDepth do
   let some (x, c₁, p) ← c.p.substVar | return c
-  pure ()
+  trace[grind.debug.lia.subst] "{← getVar x}, {← c.ppC}, {← c₁.ppC}"
   applySubsts { p, h := .subst x c₁ c }
 
 /--
@@ -73,14 +73,14 @@ private def DiseqCnstr.findLe (c : DiseqCnstr) : GoalM Bool := do
 
 def DiseqCnstr.assert (c : DiseqCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
-  pure ()
+  trace[grind.lia.assert] "{← c.ppC}"
   let c ← c.norm.applySubsts
   if c.p.isUnsatDiseq then
-    pure ()
+    trace[grind.lia.assert.unsat] "{← c.ppC}"
     setInconsistent (.diseq c)
     return ()
   if c.isTrivial then
-    pure ()
+    trace[grind.lia.assert.trivial] "{← c.ppC}"
     return ()
   let k := c.p.gcdCoeffs c.p.getConst
   let c := if k == 1 then
@@ -91,7 +91,7 @@ def DiseqCnstr.assert (c : DiseqCnstr) : GoalM Unit := do
     return ()
   let .add _ x _ := c.p | c.throwUnexpected
   c.p.updateOccsC
-  pure ()
+  trace[grind.lia.assert.store] "{← c.ppC}"
   modify' fun s => { s with diseqs := s.diseqs.modify x (·.push c) }
   if (← c.satisfied) == .false then
     resetAssignmentFrom x
@@ -117,7 +117,7 @@ where
 
 partial def EqCnstr.applySubsts (c : EqCnstr) : GoalM EqCnstr := withIncRecDepth do
   let some (x, c₁, p) ← c.p.substVar | return c
-  pure ()
+  trace[grind.debug.lia.subst] "{← getVar x}, {← c.ppC}, {← c₁.ppC}"
   applySubsts { p, h := .subst x c₁ c : EqCnstr }
 
 private def updateDvdCnstr (a : Int) (x : Var) (c : EqCnstr) (y : Var) : GoalM Unit := do
@@ -298,7 +298,7 @@ private def updateElimEqs (a : Int) (x : Var) (c : EqCnstr) (y : Var) : GoalM Un
   let b := c₂.p.coeff x
   if b == 0 then return ()
   let c₂ := { p := c₂.p.mul a |>.combine (c.p.mul (-b)), h := .subst x c₂ c : EqCnstr }
-  pure ()
+  trace[grind.debug.lia.elimEq] "updated: {← getVar y}, {← c₂.ppC}"
   modify' fun s => { s with elimEqs := s.elimEqs.set y (some c₂) }
   propagateNonlinearTerms y
 
@@ -340,14 +340,14 @@ partial def _root_.Int.Linear.Poly.updateOccsForElimEqC (p : Poly) (x : Var) : G
 
 def EqCnstr.assertImpl (c : EqCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
-  pure ()
+  trace[grind.lia.assert] "{← c.ppC}"
   let c ← c.norm.applySubsts
   if c.p.isUnsatEq then
-    pure ()
+    trace[grind.lia.assert.unsat] "{← c.ppC}"
     setInconsistent (.eq c)
     return ()
   if c.isTrivial then
-    pure ()
+    trace[grind.lia.assert.trivial] "{← c.ppC}"
     return ()
   let k := c.p.gcdCoeffs'
   if c.p.getConst % k > 0 then
@@ -358,9 +358,9 @@ def EqCnstr.assertImpl (c : EqCnstr) : GoalM Unit := do
   else
     { p := c.p.div k, h := .divCoeffs c }
   let some (k, x) := c.p.pickVarToElimC? | c.throwUnexpected
-  pure ()
-  pure ()
-  pure ()
+  trace[grind.debug.lia.subst] ">> {← getVar x}, {← c.ppC}"
+  trace[grind.lia.assert.store] "{← c.ppC}"
+  trace[grind.debug.lia.elimEq] "{← getVar x}, {← c.ppC}"
   if (← c.satisfied) == .false then
     resetAssignmentFrom x
   modify' fun s => { s with
@@ -546,7 +546,7 @@ private def isForbiddenParent (parent? : Option Expr) (k : SupportedTermKind) : 
 private def internalizeInt (e : Expr) : GoalM Unit := do
   if (← hasVar e) then return ()
   let p ← toPoly e
-  pure ()
+  trace[grind.debug.lia.internalize] "{aquote e}:= {← p.ppC}"
   let x ← mkVar e
   if p == .add 1 x (.num 0) then
     -- It is pointless to assert `x = x`
@@ -639,7 +639,7 @@ private def isToIntForbiddenParent (parent? : Option Expr) : GoalM Bool := do
 
 private def internalizeIntTerm (e type : Expr) (parent? : Option Expr) (k : SupportedTermKind) : GoalM Unit := do
   if isForbiddenParent parent? k then return ()
-  pure ()
+  trace[grind.debug.lia.internalize] "{e} : {type}"
   match k with
   | .div => propagateDiv e
   | .mod => propagateMod e
@@ -663,8 +663,8 @@ private def internalizeNatTerm (e type : Expr) (parent? : Option Expr) (k : Supp
   if isForbiddenParent parent? k then return ()
   if (← get').natToIntMap.contains { expr := e } then return ()
   let e'h ← natToInt e
-  pure ()
-  pure ()
+  trace[grind.debug.lia.internalize] "{e} : {type}"
+  trace[grind.debug.lia.toInt] "{e} ==> {e'h.1}"
   modify' fun s => { s with
     natToIntMap := s.natToIntMap.insert { expr := e } e'h
   }
@@ -693,8 +693,8 @@ private def internalizeNatTerm (e type : Expr) (parent? : Option Expr) (k : Supp
 private def internalizeToIntTerm (e type : Expr) : GoalM Unit := do
   if (← isToIntTerm e) then return () -- already internalized
   if let some (eToInt, he) ← toInt? e type then
-    pure ()
-    pure ()
+    trace[grind.debug.lia.internalize] "{e} : {type}"
+    trace[grind.debug.lia.toInt] "{e} ==> {eToInt}"
     let α := type
     modify' fun s => { s with
       toIntTermMap := s.toIntTermMap.insert { expr := e } { eToInt, he, α }

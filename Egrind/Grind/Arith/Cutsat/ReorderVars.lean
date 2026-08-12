@@ -161,8 +161,8 @@ def reorderVars : GoalM Unit := do
   for c in dvds do c.assert
   for c in ineqs do c.assert
   for c in diseqs do c.assert
-  pure ()
-  pure ()
+  trace[grind.debug.lia.search.reorder] "new2old: {new2old}"
+  trace[grind.debug.lia.search.reorder] "old2new: {old2new}"
   checkInvariants
 
 end Egrind.Grind.Arith.Cutsat

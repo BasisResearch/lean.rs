@@ -1632,3 +1632,10 @@ nonlinear `7 ∣ (660+i)*(1319-i)` class.
 
 Corpus v52: **107/341 strict** (+grind_cutsat_diseq_cooper — the dvd wiring unlocks cooper
 resolution; no losses). Session arc: 48 → 107 strict.
+
+Vendored cutsat **trace restoration**: the vendoring had stubbed all 71 grind trace calls
+(`grind.lia.assert`, `grind.debug.lia.search.assign`, …) to `pure ()`. Restored mechanically
+(difflib pairing of stub lines against the toolchain source), with the vendoring's `pp → ppC`
+rename applied inside trace interpolations. `#guard_msgs` files expecting grind's lia traces
+now match wherever the search finds the same model (grind_cutsat_div_1 7 → 5; the residue is
+assignment-order divergence — a different-but-valid model, inherently modulo-text).

@@ -13,7 +13,7 @@ open Lean.Meta.Sym (isSameExpr ExprPtr)
 namespace Egrind.Grind.Arith.Cutsat
 
 private def reportMissingToIntAdapter (type : Expr) (instType : Expr) : MetaM Unit := do
-  pure ()
+  trace[grind.debug.lia.debug] "`ToInt` initialization failure, failed to synthesize{indentExpr instType}\nfor type{indentExpr type}"
 
 private def throwMissingDecl (declName : Name) : MetaM Unit :=
   throwError "`grind cutsat`, unexpected missing declaration {.ofConstName declName}"
@@ -58,7 +58,7 @@ where
       let hi ← normalizeBound hi
       return some (.co lo hi)
     | _ =>
-      pure ()
+      trace[grind.debug.lia.toInt] "unsupported `ToInt` interval{indentExpr rangeExpr}\nfor type{indentExpr type}"
       return none
 
   go? : GoalM (Option Nat) := withNewMCtxDepth do
@@ -67,7 +67,7 @@ where
     let rangeExpr ← mkFreshExprMVar (mkConst ``Grind.IntInterval)
     let toIntType := mkApp2 (mkConst ``Grind.ToInt [u]) type rangeExpr
     let some toIntInst ← synthInstance? toIntType |
-      pure ()
+      trace[grind.debug.lia.toInt] "failed to synthesize {indentExpr toIntType}"
       return none
     let rangeExpr ← instantiateMVars rangeExpr
     let some range ← toIntInterval? rangeExpr | return none
@@ -99,7 +99,7 @@ where
         let some_hi ← mkSome Int.mkType hi.val
         pure <| some <| mkApp5 (mkConst ``Grind.ToInt.le_upper' [u]) type rangeExpr toIntInst hi.val (← mkEqRefl some_hi)
     else pure none
-    pure ()
+    trace[grind.debug.lia.toInt] "registered toInt: {type}"
     let id := (← get').toIntInfos.size
     modify' fun s => { s with toIntInfos := s.toIntInfos.push { id, type, u, toIntInst, rangeExpr, range, toInt, wrap, ofWrap0?, ofEq, ofDiseq, lowerThm?, upperThm? } }
     return some id

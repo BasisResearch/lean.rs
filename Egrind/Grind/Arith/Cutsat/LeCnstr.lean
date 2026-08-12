@@ -37,7 +37,7 @@ def LeCnstr.applyEq (a : Int) (x : Var) (c₁ : EqCnstr) (b : Int) (c₂ : LeCns
     q.mul a |>.combine (p.mul (-b))
   else
     p.mul b |>.combine (q.mul (-a))
-  pure ()
+  trace[grind.lia.subst] "{← getVar x}, {← c₁.ppC}, {← c₂.ppC}"
   return { p, h := .subst x c₁ c₂ }
 
 partial def LeCnstr.applySubsts (c : LeCnstr) : GoalM LeCnstr := withIncRecDepth do
@@ -72,7 +72,7 @@ private def findEq (c : LeCnstr) : GoalM Bool := do
     if c.p.isNegEqC c'.p then
       c'.erase
       let eq := { p := c.p, h := .ofLeGe c c' : EqCnstr }
-      pure ()
+      trace[grind.debug.lia.eq] "new eq: {← eq.ppC}"
       eq.assert
       return true
   return false
@@ -100,20 +100,20 @@ where
 
 def LeCnstr.assertImpl (c : LeCnstr) : GoalM Unit := do
   if (← inconsistent) then return ()
-  pure ()
+  trace[grind.lia.assert] "{← c.ppC}"
   let c ← c.norm.applySubsts
   if c.isUnsat then
-    pure ()
+    trace[grind.lia.assert.unsat] "{← c.ppC}"
     setInconsistent (.le c)
     return ()
   if c.isTrivial then
-    pure ()
+    trace[grind.lia.assert.trivial] "{← c.ppC}"
     return ()
   let .add a x _ := c.p | c.throwUnexpected
   if (← findEq c) then
     return ()
   let c ← refineWithDiseq c
-  pure ()
+  trace[grind.lia.assert.store] "{← c.ppC}"
   c.p.updateOccsC
   if a < 0 then
     modify' fun s => { s with lowers := s.lowers.modify x (·.push c) }
