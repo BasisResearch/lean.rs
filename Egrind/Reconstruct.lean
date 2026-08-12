@@ -167,6 +167,13 @@ def parseClassRepr? (st : ReifyState) (line : String) : Option Expr := do
   guard rest.isEmpty
   ptreeExpr? st t
 
+/-- Does `e` mention the proof-irrelevance *marker* (`«egrind.proof»`, not a real constant)?
+Marker-containing exprs may be *matched against* (proof atoms), but must never be used to
+**build** terms or proofs — an emitted term mentioning the marker fails elaboration with
+"unknown constant" (the mathlib v8 regression). -/
+def hasProofMarker (e : Expr) : Bool :=
+  (e.find? fun s => s.isConstOf `«egrind.proof»).isSome
+
 /-- Make an inverse-parsed term well-typed: the inverse map keeps *one* universe instantiation
 per constant symbol, so a parsed term can pair, say, `List.nil.{u}` with `Nat` — ill-typed.
 Replace every constant's levels with fresh metavariables and let `Meta.check` solve them from
@@ -317,7 +324,9 @@ def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr :=
       | some rstate =>
         try
           match parseClassRepr? rstate (expl.step_term (Int64.ofNat i)).render with
-          | some whole => relevelChecked (← navigate whole path)
+          | some whole =>
+            let site ← navigate whole path
+            if hasProofMarker site then pure none else relevelChecked site
           | none => pure none
         catch _ => pure none
     let (next, stepProof) ← applyStep cur rule fwd path hyps expectedSite?

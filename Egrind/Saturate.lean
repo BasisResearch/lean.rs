@@ -869,6 +869,11 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- per-goal cost driver; round 0 runs only the cheap path (egg rules + named matching), and
   -- the deep machinery engages when that misses.
   let deep := round ≥ 1
+  -- The expensive node-level scans (And/Eq/ord searches, closed-prop decide, beq/decide
+  -- mirrors, ctor injectivity) run on the early deep rounds only: their targets appear
+  -- within a couple of E-match generations, and re-scanning a grown graph every round is
+  -- the measured mathlib heartbeat tax (M15).
+  let scanDeep := deep && round ≤ 3
   let (eclassTerms, decideInsts, releveled, decideFailed) ← do
     if !deep then
       pure ((#[] : Array Expr), (#[] : Array MatchInst), st.releveled, st.decideFailed)
@@ -891,6 +896,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
             cache := cache.insert e0 r
             pure r
         let some e := e? | continue
+        if hasProofMarker e then continue
         if !st.known.contains e then extra := extra.push e
         -- M11 **ground decision**: a class representative that is a *closed* decidable
         -- proposition decides outright (`0 ≤ 0` after `countP_nil`/`length_nil` land
@@ -957,12 +963,12 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- `= True` yields its components as facts (`of_eq_true` + `And.left/right`).
   let mut propInsts : Array MatchInst := #[]
   let mut andCands : Array Expr := #[]
-  for sub in (if deep then st.known else #[]) do
+  for sub in (if scanDeep then st.known else #[]) do
     if sub.isAppOfArity ``And 2 then andCands := andCands.push sub
   -- Conjunctions that exist only *inside* the e-graph (e.g. produced by `Bool.and_eq_true`
   -- rewriting a seeded fact) are found by egg's own pattern search and rebuilt from the
   -- matched classes' representatives.
-  let andLines ← if deep then st.eg.search_pattern "(And ?v0 ?v1)" else pure ""
+  let andLines ← if scanDeep then st.eg.search_pattern "(And ?v0 ?v1)" else pure ""
   for line in andLines.splitOn "\n" do
     if line.isEmpty then continue
     -- Fields come in egg's sorted-`Var` order — key by the variable *name* (`?v0` is the
@@ -978,12 +984,13 @@ partial def satLoop (goal : MVarId) (target : Expr)
         | none => pure none
       if v == "?v0" then A? := e? else if v == "?v1" then B? := e?
     if let (some A, some B) := (A?, B?) then
+      if hasProofMarker A || hasProofMarker B then continue
       if (← try isProp A catch _ => pure false) then
         andCands := andCands.push (mkApp2 (mkConst ``And) A B)
   -- Equality *props* proven `= True` in-graph (e.g. `beq_iff_eq` rewriting `(as == bs) = true`
   -- to `as = bs` inside the `True` class) become ground merges: search `Eq`-e-nodes, rebuild
   -- the prop, and let the fact?-equality handler assert `l ⇝ r`.
-  let eqLines ← if deep then st.eg.search_pattern "(Eq ?v0 ?v1 ?v2)" else pure ""
+  let eqLines ← if scanDeep then st.eg.search_pattern "(Eq ?v0 ?v1 ?v2)" else pure ""
   for line in eqLines.splitOn "\n" do
     if line.isEmpty then continue
     let mut a? : Option Expr := none
@@ -997,6 +1004,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
         | none => pure none
       if v == "?v1" then a? := e? else if v == "?v2" then b? := e?
     if let (some a, some b) := (a?, b?) then
+      if hasProofMarker a || hasProofMarker b then continue
       let prop? ← try pure (some (← mkEq a b)) catch _ => pure none
       if let some prop := prop? then
         if !st.seen.contains prop then
@@ -1070,7 +1078,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- the original node, closing through the True~False clash.
   for (pat, hd) in [("(LE.le ?v0 ?v1 ?v2 ?v3)", ``LE.le), ("(LT.lt ?v0 ?v1 ?v2 ?v3)", ``LT.lt),
                     ("(GE.ge ?v0 ?v1 ?v2 ?v3)", ``GE.ge), ("(GT.gt ?v0 ?v1 ?v2 ?v3)", ``GT.gt)] do
-    let lines ← if deep then st.eg.search_pattern pat else pure ""
+    let lines ← if scanDeep then st.eg.search_pattern pat else pure ""
     for line in lines.splitOn "
 " do
       if line.isEmpty then continue
@@ -1085,6 +1093,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let some a := vals["?v2"]? | continue
       let some b := vals["?v3"]? | continue
       if a.hasFVar || b.hasFVar || a.hasExprMVar || b.hasExprMVar then continue
+      if hasProofMarker a || hasProofMarker b then continue
       let prop? ← try
         let p ← mkAppOptM hd #[none, none, some a, some b]
         pure (some p)
@@ -1122,7 +1131,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- Closed props among the known terms: a seeded fact's class repr is `True`, hiding the
   -- prop from repr-level ground decision (`Nat.hasNotBit 1 0` seeded as a hypothesis).
   -- Decide them directly; a False verdict clashes with the seeded True.
-  for sub in (if deep then st.known else #[]) do
+  for sub in (if scanDeep then st.known else #[]) do
     if sub.isApp && !sub.hasFVar && !sub.hasExprMVar && !st.seen.contains sub
         && !st.decideFailed.contains sub then
       if ← (try isProp sub catch _ => pure false) then
@@ -1174,7 +1183,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- `==` mirror of refuted equality props: a known `a == b` whose `a = b` is `False`
   -- in-graph collapses to the *term* `false` (`beq_eq_false_iff_ne` under `LawfulBEq`), so
   -- congruence sees `f (a == b) ~ f false`.
-  for sub in (if deep then st.known ++ eclassTerms else #[]) do
+  for sub in (if scanDeep then st.known ++ eclassTerms else #[]) do
+    if hasProofMarker sub then continue
     if sub.isAppOfArity ``BEq.beq 4 then
       let a := sub.getAppArgs[2]!
       let b := sub.getAppArgs[3]!
@@ -1401,9 +1411,10 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- in-graph yield componentwise merges (`(a==b, c) ~ (true, true)` ⇒ `a==b ~ true`,
   -- `c ~ true`), proved by casting the merge along the ctor's `injEq` equation and
   -- splitting the conjunction.
-  if deep then
+  if scanDeep then
     let mut groups : Std.HashMap Name (Array Expr) := {}
     for sub in st.known ++ eclassTerms do
+      if hasProofMarker sub then continue
       if let .const h _ := sub.getAppFn then
         if let some (.ctorInfo ci) := env.find? h then
           if sub.getAppNumArgs == ci.numParams + ci.numFields && ci.numFields > 0 then
