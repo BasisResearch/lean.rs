@@ -720,7 +720,34 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if p.en.ac       then if ← attempt "AC"           (trySolveAC goal)       then return
   if p.en.ring     then if ← attempt "CommRing"     (trySolveRing goal)     then return
   if p.en.linarith then if ← attempt "linarith"     (trySolveLinarith goal) then return
-  if p.en.lia      then if ← attempt "cutsat (lia)" (trySolveCutsat goal)   then return
+  if p.en.lia then
+    let pushedRef ← IO.mkRef (#[] : Array Expr)
+    if ← attempt "cutsat (lia)" (trySolveCutsat goal (pushedOut? := some pushedRef)) then return
+    -- Facts cutsat derived mid-solve (negative-dvd emod bounds) but could not use — feeding
+    -- them mid-state misses (measured: the same system closes through the batch path).
+    -- Assert as hypotheses and re-run the pipeline; new-fact gating terminates.
+    let pushed ← pushedRef.get
+    if !pushed.isEmpty then
+      let fresh ← goal.withContext do
+        let mut tys : Array Expr := #[]
+        for ldecl in ← getLCtx do
+          unless ldecl.isImplementationDetail do
+            tys := tys.push (← instantiateMVars ldecl.type)
+        let mut fresh : Array (Expr × Expr) := #[]
+        for pf in pushed do
+          let ty ← instantiateMVars (← inferType pf)
+          unless tys.contains ty || (fresh.map (·.2)).contains ty do
+            fresh := fresh.push (pf, ty)
+        pure fresh
+      if fresh.size > 0 then
+        trace[Egrind] "asserting {fresh.size} cutsat-derived fact(s)"
+        let mut goal := goal
+        for (pf, ty) in fresh do
+          goal ← goal.assert `hcd ty pf
+          let (_, g) ← goal.intro1P
+          goal := g
+        egrindCore goal p splits resolved
+        return
   -- M8 reverse exchange: equalities a solver *derives* without closing (Order's antisymmetry
   -- `pushEq`) become hypotheses, so egg's congruence closure and the other solvers can build
   -- on them (`x ≤ y, y ≤ x ⊢ f x = f y`). Only genuinely new equalities are asserted, so the

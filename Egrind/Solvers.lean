@@ -627,7 +627,7 @@ def cutsatConvertLt (o : OrdFact) : MetaM OrdFact := do
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
 def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
-    (dvds : Array OrdFact := #[]) : GoalM (Option Expr) := do
+    (dvds : Array OrdFact := #[]) : GoalM (Option Expr × Array Expr) := do
   -- Convert `Int` strict `<` facts to `≤` (cutsat's `<` path needs `ToInt`; the `≤` path closes on
   -- the shim), then hash-cons fed terms so a variable shared across hypotheses is one canonical
   -- pointer (cutsat's ptr-keyed `varMap`). No ineq pre-normalization is needed: `propagateIntLe`
@@ -664,10 +664,12 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
     trace[Egrind.debug] "cutsat fed dvd {f.e} (eqTrue={f.eqTrue})"
   -- Drain `pushNewFact` (grind's core loop would re-assert these): negative divisibility
   -- pushes `0 < a % d`-style ord facts. A drained fact can push more — bounded rounds.
+  let mut exports : Array Expr := #[]
   for _ in [0:4] do
     let pushed := (← get).pushedFacts
     if pushed.isEmpty then break
     modify fun g => { g with pushedFacts := #[] }
+    exports := exports ++ pushed
     for h in pushed do
       let mut h := h
       let mut hty ← inferType h
@@ -744,7 +746,7 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
   let st ← Egrind.Grind.Arith.Cutsat.get'
   trace[Egrind.debug] "cutsat pre-check: vars={st.vars.size} le={st.lowers.size}+{st.uppers.size} diseqs-int={st.diseqs.size} dvds={st.dvds.toList.filterMap id |>.length}"
   discard <| Egrind.Grind.Arith.Cutsat.check
-  return (← get).falseProof?
+  return ((← get).falseProof?, exports)
 
 /-- Re-normalize a fed fact with grind's simp pipeline so every fact's subterm *spelling* is
 canonical: the M6 normalizer and the raw elaborator produce structurally different (defeq)
@@ -789,7 +791,9 @@ def cutsatNormFact (e : Expr) (h : Expr) : MetaM (Expr × Expr) := do
 
 /-- Try to close `goal` with grind's vendored cutsat solver on the shim (same shapes as the other
 arith drivers: an ordering/equality goal is proved by refuting its negation; else refute directly). -/
-def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefault do
+def trySolveCutsat (goal : MVarId)
+    (pushedOut? : Option (IO.Ref (Array Expr)) := none) : MetaM Bool :=
+    goal.withContext do withDefault do
   let ords0 ← collectOrdFacts
   let dvds ← collectDvdFacts
   let (eqs0, diseqs0) ← collectACHyps
@@ -809,7 +813,7 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
   if (parseOrderCnstr? target).isSome then
     let notP := mkNot target
     let lam? ← withLocalDeclD `hneg notP fun hfv => do
-      let (fp?, _) ← (runCutsatSolver (ords.push { e := target, eqTrue := false, h := hfv }) eqs diseqs dvds).run
+      let ((fp?, _), _) ← (runCutsatSolver (ords.push { e := target, eqTrue := false, h := hfv }) eqs diseqs dvds).run
       match fp? with
       | some fp => return some (← mkLambdaFVars #[hfv] fp)
       | none    => return none
@@ -819,7 +823,7 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
   if let some (_, a, b) := target.eq? then
     let notP := mkNot target
     let lam? ← withLocalDeclD `hneg notP fun hfv => do
-      let (fp?, _) ← (runCutsatSolver ords eqs (diseqs.push { a, b, h := hfv }) dvds).run
+      let ((fp?, _), _) ← (runCutsatSolver ords eqs (diseqs.push { a, b, h := hfv }) dvds).run
       match fp? with
       | some fp => return some (← mkLambdaFVars #[hfv] fp)
       | none    => return none
@@ -827,8 +831,10 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
     goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
     return true
   if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty && dvds.isEmpty then return false
-  let (fp?, _) ← (runCutsatSolver ords eqs diseqs dvds).run
+  let ((fp?, exports), _) ← (runCutsatSolver ords eqs diseqs dvds).run
   trace[Egrind.debug] "cutsat search: {fp?.isSome}"
+  if fp?.isNone then
+    if let some ref := pushedOut? then ref.set exports
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then
     goal.assign (← mkExpectedTypeHint falseProof target)

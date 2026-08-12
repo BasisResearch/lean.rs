@@ -1757,3 +1757,10 @@ linear system (`x₁=1, x₂=1, sum₁=mod₁+2div₁, …`), the pure-linear co
 `check` returns SAT. Suspicion: the shim's `processNewEq` for drain-time equalities lands in a
 queue the vendored `check` does not pump (grind's main loop would). Next probe: compare
 EqCnstr.assert's pending-queue path against the shim's single-shot check.
+
+grind_cutsat_instances CLOSED (both cases) — the queue-pump suspicion confirmed and resolved:
+facts cutsat derives mid-solve (negative-dvd emod bounds) feed a solver state that cannot use
+them (the identical system closes through the batch path). `runCutsatSolver` now EXPORTS the
+drained facts; on a failed search the pipeline asserts them as hypotheses (`hcd`, new-fact
+gated) and recurses — everything re-enters through the front door, preamble seeding included.
+The odd/odd parity disjunction (`4 ∣ sum ∨ 4 ∣ diff`) closes end-to-end.
