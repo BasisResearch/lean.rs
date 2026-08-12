@@ -1376,3 +1376,12 @@ the recursion. The plumbing (satLoop `derivedEqs?` out-param) is retained, disab
 call site; re-gating ideas: run only when an arith-typed goal failed all solvers AND the egg
 round derived new instances, or reconstruct lazily (probe `are_equal` first, reconstruct only
 pairs that survive a head filter). `sizeOf_spec` constructor rules stayed (harmless).
+
+**Open thread (post-proof-irrelevance):** `grind_list_count` goal 27 (`countP p (h::t) =
+(filter p (h::t)).length` inside its `induction` context) fails with a *new* mode —
+"reconstruct: rule `hyp0` is not an equation" — while the standalone exemplar (`/tmp/ztf.lean`)
+still closes. Something in that file's context (section variables, earlier destructuring)
+makes an eq-hypothesis's stored proof present a non-equation type at replay; likely a hyps-map
+name/entry collision introduced by one of the recent seeding passes (`prop*/unfold*/hyp*`
+share one map — check for an overwrite when a seeded name coincides). Reproduce by extracting
+goal 27 with its full section context.
