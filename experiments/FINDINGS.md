@@ -1323,3 +1323,12 @@ remaining divergence must be inside `runCutsatSolver`'s per-run state as entered
 `egrindCore` — next probe: `trace[Egrind]` counts at each register/propagate step of the
 driver (grind's own trace classes were stripped in vendoring), diffing pipeline vs probe runs
 line by line.
+
+**Cast-sub thread, final narrowing of this stretch:** with per-step feed diagnostics, the
+pipeline and the passing probe show *identical* traces — same two ord-facts fed, same diseq
+fed, in the same order — yet `check` returns a `False` proof in the probe and none in the
+pipeline (same process, same context, same fact pointers after `canonCutsatFacts`). The
+divergence is confined to the vendored search's per-run environment: next step is tracing the
+vendored `Search.lean` branch points (case-split/model-assignment decisions) across the two
+runs, or diffing the shim `Context`/`Goal` seeds of the two `.run` invocations field by field.
+All diagnostics are committed under `trace.Egrind.debug`.
