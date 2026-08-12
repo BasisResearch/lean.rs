@@ -1731,3 +1731,7 @@ decided); (3) the once-per-site seeded ref was leaking across SPLIT BRANCHES —
 the site, sibling branch 2 (fresh context, no facts) skipped seeding. Every multi-goal
 recursion (cases/em/matchApp/funext/∧-split) now hands branches a fresh ref; linear
 assert-recursions keep the shared one.
+
+PROCESS NOTE: mathlib v11 is CONTAMINATED — the nat_dvd fix batch was built and committed
+while ~170 v11 files were still queued, so its tail ran against different dylibs. v11's
+number will not be recorded; v12 re-measures cleanly after the corpus sweep.
