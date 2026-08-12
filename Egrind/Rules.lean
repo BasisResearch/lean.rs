@@ -169,7 +169,7 @@ def builtinLemmas : List Name :=
    ``and_self, ``or_self, ``Classical.not_not,
    -- List append units — `only` mode suppresses the DB, but grind's AC handles identity
    -- elements instance-wise, so the units must hold as builtins.
-   ``List.append_nil, ``List.nil_append,
+   ``List.append_nil, ``List.nil_append, ``List.append_assoc,
    -- Grind algebra-class axioms as egg rules — instance wildcards make the patterns
    -- spelling-blind, so the class-generic `0`/`1` literals match any defeq instance path.
    ``Lean.Grind.Semiring.zero_mul, ``Lean.Grind.Semiring.mul_zero,
@@ -287,8 +287,16 @@ def isRearrangement (l r : String) : Bool := Id.run do
   let head (s : String) : String := ((s.drop 1).takeWhile (· != ' ')).toString
   let h := head l
   unless h == head r do return false
-  let nests (s : String) : Bool := (((s.drop 1).toString).splitOn ("(" ++ h ++ " ")).length > 1
-  return nests l != nests r
+  -- Assoc-like: the head nests at a DIFFERENT position on each side (`(H … (H a b) c)` vs
+  -- `(H … a (H b c))`). Compared by the character offset of the first nested occurrence —
+  -- a both-sides `contains` test excluded assoc itself, and "first child" is the type arg.
+  let innerOffset (s : String) : Nat :=
+    (((s.drop 1).toString).splitOn ("(" ++ h ++ " ")).head!.length
+  let li := innerOffset l
+  let ri := innerOffset r
+  let lHas := li + 1 < l.length
+  let rHas := ri + 1 < r.length
+  return (lHas || rHas) && (li != ri)
 
 /-- Build an egg `RuleSet` by reifying each lemma, skipping those that don't fit egg's
 static-rewrite model. -/

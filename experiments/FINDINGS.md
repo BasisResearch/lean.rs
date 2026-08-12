@@ -1878,3 +1878,10 @@ is false — the stored push still runs, so kind is likely NOT the blocker), and
 its patterns' heads pass `knownHeads`. One trace line in the stored-push branch answers all
 three. Then the propline path (already validated for dbConds sources) should complete the
 `IsPrefix` chain end-to-end.
+
+grind_list_sublist UNBLOCKED (9 → 6): the full chain works end-to-end — bidirectional assoc
+(the discriminator needed the character-offset comparison: assoc nests on BOTH sides at
+different positions, and "first child" is the type argument), prop-conclusion e-class
+matching, extraction internals-penalty, plus `List.append_assoc` as a builtin (the DB
+eq-gather misses it — gather-gap recorded as a follow-up: check gatherGrindEqLemmas' filter
+against assoc-family registrations). Prefix/suffix/infix append goals close.
