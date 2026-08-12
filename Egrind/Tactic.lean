@@ -708,6 +708,17 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
                     pf ← mkAppM ``Eq.mp #[rp, pf]
                     fty := r.expr
             if fty.isConstOf ``True then continue
+            if resolved.contains fty then continue
+            -- A disjunction one of whose disjuncts is already a hypothesis is DECIDED (we
+            -- are inside its split branch) — re-asserting it would re-split forever. Defeq
+            -- comparison: normalization respells the branch hypothesis.
+            if fty.isAppOfArity ``Or 2 then
+              let d1 := fty.appFn!.appArg!
+              let d2 := fty.appArg!
+              let decided ← tys.anyM fun t => do
+                if t.isAppOfArity ``Or 2 then pure false
+                else (isDefEq t d1 <||> isDefEq t d2)
+              if decided then continue
             unless tys.contains fty || (fresh.map (·.2)).contains fty do
               fresh := fresh.push (pf, fty)
       pure fresh
@@ -963,12 +974,16 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       match c.kind with
       | .hyp fvarId =>
         trace[Egrind] "case-splitting on a hypothesis ({c.numCases} case(s))"
+        -- The split consumes the hypothesis; record its TYPE as resolved so a branch's
+        -- re-seeding cannot re-assert the same disjunction and split it again (the
+        -- assert/split loop the toNat_cases Or hit).
+        let hypTy ← goal.withContext do instantiateMVars (← fvarId.getDecl).type
         let subs ← goal.cases fvarId
         for h : i in [0:subs.size] do
           -- Fresh seeded-sites ref per branch: the memo is per-*context* — a sibling branch
           -- never saw the facts the first branch's seeding asserted.
           egrindCore subs[i].mvarId { p with seeded? := some (← IO.mkRef {}) }
-            (branchBudget i) resolved
+            (branchBudget i) (resolved.push hypTy)
         return
       | .em cond =>
         trace[Egrind] "splitting on a condition via Classical.em: {cond}"

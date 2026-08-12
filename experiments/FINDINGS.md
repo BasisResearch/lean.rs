@@ -1785,3 +1785,11 @@ mechanism inventory now includes: assertInjEqs (eager injection), constructor in
 (in-graph), the Bool/BEq propagator family, diseq propagation, Bool exhaustion, ground
 decision + ord-node decide, dvd + emod export-recurse, instance canonicalization, instance
 wildcards, offset patterns, and the omega seedings (div/mod Nat+Int, sub, natAbs, toNat).
+
+The **re-seed/re-split loop** killed (tn0: 34 splits → 1): per-branch fresh seeded-refs
+re-derived an ancestor's already-split Or fact (its type vanished from the lctx when `cases`
+consumed it, and M6 respelling defeated structural presence checks). Two guards: hyp-splits
+record the consumed type in `resolved`, and Or-seeds are skipped when a DISJUNCT is already
+a hypothesis — compared by `isDefEq` (normalization respells the branch hypothesis).
+grind_cutsat_nat_eq 6 → 5 along the way (line 95). The tn0 residual (toNat iff, Nat-diseq
+cast crossing) queues.
