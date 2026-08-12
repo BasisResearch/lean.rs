@@ -1542,3 +1542,8 @@ fixes corpus-wide; v46 added premiseless-∀ hypothesis sources (`h : ∀ x, p x
 conclusion-matches known props — grind's local-forall activation), moving
 grind_activate_local_issue to pure text-parity (its guard expects grind's
 `[grind.ematch] activated` trace line).
+
+Mathlib v7: **306/1,039** (v6: 292, +14; phase-2 start: 92). The relevel/well-typed-parse arc,
+dependent-app bridging, sizeOf seeding, diseq propagation, Bool exhaustion, DB-cache fix,
+offset patterns, and premiseless-∀ sources all hold at scale — 14 net new files with zero
+corpus losses across v37–v46.
