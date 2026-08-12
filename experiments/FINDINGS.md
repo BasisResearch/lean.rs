@@ -1848,3 +1848,12 @@ retry min 4, split branches min 5) are safe; mathlib v13 measures them against t
 Mathlib v13: **308/1,039 — all-time high** (previous peak 306), with the timeout population
 245 → 210. The M15 budget cuts (by_contra retry cap min-4, split-branch cap min-5) translate
 at scale with zero corpus losses. Net: corpus 48 → 114, mathlib 92 → 308.
+
+grind_list_sublist PARKED with full state: bidirectional assoc rules, prop-conclusion e-class
+matching, and the extraction internals-penalty are all landed and sweep-validated, and the
+`IsPrefix ?l (?l ++ ?t)` pattern demonstrably matches in-graph (2 search lines with the rev
+rule installed) — but the per-line instantiation path goes silent before the field loop's
+first trace, cause not yet isolated (attempts run when entry-traced, nothing when
+field-traced; likely an exception in the fresh-telescope path swallowed by the per-line
+catch). Fresh-eyes item; the corpus effect of the chase's mechanisms is +grind_assoc,
++grind_attrs.
