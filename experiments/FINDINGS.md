@@ -1718,3 +1718,7 @@ edge: an Iff rule whose RHS mentions instances the LHS never binds (`Collinear ?
 instances now wildcard only when the LHS bound the same instance expr; otherwise they stay
 concrete (the rewrite creates the RHS node, so the spelling is ours to choose). Both files
 close solo.
+
+Corpus v59: **108/341 strict** (+grind_commsemiring via instance wildcards, no losses —
+the corrected LHS-bound-only scoping holds). Session arc: 48 → 108 strict; mathlib at the
+306 peak with the wildcard effect unmeasured — v11 next.
