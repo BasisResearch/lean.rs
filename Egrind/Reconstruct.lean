@@ -153,7 +153,13 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
     else pure lem
   let site ← navigate cur path
   -- Instantiate the equation's binders with metavariables; `L = R` is its equation.
-  let (mvars, _, body) ← forallMetaTelescope (← inferType lem)
+  -- `instantiateMVars` is load-bearing: an `induction`-created hypothesis's type can be a
+  -- *delayed-assignment* metavariable application (`?m head tail`) that only instantiates to
+  -- the equation — un-instantiated, `eq?` sees an mvar-headed app and the rule looks like
+  -- "not an equation".
+  let (mvars, _, body) ← forallMetaTelescope (← instantiateMVars (← inferType lem))
+  -- `induction`-introduced hypotheses can carry `.mdata` wrappers that defeat `Expr.eq?`.
+  let body := body.consumeMData
   -- An `↔`-stated rule converts to an equation via `propext` (matching `reifyEqType`).
   let (lhs, rhs, lemApp) ← match body.eq? with
     | some (_, l, r) => pure (l, r, mkAppN lem mvars)
