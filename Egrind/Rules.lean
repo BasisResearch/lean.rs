@@ -95,6 +95,9 @@ def builtinLemmas : List Name :=
    ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true', ``Bool.not_eq_false',
    ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff,
    ``Egrind.bne_unfold, ``beq_self_eq_true,
+   -- Bool + Prop idempotence (nonlinear egg patterns — egg supports repeated vars).
+   ``Bool.and_self, ``Bool.or_self, ``Bool.not_not,
+   ``and_self, ``or_self, ``Classical.not_not,
    -- `BEq`/`LawfulBEq` bridging (M11): boolean equality tests collapse to propositional
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]

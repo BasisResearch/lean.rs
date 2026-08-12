@@ -1573,3 +1573,8 @@ Remaining in the file: the `▸`-cast HEq goal and the beq-comm-under-ite goal.
 Corpus v47: **99/341 strict** (+grind_canon_bug — a free win from the propagator family; no
 losses; timeouts 12→15 are mode-shifts of already-failing files, the propagators' per-round
 cost on unclosable goals — the M15 fail-fast item's territory).
+
+grind_decide_bool_issues 5 → 4 (+ grind_bool_prop's remaining classes recorded): Bool AND
+**Prop idempotence** as builtin nonlinear egg rules (`Bool.and_self/or_self/not_not`,
+`and_self/or_self/Classical.not_not`) — grind's normalizer turns `X = true ↔ Y = true` into a
+*Prop equality* `(P ∧ P) = P` (not an Iff), which closes only through the prop-level rule.
