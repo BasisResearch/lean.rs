@@ -1835,3 +1835,7 @@ Corpus v67: **113/341** held with assoc-only rev gating (+grind_attrs; canon_bug
 load-flake, 0 solo). Timeouts 17 → 24 across the mechanism batch — the M15 debt now gates
 mechanism work: every added pass charges the failing tail. Pivoting to M15 (the plan's
 by_contra short-circuit + retry budgets) before more coverage classes.
+
+Corpus v68: **114/341 strict** — session high (+grind_canon_bug back; the by_contra retry cap
+freed load margin; zero losses; timeouts 24 → 23). The retry-budget discipline is safe —
+extending it to split branches next.
