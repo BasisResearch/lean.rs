@@ -714,6 +714,18 @@ partial def satLoop (goal : MVarId) (target : Expr)
         -- proposition decides outright (`0 ≤ 0` after `countP_nil`/`length_nil` land
         -- in-graph collapses to `True`), closing goals through the prop path.
         if e.isApp && !e.hasFVar && !st.seen.contains e then
+          -- Closed *arithmetic terms* evaluate (`3327 % 65536` is graph-internal; no rule
+          -- computes it): whnf to a literal and assert the rfl-backed equality.
+          let isNatTy ← try pure ((← inferType e).isConstOf ``Nat) catch _ => pure false
+          if isNatTy then
+            let v? ← try
+              let v ← whnf e
+              if v.isRawNatLit && v != e then pure (some v) else pure none
+            catch _ => pure none
+            if let some v := v? then
+              let veq ← mkEq e v
+              let pf ← mkExpectedTypeHint (← mkEqRefl e) veq
+              dins := dins.push { lhs := e, rhs := v, eqProof := pf }
           if ← (try isProp e catch _ => pure false) then
             let pos? ← try
               let pf ← mkDecideProof e
