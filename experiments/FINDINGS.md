@@ -1678,3 +1678,7 @@ marker-containing inputs; replay fails a STEP loud if its produced term mentions
 eclass-extras guard re-broke the entire v36 marker-file set, 108 → 91, immediately reverted:
 marker candidates are legitimate MATCH targets, never build material). Data/List/MinMax now
 PASSES (5.5s vs grind 2.7s); corpus spot-checks hold.
+
+Corpus v57: **107/341 strict** (grind_ac_4's `++ []` only-mode case regressed vs v55 — back on
+the queue; all 16 marker files + the rest recovered). Mathlib v10 next to measure the
+regression fix.
