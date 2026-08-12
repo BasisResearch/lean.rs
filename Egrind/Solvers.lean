@@ -476,6 +476,19 @@ structure OrdFact where
   eqTrue : Bool
   h      : Expr
 
+/-- Collect `Dvd.dvd` facts (both polarities) for the cutsat feed — the vendored
+`propagateNatDvd`/`propagateIntDvd` read polarity off `isEqTrue/isEqFalse`. -/
+def collectDvdFacts : MetaM (Array OrdFact) := do
+  let mut out : Array OrdFact := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if ty.isAppOfArity ``Dvd.dvd 4 then
+      out := out.push { e := ty, eqTrue := true, h := ldecl.toExpr }
+    else if ty.isAppOfArity ``Not 1 && ty.appArg!.isAppOfArity ``Dvd.dvd 4 then
+      out := out.push { e := ty.appArg!, eqTrue := false, h := ldecl.toExpr }
+  return out
+
 /-- Collect ordering facts from the local context: `a ≤ b`/`a < b` hypotheses (true) and their
 negations `¬(a ≤ b)` (false). -/
 def collectOrdFacts : MetaM (Array OrdFact) := do
@@ -574,11 +587,13 @@ occurs in several hypotheses (e.g. `x` in both `1 ≤ x` and `x ≤ 0`) becomes 
 this, the same logical variable from different hypotheses would get distinct cutsat vars and the
 search would miss the conflict. Proofs are left as-is: a shared term is *structurally equal* to the
 original, so a proof of `a ⋈ b` still checks against the canonicalized `a ⋈ b` (defeq). -/
-def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp) :
-    Array OrdFact × Array ACHyp × Array ACHyp := Id.run do
+def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp)
+    (dvds : Array OrdFact := #[]) :
+    Array OrdFact × Array ACHyp × Array ACHyp × Array OrdFact := Id.run do
   let sc (e : Expr) : Lean.ShareCommon.PShareCommonM Expr :=
     Lean.ShareCommon.PShareCommonT.withShareCommon e
-  let go : Lean.ShareCommon.PShareCommonM (Array OrdFact × Array ACHyp × Array ACHyp) := do
+  let go : Lean.ShareCommon.PShareCommonM
+      (Array OrdFact × Array ACHyp × Array ACHyp × Array OrdFact) := do
     let ords ← ords.mapM fun (o : OrdFact) => do
       return { o with e := (← sc o.e) }
     let eqs ← eqs.mapM fun (c : ACHyp) => do
@@ -587,7 +602,9 @@ def canonCutsatFacts (ords : Array OrdFact) (eqs diseqs : Array ACHyp) :
     let diseqs ← diseqs.mapM fun (c : ACHyp) => do
       let a ← sc c.a; let b ← sc c.b
       return { c with a, b }
-    return (ords, eqs, diseqs)
+    let dvds ← dvds.mapM fun (o : OrdFact) => do
+      return { o with e := (← sc o.e) }
+    return (ords, eqs, diseqs, dvds)
   go.run
 
 /-- Convert an `Int` strict `<` ordering fact to an equivalent non-strict `≤` fact, so cutsat's
@@ -608,13 +625,14 @@ def cutsatConvertLt (o : OrdFact) : MetaM OrdFact := do
 /-- Run grind's vendored cutsat search in `GoalM`: feed ordering facts (`propagateLe`/`propagateLt`),
 equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its registered proof, then
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
-def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM (Option Expr) := do
+def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
+    (dvds : Array OrdFact := #[]) : GoalM (Option Expr) := do
   -- Convert `Int` strict `<` facts to `≤` (cutsat's `<` path needs `ToInt`; the `≤` path closes on
   -- the shim), then hash-cons fed terms so a variable shared across hypotheses is one canonical
   -- pointer (cutsat's ptr-keyed `varMap`). No ineq pre-normalization is needed: `propagateIntLe`
   -- reifies raw `a ≤ b` via `toLinearExpr` + the `.coreExpr` (`le_norm_expr`) reflection bridge.
   let ords2 ← ords1.mapM fun o => cutsatConvertLt o
-  let (ords, eqs, diseqs) := canonCutsatFacts ords2 eqs1 diseqs1
+  let (ords, eqs, diseqs, dvds) := canonCutsatFacts ords2 eqs1 diseqs1 dvds
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
     if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
@@ -635,8 +653,31 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM
     registerDiseqProof d.a d.b d.h
     Egrind.Grind.Arith.Cutsat.processNewDiseq d.a d.b
     trace[Egrind.debug] "cutsat fed diseq {d.a} ≠ {d.b}"
+  for f in dvds do
+    if f.eqTrue then registerFactTrue f.e f.h else registerFactFalse f.e f.h
+    let dty := f.e.getAppArgs[0]!
+    if dty.isConstOf ``Nat then
+      Egrind.Grind.Arith.Cutsat.propagateNatDvd f.e f.eqTrue
+    else if dty.isConstOf ``Int then
+      Egrind.Grind.Arith.Cutsat.propagateIntDvd f.e f.eqTrue
+    trace[Egrind.debug] "cutsat fed dvd {f.e} (eqTrue={f.eqTrue})"
+  -- Drain `pushNewFact` (grind's core loop would re-assert these): negative divisibility
+  -- pushes `0 < a % d`-style ord facts. A drained fact can push more — bounded rounds.
+  for _ in [0:4] do
+    let pushed := (← get).pushedFacts
+    if pushed.isEmpty then break
+    modify fun g => { g with pushedFacts := #[] }
+    for h in pushed do
+      let hty ← inferType h
+      if (parseOrderCnstr? hty).isSome then
+        registerFactTrue hty h
+        if (parseOrderCnstr? hty).any (·.1 matches .lt) then
+          Egrind.Grind.Arith.Cutsat.propagateLt hty true
+        else
+          Egrind.Grind.Arith.Cutsat.propagateLe hty true
+        trace[Egrind.debug] "cutsat drained pushed fact {hty}"
   let st ← Egrind.Grind.Arith.Cutsat.get'
-  trace[Egrind.debug] "cutsat pre-check: vars={st.vars.size} le={st.lowers.size}+{st.uppers.size} diseqs-int={st.diseqs.size}"
+  trace[Egrind.debug] "cutsat pre-check: vars={st.vars.size} le={st.lowers.size}+{st.uppers.size} diseqs-int={st.diseqs.size} dvds={st.dvds.toList.filterMap id |>.length}"
   discard <| Egrind.Grind.Arith.Cutsat.check
   return (← get).falseProof?
 
@@ -661,6 +702,7 @@ def cutsatNormFact (e : Expr) (h : Expr) : MetaM (Expr × Expr) := do
 arith drivers: an ordering/equality goal is proved by refuting its negation; else refute directly). -/
 def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefault do
   let ords0 ← collectOrdFacts
+  let dvds ← collectDvdFacts
   let (eqs0, diseqs0) ← collectACHyps
   let ords ← ords0.mapM fun o => do
     if o.eqTrue then
@@ -678,7 +720,7 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
   if (parseOrderCnstr? target).isSome then
     let notP := mkNot target
     let lam? ← withLocalDeclD `hneg notP fun hfv => do
-      let (fp?, _) ← (runCutsatSolver (ords.push { e := target, eqTrue := false, h := hfv }) eqs diseqs).run
+      let (fp?, _) ← (runCutsatSolver (ords.push { e := target, eqTrue := false, h := hfv }) eqs diseqs dvds).run
       match fp? with
       | some fp => return some (← mkLambdaFVars #[hfv] fp)
       | none    => return none
@@ -688,15 +730,15 @@ def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefau
   if let some (_, a, b) := target.eq? then
     let notP := mkNot target
     let lam? ← withLocalDeclD `hneg notP fun hfv => do
-      let (fp?, _) ← (runCutsatSolver ords eqs (diseqs.push { a, b, h := hfv })).run
+      let (fp?, _) ← (runCutsatSolver ords eqs (diseqs.push { a, b, h := hfv }) dvds).run
       match fp? with
       | some fp => return some (← mkLambdaFVars #[hfv] fp)
       | none    => return none
     let some lam := lam? | return false
     goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
     return true
-  if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty then return false
-  let (fp?, _) ← (runCutsatSolver ords eqs diseqs).run
+  if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty && dvds.isEmpty then return false
+  let (fp?, _) ← (runCutsatSolver ords eqs diseqs dvds).run
   trace[Egrind.debug] "cutsat search: {fp?.isSome}"
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then

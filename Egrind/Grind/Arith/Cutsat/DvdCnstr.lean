@@ -98,24 +98,26 @@ private def DvdCnstr.assertCore (c : DvdCnstr) : GoalM Unit := do
   else
     c.assert
 
-def propagateIntDvd (e : Expr) : GoalM Unit := do
+def propagateIntDvd (e : Expr) (eqTrue : Bool) : GoalM Unit := do
   let_expr Dvd.dvd _ inst a b ← e | return ()
   unless (← Structural.isInstDvdInt inst) do return ()
   let some d ← getIntValue? a
     | reportIssue! "non-linear divisibility constraint found{indentExpr e}"; return ()
-  if (← isEqTrue e) then
+  -- egrind shim: polarity passed explicitly (the shim's registered facts are not grind
+  -- e-graph truths, so `isEqTrue` cannot see them — same adaptation as `propagateLe`).
+  if eqTrue then
     let p ← toPoly b
     let c := { d, p, h := .core e : DvdCnstr }
     c.assertCore
-  else if (← isEqFalse e) then
+  else
     pushNewFact <| mkApp4 (mkConst ``Int.Linear.of_not_dvd) a b eagerReflBoolTrue (mkOfEqFalseCore e (← mkEqFalseProof e))
 
-def propagateNatDvd (e : Expr) : GoalM Unit := do
+def propagateNatDvd (e : Expr) (eqTrue : Bool) : GoalM Unit := do
   let_expr Dvd.dvd _ inst d₀ a := e | return ()
   unless (← Structural.isInstDvdNat inst) do return ()
   let some d ← getNatValue? d₀
     | reportIssue! "non-linear divisibility constraint found{indentExpr e}"; return ()
-  if (← isEqTrue e) then
+  if eqTrue then
     let (d', h₁) ← natToInt d₀
     let (a', h₂) ← natToInt a
     let gen ← getGeneration e
@@ -124,7 +126,7 @@ def propagateNatDvd (e : Expr) : GoalM Unit := do
     let thm := mkApp6 (mkConst ``Nat.ToInt.of_dvd) d₀ a d' a' h₁ h₂
     let c := { d, p, h := .coreOfNat e thm d e' : DvdCnstr }
     c.assertCore
-  else if (← isEqFalse e) then
+  else
     pushNewFact <| mkApp3 (mkConst ``Nat.emod_pos_of_not_dvd) d₀ a (mkOfEqFalseCore e (← mkEqFalseProof e))
 
 end Egrind.Grind.Arith.Cutsat

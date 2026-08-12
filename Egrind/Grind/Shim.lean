@@ -54,6 +54,7 @@ structure Goal where
   pushedEqTrues  : Array (Expr × Expr) := #[]
   /-- Falsehoods the solver propagated back: `(e, proof : e = False)`. -/
   pushedEqFalses : Array (Expr × Expr) := #[]
+  pushedFacts : Array Expr := #[]
   /-- Per-solver state, indexed by `SolverExtension.id`. Lives in the goal, so each `GoalM.run`
   starts fresh — no process-global leak between goals. -/
   sstates        : Array SolverExtensionState := #[]
@@ -164,11 +165,11 @@ def pushEqTrue (e h : Expr) : GoalM Unit :=
 def pushEqFalse (e h : Expr) : GoalM Unit :=
   modify fun g => { g with pushedEqFalses := g.pushedEqFalses.push (e, h) }
 
-/-- grind's `pushNewFact`: hand a freshly-derived fact (a proof of some `Prop`) back to the core
-loop. egrind's driver is the loop and asserts the facts it needs directly, so the shim records
-nothing here — only CommRing's field/inverse path calls it, which the ring slice does not exercise. -/
-def pushNewFact (_h : Expr) : GoalM Unit :=
-  return ()
+/-- grind's `pushNewFact`: hand a freshly-derived fact (a proof of some `Prop`) back to the
+core loop. egrind's driver IS the loop: the shim records the proof and the driver drains the
+queue after its feed phase (negative divisibility pushes `0 < a % d` this way). -/
+def pushNewFact (h : Expr) : GoalM Unit :=
+  modify fun g => { g with pushedFacts := g.pushedFacts.push h }
 
 /-- Is `e` a term the core has seen? (Gates propagation only.) The spike treats every term the
 solver asks about as internalized; egg-backing this is the deeper equality-exchange step. -/

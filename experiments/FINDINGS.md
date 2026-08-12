@@ -1617,3 +1617,15 @@ grind_diseq_cancel_var_bug, grind_ite_congr, grind_rat, grind_universe_polymorph
 True-shadowed closed-prop decide family lands broadly; cutsat_pow closes via the ord-node
 decide where the forward exchange could not). No losses; timeouts 17 → 13 (the lazy_ite
 routing + decide short-circuits pay off). Session arc: 48 → 106 strict.
+
+grind_cutsat_nat_dvd 7 → 2 — **divisibility wired into the cutsat driver**. The vendored
+`DvdCnstr` machinery was never fed: (1) `collectDvdFacts` gathers `Dvd.dvd` hyps both
+polarities; (2) `propagateNatDvd/IntDvd` take polarity explicitly (the shim's registered facts
+are not grind e-graph truths, so their `isEqTrue` reads always failed — the same adaptation
+`propagateLe` already had); (3) `pushNewFact` un-stubbed: the shim records pushed proofs and
+the driver drains them (negative dvd pushes `0 < a % d`), bounded rounds; (4) the empty-feed
+bail now counts dvds; and (5) — the actual final bug — dvd facts bypassed `canonCutsatFacts`,
+so their `↑x` was a structurally-equal-but-distinct pointer minting a SEPARATE cutsat
+variable (the ShareCommon lesson, third occurrence): qlia found a "precise" model because the
+divisibility constrained a phantom var. Remaining: the negative-dvd + Nat-sub example and the
+nonlinear `7 ∣ (660+i)*(1319-i)` class.
