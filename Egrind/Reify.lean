@@ -92,7 +92,15 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
   | .fvar fid =>
     match patVar? fid with
     | some i => return Sexp.atom s!"?v{i}"
-    | none   => return Sexp.atom (← internAtom e)
+    | none   =>
+      -- **Proof irrelevance** (M16): all proofs of one proposition share an atom (keyed by the
+      -- *type*), so congruence sees through proof arguments (`q n h` with dependent `h`).
+      -- Replay stays sound: proof irrelevance is definitional in Lean's kernel, so the
+      -- residual proof-position differences vanish under `isDefEq`.
+      if ← isProof e then
+        return Sexp.atom (← internAtom (mkApp2 (mkConst `«egrind.proof») (← inferType e) (mkConst `«egrind.proof»)))
+      else
+        return Sexp.atom (← internAtom e)
   | .const n _ =>
     recordSym (symOfName n) e
     return Sexp.atom (symOfName n)
@@ -128,8 +136,12 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
         return Sexp.mk head children
       | _ => return Sexp.atom (← internAtom e)
     else
-      -- Sorts, binders, projections we don't descend into: opaque atoms.
-      return Sexp.atom (← internAtom e)
+      -- Sorts, binders, projections we don't descend into: opaque atoms (proofs keyed by type,
+      -- as above).
+      if ← (try isProof e catch _ => pure false) then
+        return Sexp.atom (← internAtom (mkApp2 (mkConst `«egrind.proof») (← inferType e) (mkConst `«egrind.proof»)))
+      else
+        return Sexp.atom (← internAtom e)
 
 /-- Reify a goal subterm: free variables become opaque atoms. -/
 def reify (e : Expr) : ReifyM Sexp :=
