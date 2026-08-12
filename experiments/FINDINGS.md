@@ -1641,3 +1641,5 @@ now match wherever the search finds the same model (grind_cutsat_div_1 7 → 5; 
 assignment-order divergence — a different-but-valid model, inherently modulo-text).
 
 Corpus v53: **108/341 strict** (+grind_cutsat_le_1 via trace restoration; no losses).
+
+Modulo-texts at v53: 19 pure-guard files → **127/341 modulo message texts** (108 strict).
