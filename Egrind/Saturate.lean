@@ -577,6 +577,7 @@ structure Loop where
   hypRules  : Array (String × String × String) := #[]  -- local ∀-equation hyps as egg rules
   maxInstances : Nat := 1000                    -- grind's `Config.instances` budget (M10)
   releveled : Std.HashMap Expr (Option Expr) := {}  -- relevel-check results (reprs repeat per round)
+  parsedLines : Std.HashMap String (Option Expr) := {}  -- repr-line → parsed Expr (M15: lines are stable strings; re-parsing the full dump every round was measured cost)
   decideFailed : Std.HashSet Expr := {}         -- closed reprs whose ground decision failed
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
@@ -874,18 +875,28 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- within a couple of E-match generations, and re-scanning a grown graph every round is
   -- the measured mathlib heartbeat tax (M15).
   let scanDeep := deep && round ≤ 3
-  let (eclassTerms, decideInsts, releveled, decideFailed) ← do
+  let (eclassTerms, decideInsts, releveled, decideFailed, parsedLines) ← do
     if !deep then
-      pure ((#[] : Array Expr), (#[] : Array MatchInst), st.releveled, st.decideFailed)
+      pure ((#[] : Array Expr), (#[] : Array MatchInst), st.releveled, st.decideFailed,
+        st.parsedLines)
     else do
     let reprs ← st.eg.class_reprs
     let mut extra : Array Expr := #[]
     let mut dins : Array MatchInst := #[]
     let mut cache := st.releveled
     let mut failed := st.decideFailed
+    let mut lineCache := st.parsedLines
     for line in reprs.splitOn "\n" do
       if line.isEmpty then continue
-      if let some e0 := parseClassRepr? st.rstate line then
+      let e0? ← match lineCache[line]? with
+        | some r => pure r
+        | none => do
+          let r := parseClassRepr? st.rstate line
+          -- Cache successes only: a line unparseable now can become parseable when a later
+          -- round interns new atoms into the inverse table.
+          if r.isSome then lineCache := lineCache.insert line r
+          pure r
+      if let some e0 := e0? then
         unless e0.isApp do continue   -- everything below needs an app; skip the typecheck
         -- Reprs repeat round over round; both the relevel-check and a *failed* ground
         -- decision are cached across rounds (a failed decide re-ran every round before).
@@ -957,8 +968,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
                 dins := dins.push { lhs := e, rhs := mkConst ``False,
                                     eqProof := ← mkAppM ``eq_false #[pf] }
           if dins.size == sizeBefore then failed := failed.insert e
-    pure (extra, dins, cache, failed)
-  let st := { st with releveled, decideFailed }
+    pure (extra, dins, cache, failed, lineCache)
+  let st := { st with releveled, decideFailed, parsedLines }
   let eqProver := st.eqProver
   -- M9 downward `∧`-propagation (grind's `∧` propagator): a known conjunction egg has proven
   -- `= True` yields its components as facts (`of_eq_true` + `And.left/right`).
