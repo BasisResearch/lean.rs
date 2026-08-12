@@ -1793,3 +1793,12 @@ record the consumed type in `resolved`, and Or-seeds are skipped when a DISJUNCT
 a hypothesis — compared by `isDefEq` (normalization respells the branch hypothesis).
 grind_cutsat_nat_eq 6 → 5 along the way (line 95). The tn0 residual (toNat iff, Nat-diseq
 cast crossing) queues.
+
+Corpus v64: **113/341 strict** stable (loop-kill is goal-level robustness). Current queue
+state, priority-ordered: (1) grind_ctorIdx 14 — dependent ctorIdx/HEq classes; (2)
+grind_cutsat_toint_1 20 — the ToInt bridge class (UInt/Fin via ToIntM, shim support absent);
+(3) grind_list_count / list cluster — quantifier+induction classes; (4) grind_cutsat_nat_eq
+5 — Nat-diseq cast crossing (tn0 repro recorded); (5) grind_ac_4 line 133 `++ []` only-mode;
+(6) M15 incremental deep rounds (245 mathlib timeouts + 16 corpus); (7) deferred designs:
+generation-tracked chaining (Even 16), ring-nf into ineqs (nonlinear-pow), full HEq (`▸`),
+grind tooling parity (interactive/try?/lint, ~20 files).
