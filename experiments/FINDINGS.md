@@ -1501,3 +1501,5 @@ grind_diseq CLOSED — two connected M16 pieces. (1) `dischargePrem` gains egg-b
 instantiation**: an implication source whose premises are all provable outright (decide, egg
 equality, derived diseq) instantiates with no existing fact bound to the first premise —
 before, `(d ≠ b → p)` could never fire because no hypothesis *was* `d ≠ b`.
+
+Corpus v42: **97/341 strict** (+grind_diseq, no losses).
