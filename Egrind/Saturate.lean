@@ -427,56 +427,6 @@ def gatherHypSources : MetaM (Array MatchSource) := do
       out := out.push { pf := ldecl.toExpr, ty }
   return out
 
-/-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
-
-`EGraph.class_reprs` extracts every e-class's best representative as an s-expression string;
-parsing it through the reify state's inverse map (`symToExpr` + literals) yields an `Expr` that
-exists only *inside* the e-graph — a term egg derived (e.g. by congruence or rewriting) that is
-not a subterm of the goal or any hypothesis. Adding those to the E-match search space lets
-instantiation chains trigger on them, grind's e-graph-matching behavior. Imprecision is sound:
-a parsed term is only a *candidate* — every emitted instance still carries a closed proof, and
-an ill-typed candidate just fails unification. -/
-
-private inductive PTree where
-  | atom (s : String)
-  | node (head : String) (args : List PTree)
-
-private partial def parseSTree : List String → Option (PTree × List String)
-  | [] => none
-  | "(" :: h :: rest => go h [] rest
-  | ")" :: _ => none
-  | a :: rest => some (.atom a, rest)
-where
-  go (h : String) (args : List PTree) (cur : List String) : Option (PTree × List String) :=
-    match cur with
-    | ")" :: rest' => some (.node h args.reverse, rest')
-    | [] => none
-    | cur => do
-      let (t, rest') ← parseSTree cur
-      go h (t :: args) rest'
-
-private def tokenizeSexp (s : String) : List String :=
-  let s := s.replace "(" " ( " |>.replace ")" " ) "
-  (s.splitOn " ").filter (· ≠ "")
-
-private def symExpr? (st : ReifyState) (s : String) : Option Expr :=
-  if s.startsWith "#str:" then some (mkStrLit ((s.drop 5).toString))
-  else if s.startsWith "#" then ((s.drop 1).toString.toNat?).map fun n => .lit (.natVal n)
-  else st.symToExpr[s]?
-
-private partial def ptreeExpr? (st : ReifyState) : PTree → Option Expr
-  | .atom s => symExpr? st s
-  | .node h args => do
-    let f ← symExpr? st h
-    let as ← args.mapM (ptreeExpr? st)
-    return mkAppN f as.toArray
-
-/-- Parse one e-class representative line into an `Expr`, `none` on any unknown symbol. -/
-def parseClassRepr? (st : ReifyState) (line : String) : Option Expr := do
-  let (t, rest) ← parseSTree (tokenizeSexp line)
-  guard rest.isEmpty
-  ptreeExpr? st t
-
 /-- M7c — **e-class E-matching** via egg's own `Pattern::search`. A conditional equational
 source's LHS is reified as an egg *pattern* over the loop's shared atom table (binder `i` ↦
 `?v{i}`); egg searches it against the live e-graph, matching **inside** e-classes — a trigger
@@ -511,6 +461,11 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
       let some i := (v.drop 2).toString.toNat? | return none
       if h : i < mvars.size then
         let some e := parseClassRepr? rstate (" ".intercalate sexpToks) | return none
+        -- The inverse map keeps one universe instantiation per symbol, so a parsed candidate
+        -- can be ill-typed (`List.nil.{u} Nat`) — and argwise unification does NOT reliably
+        -- reject it: it assigns the lemma's mvars piecemeal and mints an ill-typed instance
+        -- that later poisons replay. Relevel + typecheck before unifying.
+        let some e ← relevelChecked e | return none
         unless ← isDefEq mvars[i] e do return none
       else return none
     unless ← dischargeAll mvars derived eqProver? do return none
@@ -573,6 +528,8 @@ structure Loop where
   erased    : NameSet := {}                     -- tactic-argument erasures (`egrind [-thm]`)
   hypRules  : Array (String × String × String) := #[]  -- local ∀-equation hyps as egg rules
   maxInstances : Nat := 1000                    -- grind's `Config.instances` budget (M10)
+  releveled : Std.HashMap Expr (Option Expr) := {}  -- relevel-check results (reprs repeat per round)
+  decideFailed : Std.HashSet Expr := {}         -- closed reprs whose ground decision failed
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
 advanced. -/
@@ -611,7 +568,7 @@ def closeEquality (lhs rhs : Expr) (sl sr : Sexp) (target : Expr) (st : Loop) :
     MetaM (Option Expr) := do
   unless ← st.eg.are_equal sl sr do return none
   let expl ← st.eg.explain sl sr
-  let (cur, proof) ← reconstruct lhs expl st.hypProofs
+  let (cur, proof) ← reconstruct lhs expl st.hypProofs (rstate? := some st.rstate)
   unless ← isDefEq cur rhs do return none
   return some (← mkExpectedTypeHint proof target)
 
@@ -621,7 +578,7 @@ def closeRefutation (a b hproof : Expr) (sa sb : Sexp) (target : Expr) (st : Loo
     MetaM (Option Expr) := do
   unless ← st.eg.are_equal sa sb do return none
   let expl ← st.eg.explain sa sb
-  let (cur, proof) ← reconstruct a expl st.hypProofs
+  let (cur, proof) ← reconstruct a expl st.hypProofs (rstate? := some st.rstate)
   unless ← isDefEq cur b do return none
   let eqAB ← mkEq a b
   let falseProof := mkApp hproof (← mkExpectedTypeHint proof eqAB)
@@ -635,7 +592,7 @@ not just feed equalities. -/
 def closeProp (target : Expr) (starget sTrue : Sexp) (st : Loop) : MetaM (Option Expr) := do
   unless ← st.eg.are_equal starget sTrue do return none
   let expl ← st.eg.explain starget sTrue
-  let (cur, proof) ← reconstruct target expl st.hypProofs   -- proof : target = cur
+  let (cur, proof) ← reconstruct target expl st.hypProofs (rstate? := some st.rstate)   -- proof : target = cur
   unless ← isDefEq cur (mkConst ``True) do return none
   let proofTrue ← mkExpectedTypeHint proof (← mkEq target (mkConst ``True))
   return some (← mkAppM ``of_eq_true #[proofTrue])
@@ -654,7 +611,8 @@ def graphIteConds (eg : EGraph) (rstate : ReifyState) : MetaM (Array Expr) := do
         let v :: rest := toks | continue
         unless v == "?v0" do continue
         if let some c := parseClassRepr? rstate (" ".intercalate rest) then
-          unless out.contains c do out := out.push c
+          if let some c ← relevelChecked c then
+            unless out.contains c do out := out.push c
   return out
 
 /-- The saturation loop: saturate, test closure, else E-match one round and recurse. Assigns
@@ -696,7 +654,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
             let ((sa, sb), _) ← ReifyM.run (do pure (← Egrind.reify a, ← Egrind.reify b)) st.rstate
             if ← st.eg.are_equal sa sb then
               let expl ← st.eg.explain sa sb
-              let (cur, proof) ← reconstruct a expl st.hypProofs
+              let (cur, proof) ← reconstruct a expl st.hypProofs (rstate? := some st.rstate)
               if ← isDefEq cur b then
                 pure (some (← mkExpectedTypeHint proof (← mkEq a b)))
               else pure none
@@ -719,7 +677,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- fact and `P = False` propagated from `¬P`) — refutes any goal outright.
   if ← st.eg.are_equal sTrue sFalse then
     let expl ← st.eg.explain sTrue sFalse
-    let (cur, proof) ← reconstruct (mkConst ``True) expl st.hypProofs
+    let (cur, proof) ← reconstruct (mkConst ``True) expl st.hypProofs (rstate? := some st.rstate)
     if ← isDefEq cur (mkConst ``False) then
       let proofTF ← mkExpectedTypeHint proof (← mkEq (mkConst ``True) (mkConst ``False))
       let falseProof ← mkAppM ``Eq.mp #[proofTF, mkConst ``True.intro]
@@ -735,27 +693,51 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- per-goal cost driver; round 0 runs only the cheap path (egg rules + named matching), and
   -- the deep machinery engages when that misses.
   let deep := round ≥ 1
-  let (eclassTerms, decideInsts) ← do
-    if !deep then pure ((#[] : Array Expr), (#[] : Array MatchInst)) else do
+  let (eclassTerms, decideInsts, releveled, decideFailed) ← do
+    if !deep then
+      pure ((#[] : Array Expr), (#[] : Array MatchInst), st.releveled, st.decideFailed)
+    else do
     let reprs ← st.eg.class_reprs
     let mut extra : Array Expr := #[]
     let mut dins : Array MatchInst := #[]
+    let mut cache := st.releveled
+    let mut failed := st.decideFailed
     for line in reprs.splitOn "\n" do
       if line.isEmpty then continue
-      if let some e := parseClassRepr? st.rstate line then
-        if e.isApp && !st.known.contains e then extra := extra.push e
+      if let some e0 := parseClassRepr? st.rstate line then
+        unless e0.isApp do continue   -- everything below needs an app; skip the typecheck
+        -- Reprs repeat round over round; both the relevel-check and a *failed* ground
+        -- decision are cached across rounds (a failed decide re-ran every round before).
+        let e? ← match cache[e0]? with
+          | some r => pure r
+          | none => do
+            let r ← relevelChecked e0
+            cache := cache.insert e0 r
+            pure r
+        let some e := e? | continue
+        if !st.known.contains e then extra := extra.push e
         -- M11 **ground decision**: a class representative that is a *closed* decidable
         -- proposition decides outright (`0 ≤ 0` after `countP_nil`/`length_nil` land
         -- in-graph collapses to `True`), closing goals through the prop path.
-        if e.isApp && !e.hasFVar && !st.seen.contains e then
+        if !e.hasFVar && !st.seen.contains e && !failed.contains e then
+          let sizeBefore := dins.size
           -- Closed *arithmetic terms* evaluate (`3327 % 65536` is graph-internal; no rule
           -- computes it): whnf to a literal and assert the rfl-backed equality.
           let isNatTy ← try pure ((← inferType e).isConstOf ``Nat) catch _ => pure false
           if isNatTy then
-            let v? ← try
-              let v ← whnf e
-              if v.isRawNatLit && v != e then pure (some v) else pure none
-            catch _ => pure none
+            -- A heartbeat blowup here is a *runtime* exception plain `catch` skips — it
+            -- would kill the whole goal. Give the eval its own small budget and swallow it.
+            let hb ← IO.getNumHeartbeats
+            let v? ← tryCatchRuntimeEx
+              (withTheReader Core.Context (fun ctx => {
+                  ctx with
+                  maxHeartbeats := 20000 * 1000
+                  initHeartbeats := hb }) do
+                try
+                  let v ← whnf e
+                  if v.isRawNatLit && v != e then pure (some v) else pure none
+                catch _ => pure none)
+              (fun _ => pure none)
             if let some v := v? then
               let veq ← mkEq e v
               let pf ← mkExpectedTypeHint (← mkEqRefl e) veq
@@ -779,7 +761,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
               if let some pf := neg? then
                 dins := dins.push { lhs := e, rhs := mkConst ``False,
                                     eqProof := ← mkAppM ``eq_false #[pf] }
-    pure (extra, dins)
+          if dins.size == sizeBefore then failed := failed.insert e
+    pure (extra, dins, cache, failed)
+  let st := { st with releveled, decideFailed }
   -- The egg-backed premise prover (M9): a premise equality that holds only in the e-graph
   -- discharges with a reconstructed, kernel-checked proof.
   let eqProver : Expr → Expr → MetaM (Option Expr) := fun l r => do
@@ -787,7 +771,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let ((sl, sr), _) ← ReifyM.run (do pure (← Egrind.reify l, ← Egrind.reify r)) st.rstate
       unless ← st.eg.are_equal sl sr do return none
       let expl ← st.eg.explain sl sr
-      let (cur, proof) ← reconstruct l expl st.hypProofs
+      let (cur, proof) ← reconstruct l expl st.hypProofs (rstate? := some st.rstate)
       unless ← isDefEq cur r do return none
       return some (← mkExpectedTypeHint proof (← mkEq l r))
     catch _ => return none
@@ -811,7 +795,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
       if f.startsWith "#" then continue   -- the matched e-class id (unused here)
       let toks := f.splitOn " "
       let v :: rest := toks | continue
-      let e? := parseClassRepr? st.rstate (" ".intercalate rest)
+      let e? ← match parseClassRepr? st.rstate (" ".intercalate rest) with
+        | some e => relevelChecked e
+        | none => pure none
       if v == "?v0" then A? := e? else if v == "?v1" then B? := e?
     if let (some A, some B) := (A?, B?) then
       if (← try isProp A catch _ => pure false) then
@@ -828,7 +814,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
       if f.startsWith "#" then continue
       let toks := f.splitOn " "
       let v :: rest := toks | continue
-      let e? := parseClassRepr? st.rstate (" ".intercalate rest)
+      let e? ← match parseClassRepr? st.rstate (" ".intercalate rest) with
+        | some e => relevelChecked e
+        | none => pure none
       if v == "?v1" then a? := e? else if v == "?v2" then b? := e?
     if let (some a, some b) := (a?, b?) then
       let prop? ← try pure (some (← mkEq a b)) catch _ => pure none
@@ -903,8 +891,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
           let toks := fld.splitOn " "
           let v :: sexpToks := toks | continue
           unless v == "?v0" do continue
-          if let some e := parseClassRepr? st.rstate (" ".intercalate sexpToks) then
-            byClass := byClass.insert cls ((byClass.getD cls #[]).push e)
+          if let some e0 := parseClassRepr? st.rstate (" ".intercalate sexpToks) then
+            if let some e ← relevelChecked e0 then
+              byClass := byClass.insert cls ((byClass.getD cls #[]).push e)
       for (_, args) in byClass.toList do
         if args.size ≥ 2 then
           for j in [1:args.size] do

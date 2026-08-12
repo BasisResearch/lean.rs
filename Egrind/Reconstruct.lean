@@ -101,6 +101,79 @@ def unifyPattern (pat sub : Expr) : MetaM Bool := do
   if ← checkpointDefEq tryFO then return true
   checkpointDefEq <| isDefEq pat sub
 
+/-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
+
+`EGraph.class_reprs` extracts every e-class's best representative as an s-expression string;
+parsing it through the reify state's inverse map (`symToExpr` + literals) yields an `Expr` that
+exists only *inside* the e-graph — a term egg derived (e.g. by congruence or rewriting) that is
+not a subterm of the goal or any hypothesis. Adding those to the E-match search space lets
+instantiation chains trigger on them, grind's e-graph-matching behavior. Imprecision is sound:
+a parsed term is only a *candidate* — every emitted instance still carries a closed proof, and
+an ill-typed candidate just fails unification. -/
+
+private inductive PTree where
+  | atom (s : String)
+  | node (head : String) (args : List PTree)
+
+private partial def parseSTree : List String → Option (PTree × List String)
+  | [] => none
+  | "(" :: h :: rest => go h [] rest
+  | ")" :: _ => none
+  | a :: rest => some (.atom a, rest)
+where
+  go (h : String) (args : List PTree) (cur : List String) : Option (PTree × List String) :=
+    match cur with
+    | ")" :: rest' => some (.node h args.reverse, rest')
+    | [] => none
+    | cur => do
+      let (t, rest') ← parseSTree cur
+      go h (t :: args) rest'
+
+private def tokenizeSexp (s : String) : List String :=
+  let s := s.replace "(" " ( " |>.replace ")" " ) "
+  (s.splitOn " ").filter (· ≠ "")
+
+private def symExpr? (st : ReifyState) (s : String) : Option Expr :=
+  if s.startsWith "#str:" then some (mkStrLit ((s.drop 5).toString))
+  else if s.startsWith "#" then ((s.drop 1).toString.toNat?).map fun n => .lit (.natVal n)
+  else st.symToExpr[s]?
+
+private partial def ptreeExpr? (st : ReifyState) : PTree → Option Expr
+  | .atom s => symExpr? st s
+  | .node h args => do
+    let f ← symExpr? st h
+    let as ← args.mapM (ptreeExpr? st)
+    return mkAppN f as.toArray
+
+/-- Parse one e-class representative line into an `Expr`, `none` on any unknown symbol. -/
+def parseClassRepr? (st : ReifyState) (line : String) : Option Expr := do
+  let (t, rest) ← parseSTree (tokenizeSexp line)
+  guard rest.isEmpty
+  ptreeExpr? st t
+
+/-- Make an inverse-parsed term well-typed: the inverse map keeps *one* universe instantiation
+per constant symbol, so a parsed term can pair, say, `List.nil.{u}` with `Nat` — ill-typed.
+Replace every constant's levels with fresh metavariables and let `Meta.check` solve them from
+the actual argument types; `none` if the term doesn't check even then. -/
+def relevelChecked (e : Expr) : MetaM (Option Expr) := do
+  let e' ← Core.transform e (pre := fun s => do
+    match s with
+    | .const n ls => return .done (.const n (← ls.mapM fun _ => mkFreshLevelMVar))
+    | _ => return .continue)
+  -- `check` can `whnf` its way into a heartbeat blowup — a *runtime* exception plain `catch`
+  -- skips, killing the whole goal. Give it its own small budget and swallow the timeout.
+  let hb ← IO.getNumHeartbeats
+  tryCatchRuntimeEx
+    (withTheReader Core.Context (fun ctx => {
+        ctx with
+        maxHeartbeats := 20000 * 1000
+        initHeartbeats := hb }) do
+      try
+        Meta.check e'
+        return some (← instantiateMVars e')
+      catch _ => return none)
+    (fun _ => return none)
+
 /-- Lift `eq : site = next` at `path` within `cur` to a whole-term equality, folding up the
 path with positional congruence — except at an `ite` **condition** boundary, where the
 `Decidable` instance argument depends on the condition: a positional motive is ill-typed
@@ -137,7 +210,8 @@ partial def liftEq (cur : Expr) (path : List Nat) (next : Expr) (eq : Expr) :
 site, and lift the site equality to the whole term. Returns the rewritten term and a proof
 `cur = next`. -/
 def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
-    (hyps : Std.HashMap String Expr) : MetaM (Expr × Expr) := do
+    (hyps : Std.HashMap String Expr) (expectedSite? : Option Expr := none) :
+    MetaM (Expr × Expr) := do
   let some lem ← ruleProof? rule hyps
     | throwError "egrind reconstruct: no Lean proof for egg rule `{rule}`"
   -- Synthesized projection rules are closed, universe-*parametric* lambdas, but egg patterns
@@ -175,8 +249,19 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
   unless (← unifyPattern matchSide site) do
     throwError "egrind reconstruct: rule `{rule}` {if fwd then "LHS" else "RHS"} \
       {indentExpr matchSide}\ndoes not match the site{indentExpr site}"
-  -- Class binders the site match left unassigned (`[LawfulBEq α]` never occurs in the
-  -- equation's sides) are synthesized here.
+  -- Residual metavariables (a rule whose match side drops binders — `sum_nil` backward has RHS
+  -- `0`, constraining *nothing*) bind against the **explanation's own step term** at the site
+  -- (inverse-parsed, releveled to well-typedness), which records exactly the instantiation egg
+  -- used. Unconstrained mvars left here are poison: later argwise unifications assign them
+  -- piecemeal (`?α := Nat` from one step, its level `?u := u_1` from another) with nothing
+  -- enforcing consistency, and replay dies steps later on the ill-typed subterm.
+  do
+    let os ← instantiateMVars otherSide
+    if os.hasExprMVar then
+      if let some expected := expectedSite? then
+        discard <| try checkpointDefEq (isDefEq otherSide expected) catch _ => pure false
+  -- Class binders still unassigned (`[LawfulBEq α]` never occurs in the equation's sides) are
+  -- synthesized here.
   for mv in mvars do
     unless ← mv.mvarId!.isAssigned do
       let mty ← instantiateMVars (← inferType mv)
@@ -190,8 +275,8 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
 /-- Reconstruct a kernel-checked proof of `lhs = <egg's final term>` by replaying every step of
 egg's explanation onto the real `lhs : Expr`. `hyps` gives the proof term for each rule that is
 a local hypothesis. Returns `(finalExpr, proof : lhs = finalExpr)`. -/
-def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr := {}) :
-    MetaM (Expr × Expr) := do
+def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr := {})
+    (rstate? : Option ReifyState := none) : MetaM (Expr × Expr) := do
   let n := expl.num_steps.toNatClampNeg
   let mut cur := lhs
   let mut proof ← mkEqRefl lhs
@@ -199,7 +284,18 @@ def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr :=
     let rule := expl.step_rule (Int64.ofNat i)
     let fwd  := expl.step_forward (Int64.ofNat i)
     let path := parsePath (expl.step_path (Int64.ofNat i))
-    let (next, stepProof) ← applyStep cur rule fwd path hyps
+    -- The step's own term (inverse-parsed at the rewrite site) pins instantiations the site
+    -- match cannot (rule sides that drop binders).
+    let expectedSite? ← do
+      match rstate? with
+      | none => pure none
+      | some rstate =>
+        try
+          match parseClassRepr? rstate (expl.step_term (Int64.ofNat i)).render with
+          | some whole => relevelChecked (← navigate whole path)
+          | none => pure none
+        catch _ => pure none
+    let (next, stepProof) ← applyStep cur rule fwd path hyps expectedSite?
     proof ← mkEqTrans proof stepProof
     cur := next
   return (cur, proof)
