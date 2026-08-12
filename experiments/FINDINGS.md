@@ -1665,3 +1665,16 @@ scans run once per site per tactic call, not per recursion. Fin/VecNotation reco
 goal) — the M15 incremental-deep-round redesign remains open.
 
 Corpus v55: **108/341 strict** preserved under the M15 containments (timeouts 14 → 13).
+
+The mathlib-regression arc, root-caused by worktree bisect (v7-era code = 0 errors on
+Data/List/MinMax; v50 commit = 2): TWO independent breakers. (1) v50's recursive-unfold
+routing mis-flagged `foldl`-style equations whose recursion argument SHRINKS — replaced by
+positional growth analysis (grows at a bare-variable index AND no composite index shrinks to
+a contained variable). (2) The `«egrind.proof»` marker leaking into emitted proofs via the
+v51+ builder passes and replay's expected-site binding — "unknown constant" elaboration
+failures. Guards: builder passes (ord/Eq/And rebuilds, injectivity, beq mirror) skip
+marker-containing inputs; replay fails a STEP loud if its produced term mentions the marker
+(binding stays permissive — a blanket expected-site refusal re-broke grind_ac_4, and an
+eclass-extras guard re-broke the entire v36 marker-file set, 108 → 91, immediately reverted:
+marker candidates are legitimate MATCH targets, never build material). Data/List/MinMax now
+PASSES (5.5s vs grind 2.7s); corpus spot-checks hold.

@@ -896,7 +896,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
             cache := cache.insert e0 r
             pure r
         let some e := e? | continue
-        if hasProofMarker e then continue
+        -- Marker-containing candidates STAY in the match space (the v36 lesson: proof-atom
+        -- candidates are matched against; only *builder* passes reject them).
         if !st.known.contains e then extra := extra.push e
         -- M11 **ground decision**: a class representative that is a *closed* decidable
         -- proposition decides outright (`0 ≤ 0` after `countP_nil`/`length_nil` land

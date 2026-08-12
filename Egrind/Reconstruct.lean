@@ -301,6 +301,11 @@ def applyStep (cur : Expr) (rule : String) (fwd : Bool) (path : List Nat)
         if let .some inst ← trySynthInstance mty then
           mv.mvarId!.assign inst
   let nextSite ← instantiateMVars otherSide
+  -- A marker-containing next term would poison the whole reconstructed proof with a
+  -- nonexistent constant — fail this step loud instead (caught upstream as a failed
+  -- instance/closure, never an ill-formed proof).
+  if hasProofMarker nextSite then
+    throwError "egrind reconstruct: step result mentions the proof marker"
   let siteEq ← instantiateMVars siteProof  -- : site = nextSite
   liftEq cur path nextSite siteEq
 
@@ -324,9 +329,7 @@ def reconstruct (lhs : Expr) (expl : EggExpl) (hyps : Std.HashMap String Expr :=
       | some rstate =>
         try
           match parseClassRepr? rstate (expl.step_term (Int64.ofNat i)).render with
-          | some whole =>
-            let site ← navigate whole path
-            if hasProofMarker site then pure none else relevelChecked site
+          | some whole => relevelChecked (← navigate whole path)
           | none => pure none
         catch _ => pure none
     let (next, stepProof) ← applyStep cur rule fwd path hyps expectedSite?
