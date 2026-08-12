@@ -485,6 +485,73 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         goal := g
       egrindCore goal p splits resolved
       return
+  -- 2a⁗′ (M16). **sizeOf defining facts**: every `sizeOf` site contributes its defining
+  -- equation as a hypothesis — a `ctor.sizeOf_spec` instance for a constructor argument, an
+  -- rfl-unfolding (`sizeOf (a : Nat) = a`) when whnf reduces to an atom or literal — so the
+  -- integer solvers see through `sizeOf` without an egg round-trip (egg-side spec rules can
+  -- prove the equalities in-graph, but the sum form is never an extraction representative,
+  -- so the forward exchange cannot surface them). New-fact gating terminates the recursion:
+  -- a spec's RHS introduces component `sizeOf` sites, each seeded one recursion later.
+  do
+    let sz ← goal.withContext do
+      let mut tys : Array Expr := #[]
+      let mut fresh : Array (Expr × Expr) := #[]
+      let mut seenSites : Std.HashSet Expr := {}
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        tys := tys.push (← instantiateMVars ldecl.type)
+      let env ← getEnv
+      for ty in tys do
+        for sub in collectSubterms #[ty] do
+          if sub.isAppOfArity ``SizeOf.sizeOf 3 && !seenSites.contains sub then
+            seenSites := seenSites.insert sub
+            let arg := sub.getAppArgs[2]!
+            let pf? ← try
+              let ctorSpec? : Option Name := do
+                let .const cn _ := arg.getAppFn | none
+                let .ctorInfo _ ← env.find? cn | none
+                let specName := cn ++ `sizeOf_spec
+                if env.contains specName then some specName else none
+              match ctorSpec? with
+              | some specName =>
+                let lem ← mkConstWithFreshMVarLevels specName
+                let (mvars, _, body) ← forallMetaTelescope (← inferType lem)
+                match body.eq? with
+                | some (_, l, _) =>
+                  if ← isDefEq l sub then
+                    pure (some (← instantiateMVars (mkAppN lem mvars)))
+                  else pure none
+                | none => pure none
+              | none =>
+                let w ← whnf sub
+                if (w.isFVar || w.isRawNatLit) && w != sub then
+                  pure (some (← mkExpectedTypeHint (← mkEqRefl sub) (← mkEq sub w)))
+                else pure none
+            catch _ => pure none
+            if let some pf := pf? then
+              let mut pf := pf
+              let mut fty ← inferType pf
+              -- Normalize like the M6 pass will, so the presence check matches the *asserted*
+              -- forms (an un-normalized check re-asserts every recursion — a loop).
+              if let some (nctx', nprocs') := p.norm? then
+                let (r, _) ← Meta.simp fty nctx' nprocs'
+                if let some rp := r.proof? then
+                  if r.expr != fty then
+                    pf ← mkAppM ``Eq.mp #[rp, pf]
+                    fty := r.expr
+              if fty.isConstOf ``True then continue
+              unless tys.contains fty || (fresh.map (·.2)).contains fty do
+                fresh := fresh.push (pf, fty)
+      pure fresh
+    if sz.size > 0 then
+      trace[Egrind] "asserting {sz.size} sizeOf defining fact(s): {sz.map (·.2)}"
+      let mut goal := goal
+      for (pf, fty) in sz do
+        goal ← goal.assert `hsz fty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2a⁗ (M16). **HEq → Eq**: a heterogeneous-equality hypothesis whose sides' types are
   -- definitionally equal converts to a plain equality (`eq_of_heq`), joining the ground-
   -- rewrite machinery. New-fact gating terminates the recursion.
@@ -583,10 +650,27 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
   let graphConds ← IO.mkRef (#[] : Array Expr)
   let derivedEqs ← IO.mkRef (#[] : Array (Expr × Expr × Expr))
+  -- Forward exchange is *gated* on an arithmetic goal shape: ungated it measured −1 file (the
+  -- quadratic scan ran on every failing non-arith goal); the exchanges only ever help the
+  -- integer solvers, which only apply here.
+  let arithGoal ← goal.withContext do
+    let t ← instantiateMVars (← goal.getType)
+    let t := if t.isAppOfArity ``Not 1 then t.appArg! else t
+    let chk : Expr → MetaM Bool := fun e => do
+      let ty ← try inferType e catch _ => pure (mkConst ``Unit)
+      pure (ty.isConstOf ``Nat || ty.isConstOf ``Int)
+    match t.getAppFnArgs with
+    | (``LE.le, #[_, _, a, _]) => chk a
+    | (``LT.lt, #[_, _, a, _]) => chk a
+    | (``GE.ge, #[_, _, a, _]) => chk a
+    | (``GT.gt, #[_, _, a, _]) => chk a
+    | (``Eq, #[_, a, _]) => chk a
+    | (``Ne, #[_, a, _]) => chk a
+    | _ => pure false
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
-      (derivedEqs? := none) then   -- forward exchange disabled: measured -1 file (cost > gain)
+      (derivedEqs? := if arithGoal then some derivedEqs else none) then
     trace[Egrind] "closed via the egg saturation core"; return
   -- M16 forward exchange: egg-derived ground equalities become hypotheses for the solvers.
   do
@@ -597,7 +681,17 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           tys := tys.push (← instantiateMVars ldecl.type)
       let mut fresh : Array (Expr × Expr) := #[]
       for (a, b, pf) in ← derivedEqs.get do
-        let ty ← mkEq a b
+        let mut pf := pf
+        let mut ty ← mkEq a b
+        -- Normalize like the M6 pass will, so the presence check matches the *asserted*
+        -- (normalized) forms — a raw-form check re-asserts the same fact every recursion.
+        if let some (nctx', nprocs') := p.norm? then
+          let (r, _) ← Meta.simp ty nctx' nprocs'
+          if let some rp := r.proof? then
+            if r.expr != ty then
+              pf ← mkAppM ``Eq.mp #[rp, pf]
+              ty := r.expr
+        if ty.isConstOf ``True then continue
         unless tys.contains ty || (fresh.map (·.2)).contains ty do
           fresh := fresh.push (pf, ty)
       pure fresh

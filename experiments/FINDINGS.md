@@ -1440,3 +1440,17 @@ the ¬P-wrapper "neqs" (bridge P, then wrapper + eq_true refutes). New builtin e
 after `ediv_neg`'s `-b` pattern matches literal `-1`).
 
 Corpus v38: **95/341 strict** (+grind_9907 via dependent-app bridging, no losses).
+
+grind_11259 CLOSED (all 3 sizeOf goals) — **sizeOf preamble seeding** + **gated forward
+exchange**. Root cause of the sizeOf class: `sizeOf (a : Nat)` whnfs to the *fvar* `a`, which
+the M10 unfold guard (ctor-headed-only) rejected, and the constructor-spec sum
+`1 + sizeOf a + sizeOf b` exists only in-graph — never an extraction representative, so the
+forward exchange cannot surface it. Fix in the preamble instead: every `sizeOf` site seeds its
+defining equation as a hypothesis (`ctor.sizeOf_spec` instance for constructor arguments,
+rfl-unfolding when whnf is an fvar/literal), normalized M6-style before the presence check —
+the integer solvers then see through `sizeOf` with no egg round-trip. Forward exchange
+re-enabled behind an *arithmetic-goal gate* (ord/eq over Nat/Int; ungated it measured −1
+file), collector now admits fvars and caps at 16 terms. Landmine defused: the exchange's
+presence check used raw `mkEq` forms while M6 normalizes asserted hypotheses — an infinite
+re-assert loop (M5Split suite timeouts) fixed by normalizing before the check, exactly the
+div/mod discipline.

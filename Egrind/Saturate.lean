@@ -730,11 +730,13 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if let some ref := derivedEqs? then
       let mut out : Array (Expr × Expr × Expr) := #[]
       let arith : Array Expr ← st.known.filterM fun e => do
-        unless e.isApp do return false
+        -- Free variables included: the valuable `sizeOf a = a`-style exchanges pair an
+        -- application with a bare variable.
+        unless e.isApp || e.isFVar do return false
         let ty ← try inferType e catch _ => pure (mkConst ``Unit)
         pure (ty.isConstOf ``Nat || ty.isConstOf ``Int)
       -- Hard gate: the pairwise scan + reconstruction is quadratic; only small term sets.
-      let arith := if arith.size > 8 then #[] else arith
+      let arith := if arith.size > 16 then #[] else arith
       for i in [0:arith.size] do
         if out.size ≥ 8 then break
         for j in [i+1:arith.size] do
@@ -1163,10 +1165,13 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
           if pinfo.fromClass then
             let w ← try whnf sub catch _ => pure sub
             if w != sub then
+              -- A free-variable result is final too (`sizeOf (a : Nat)` whnfs to `a` —
+              -- the exact fact the egg↔cutsat exchange needs).
               let ctorHeaded := match w.getAppFn with
                 | .const n _ => match env.find? n with
                   | some (.ctorInfo _) => true
                   | _ => false
+                | .fvar _ => !w.isApp
                 | _ => w.isRawNatLit
               if ctorHeaded then
                 unfoldFacts := unfoldFacts.push (sub, w)
