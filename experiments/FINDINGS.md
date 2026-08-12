@@ -1493,3 +1493,11 @@ enables case-splitting its hypotheses (grind's behavior) via `Params.casesExtra`
 the existing intro-rules seeding.
 
 Corpus v41: 96 strict / **114 modulo texts** (grind_split joins the pure-guard class).
+
+grind_diseq CLOSED — two connected M16 pieces. (1) `dischargePrem` gains egg-backed
+**disequality discharge** (grind's diseq propagation): a premise `u ≠ v` follows from a local
+`hne : x ≠ y` plus egg-proved `u = x`, `v = y` (either orientation), assembled as
+`fun h => hne ((ux.symm.trans h).trans vy)`. (2) `ematchForward` gains a **direct-discharge
+instantiation**: an implication source whose premises are all provable outright (decide, egg
+equality, derived diseq) instantiates with no existing fact bound to the first premise —
+before, `(d ≠ b → p)` could never fire because no hypothesis *was* `d ≠ b`.

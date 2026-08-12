@@ -113,6 +113,40 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr))
       let b ← instantiateMVars b
       unless a.hasExprMVar || b.hasExprMVar do
         if let some pf ← prover a b then return some pf
+  -- Egg-backed **disequality** discharge (grind's diseq propagation): a premise `u ≠ v`
+  -- follows from a local disequality `hne : x ≠ y` when egg proves `u = x` and `v = y`
+  -- (either orientation): `fun (h : u = v) => hne ((ux.symm.trans h).trans vy)`.
+  do
+    let neBody? : Option (Expr × Expr) :=
+      match ty.getAppFnArgs with
+      | (``Ne, #[_, u, v]) => some (u, v)
+      | (``Not, #[p]) => p.eq?.map fun (_, u, v) => (u, v)
+      | _ => none
+    if let some (u, v) := neBody? then
+      if let some prover := eqProver? then
+        let u ← instantiateMVars u
+        let v ← instantiateMVars v
+        unless u.hasExprMVar || v.hasExprMVar do
+          for ldecl in ← getLCtx do
+            if ldecl.isImplementationDetail then continue
+            let hty ← instantiateMVars ldecl.type
+            let xy? : Option (Expr × Expr) :=
+              match hty.getAppFnArgs with
+              | (``Ne, #[_, x, y]) => some (x, y)
+              | (``Not, #[p]) => p.eq?.map fun (_, x, y) => (x, y)
+              | _ => none
+            if let some (x, y) := xy? then
+              for (x', y', flipped) in [(x, y, false), (y, x, true)] do
+                let pf? ← do
+                  let some pfux ← prover u x' | pure none
+                  let some pfvy ← prover v y' | pure none
+                  withLocalDeclD `h (← mkEq u v) fun h => do
+                    let exy ← mkEqTrans (← mkEqSymm pfux) (← mkEqTrans h pfvy)
+                    let exy ← if flipped then mkEqSymm exy else pure exy
+                    let falsePf := mkApp ldecl.toExpr exy
+                    pure (some (← mkLambdaFVars #[h] falsePf))
+                if let some pf := pf? then
+                  return some (← mkExpectedTypeHint pf ty)
   if let some pf ← proveMatchCond? (← instantiateMVars ty) then return some pf
   if !(← instantiateMVars ty).hasExprMVar then
     try
@@ -278,6 +312,19 @@ def ematchForward (src : MatchSource) (known : Array Expr) (derived : Array (Exp
     return out
   let sources := (← propHyps) ++ derived
   let mut out : Array MatchInst := #[]
+  -- Direct discharge: every premise may be provable *outright* — decide, egg equality, or a
+  -- graph-derived disequality (`(d ≠ b → p)` where `d ≠ b` follows from `a ≠ c` under
+  -- `a ~ b, c ~ d`) — with no existing fact to bind the first premise to.
+  do
+    let src ← src.fresh
+    let (mvars, _, body) ← forallMetaTelescope src.ty
+    if ← dischargeAll mvars derived eqProver? then
+      let concl ← instantiateMVars body
+      unless concl.hasExprMVar do
+        let pf ← instantiateMVars (mkAppN src.pf mvars)
+        out := out.push {
+          lhs := concl, rhs := mkConst ``True, eqProof := ← mkEqTrue pf
+          fact? := some (concl, pf) }
   for (srcTy, srcPf) in sources do
     let src ← src.fresh
     let (mvars, _, body) ← forallMetaTelescope src.ty
