@@ -1022,6 +1022,136 @@ partial def satLoop (goal : MVarId) (target : Expr)
                   propInsts := propInsts.push
                     { lhs := eqProp, rhs := mkConst ``True, eqProof := ← mkEqTrue pfX,
                       fact? := some (eqProp, pfX) }
+          else
+            -- **Eq-prop refuted by a known disequality** (grind's diseq propagation into the
+            -- prop layer): sides equal (in-graph) to the two ends of a `≠` fact make the
+            -- prop `False` — `f (as = bs)` with `as ~ []`, `bs ~ b :: bs'` merges with
+            -- `f False`.
+            let mut done := false
+            for (x, y, hproof, _, _) in neqs do
+              if done then break
+              for (x', y', flip) in #[(x, y, false), (y, x, true)] do
+                if done then continue
+                let pf? ← do
+                  let some pxa ← eqProver x' a | pure none
+                  let some pyb ← eqProver y' b | pure none
+                  try
+                    withLocalDeclD `h prop fun h => do
+                      -- x = y := (x = a).trans (h : a = b) |>.trans (b = y)
+                      let exy ← mkEqTrans (← mkEqTrans pxa h) (← mkEqSymm pyb)
+                      let exy ← if flip then mkEqSymm exy else pure exy
+                      pure (some (← mkLambdaFVars #[h] (mkApp hproof exy)))
+                  catch _ => pure none
+                if let some pf := pf? then
+                  done := true
+                  let pfEqF ← try pure (some (← mkAppM ``eq_false #[pf])) catch _ => pure none
+                  if let some pfEqF := pfEqF then
+                    if !st.seen.contains prop then
+                      propInsts := propInsts.push
+                        { lhs := prop, rhs := mkConst ``False, eqProof := pfEqF }
+  -- `==` mirror of refuted equality props: a known `a == b` whose `a = b` is `False`
+  -- in-graph collapses to the *term* `false` (`beq_eq_false_iff_ne` under `LawfulBEq`), so
+  -- congruence sees `f (a == b) ~ f false`.
+  for sub in (if deep then st.known ++ eclassTerms else #[]) do
+    if sub.isAppOfArity ``BEq.beq 4 then
+      let a := sub.getAppArgs[2]!
+      let b := sub.getAppArgs[3]!
+      let prop? ← try pure (some (← mkEq a b)) catch _ => pure none
+      if let some prop := prop? then
+        if let some pfF ← eqProver prop (mkConst ``False) then
+          let inst? ← try
+            let hne ← mkAppM ``of_eq_false #[pfF]
+            let iff ← mkAppOptM ``beq_eq_false_iff_ne #[none, none, none, some a, some b]
+            let pfBeq ← mkAppM ``Iff.mpr #[iff, hne]
+            let some (_, l, r) := (← inferType pfBeq).eq? | pure none
+            pure (some ({ lhs := l, rhs := r, eqProof := pfBeq } : MatchInst))
+          catch _ => pure none
+          if let some inst := inst? then propInsts := propInsts.push inst
+        -- Reverse, true direction: a term-level `a == b ~ true` merge (e.g. via constructor
+        -- injectivity) yields the propositional equality (`eq_of_beq` under `LawfulBEq`).
+        else if let some pfT ← eqProver sub (mkConst ``Bool.true) then
+          let inst? ← try
+            let hp ← mkAppM ``eq_of_beq #[pfT]
+            let eqTy ← inferType hp
+            pure (some ({ lhs := eqTy, rhs := mkConst ``True, eqProof := ← mkEqTrue hp,
+                          fact? := some (eqTy, hp) } : MatchInst))
+          catch _ => pure none
+          if let some inst := inst? then propInsts := propInsts.push inst
+    -- **Not-inversion** (term level): `!x ~ false` settles `x = true` and `!x ~ true`
+    -- settles `x = false` (`Bool.not_eq_false'/not_eq_true'` casts) — pair injectivity
+    -- delivers the literal merge on the `!x` side, congruence needs it on `x`.
+    if sub.isAppOfArity ``Bool.not 1 then
+      let x := sub.appArg!
+      let mkInv (lit : Expr) (lem : Name) : MetaM (Option MatchInst) := do
+        let some pf ← eqProver sub lit | return none
+        try
+          let cast ← mkAppM lem #[x]
+          let hp ← mkAppM ``Eq.mp #[cast, pf]
+          let some (_, l, r) := (← inferType hp).eq? | return none
+          return some { lhs := l, rhs := r, eqProof := hp }
+        catch _ => return none
+      if let some inst ← mkInv (mkConst ``Bool.false) ``Bool.not_eq_false' then
+        propInsts := propInsts.push inst
+      if let some inst ← mkInv (mkConst ``Bool.true) ``Bool.not_eq_true' then
+        propInsts := propInsts.push inst
+    -- `^^` mirror: `a ^^ b ~ false` settles `a = b` (`bne_eq_false_iff_eq`-style for xor:
+    -- `Bool.xor` is `bne` on `Bool`).
+    if sub.isAppOfArity ``Bool.xor 2 || sub.isAppOfArity ``bne 4 then
+      let n := sub.getAppNumArgs
+      let a := sub.getAppArgs[n-2]!
+      let b := sub.getAppArgs[n-1]!
+      if let some pf ← eqProver sub (mkConst ``Bool.false) then
+        let inst? ← try
+          let hp ←
+            if sub.isAppOfArity ``Bool.xor 2 then
+              -- x ^^ y = false ↔ x = y: cases-free via `Bool.xor_eq_false_iff`? build by
+              -- decide-free route: (bne_eq_false_iff_eq).mp needs BEq — Bool has LawfulBEq;
+              -- xor on Bool is bne up to defeq, so cast through it.
+              mkAppM ``Iff.mp #[← mkAppOptM ``bne_eq_false_iff_eq
+                #[none, none, none, some a, some b], pf]
+            else
+              mkAppM ``Iff.mp #[← mkAppOptM ``bne_eq_false_iff_eq
+                #[none, none, none, some a, some b], pf]
+          let some (_, l, r) := (← inferType hp).eq? | pure none
+          pure (some ({ lhs := l, rhs := r, eqProof := hp,
+                        fact? := some (← inferType hp, hp) } : MatchInst))
+        catch _ => pure none
+        if let some inst := inst? then propInsts := propInsts.push inst
+    -- Same for `decide p` terms (grind's normalizer canonicalizes `==` to `decide (a = b)`):
+    -- a decide whose prop is settled in-graph collapses to the literal.
+    if sub.isAppOfArity ``decide 2 then
+      let p := sub.getAppArgs[0]!
+      let instD := sub.getAppArgs[1]!
+      let mk (lit : Name) (lem : Name) (ofLem : Name) (pfSide : Expr) : MetaM (Option MatchInst) := do
+        try
+          let hp ← mkAppM ofLem #[pfSide]
+          let pfD ← mkAppOptM lem #[some p, some instD, some hp]
+          let some (_, l, r) := (← inferType pfD).eq? | pure none
+          let _ := lit
+          pure (some ({ lhs := l, rhs := r, eqProof := pfD } : MatchInst))
+        catch _ => pure none
+      if let some pfF ← eqProver p (mkConst ``False) then
+        if let some inst ← mk `false ``decide_eq_false ``of_eq_false pfF then
+          propInsts := propInsts.push inst
+      else if let some pfT ← eqProver p (mkConst ``True) then
+        if let some inst ← mk `true ``decide_eq_true ``of_eq_true pfT then
+          propInsts := propInsts.push inst
+      -- Reverse direction: a *term-level* merge `decide p ~ true/false` (e.g. via pair
+      -- injectivity) settles the prop.
+      else if let some pfT ← eqProver sub (mkConst ``Bool.true) then
+        let inst? ← try
+          let hp ← mkAppM ``of_decide_eq_true #[pfT]
+          pure (some ({ lhs := p, rhs := mkConst ``True, eqProof := ← mkEqTrue hp,
+                        fact? := some (p, hp) } : MatchInst))
+        catch _ => pure none
+        if let some inst := inst? then propInsts := propInsts.push inst
+      else if let some pfF ← eqProver sub (mkConst ``Bool.false) then
+        let inst? ← try
+          let hnp ← mkAppM ``of_decide_eq_false #[pfF]
+          pure (some ({ lhs := p, rhs := mkConst ``False,
+                        eqProof := ← mkAppM ``eq_false #[hnp] } : MatchInst))
+        catch _ => pure none
+        if let some inst := inst? then propInsts := propInsts.push inst
   for sub in andCands do
     if sub.isAppOfArity ``And 2 && !st.seen.contains sub then
       if let some pfEq ← eqProver sub (mkConst ``True) then
@@ -1106,6 +1236,55 @@ partial def satLoop (goal : MVarId) (target : Expr)
                 pure (some ({ lhs := a, rhs := b, eqProof := pf } : MatchInst))
             catch _ => pure none
             if let some inst := inst? then injInsts := injInsts.push inst
+  -- **Constructor injectivity** (grind's core upward propagator): same-ctor terms merged
+  -- in-graph yield componentwise merges (`(a==b, c) ~ (true, true)` ⇒ `a==b ~ true`,
+  -- `c ~ true`), proved by casting the merge along the ctor's `injEq` equation and
+  -- splitting the conjunction.
+  if deep then
+    let mut groups : Std.HashMap Name (Array Expr) := {}
+    for sub in st.known ++ eclassTerms do
+      if let .const h _ := sub.getAppFn then
+        if let some (.ctorInfo ci) := env.find? h then
+          if sub.getAppNumArgs == ci.numParams + ci.numFields && ci.numFields > 0 then
+            groups := groups.insert h ((groups.getD h #[]).push sub)
+    for (h, terms) in groups.toList do
+      let terms := terms[0:8].toArray
+      for i in [0:terms.size] do
+        for j in [i+1:terms.size] do
+          let a := terms[i]!
+          let b := terms[j]!
+          if a == b then continue
+          let injEqName := h ++ `injEq
+          unless env.contains injEqName do continue
+          if let some pf ← eqProver a b then
+            let comps? ← try
+              let ie ← mkConstWithFreshMVarLevels injEqName
+              let (mvs, _, ieBody) ← forallMetaTelescope (← inferType ie)
+              let go : MetaM (Option (Array (Expr × Expr))) := do
+                pure none
+              match ieBody.eq? with
+              | none => pure none
+              | some (_, outerL, _) =>
+              if !(← isDefEq outerL (← mkEq a b)) then pure none else do
+              let _ := go
+              let mut conjPf ← mkAppM ``Eq.mp #[← instantiateMVars (mkAppN ie mvs), pf]
+              let mut conjTy ← instantiateMVars (← inferType conjPf)
+              let mut comps : Array (Expr × Expr) := #[]
+              for _ in [0:16] do
+                if conjTy.isAppOfArity ``And 2 then
+                  comps := comps.push (conjTy.appFn!.appArg!, ← mkAppM ``And.left #[conjPf])
+                  conjPf ← mkAppM ``And.right #[conjPf]
+                  conjTy := conjTy.appArg!
+                else
+                  comps := comps.push (conjTy, conjPf)
+                  break
+              pure (some comps)
+            catch _ => pure none
+            if let some comps := comps? then
+              for (cty, cpf) in comps do
+                if let some (_, cl, cr) := cty.eq? then
+                  if cl != cr && !st.seen.contains cty then
+                    injInsts := injInsts.push { lhs := cl, rhs := cr, eqProof := cpf }
   unless injInsts.isEmpty do
     trace[Egrind] "injectivity: {injInsts.size} derived equalit(ies)"
   -- One Lean E-match round: fresh ground instances, each with a real proof.
@@ -1170,7 +1349,32 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
       unless ldecl.isImplementationDetail do
         space := space.push (← instantiateMVars ldecl.type)
     let extra ← ctorDistinctNeqs space
-    pure { facts with neqs := facts.neqs ++ extra }
+    -- **Bool not-fixpoint** disequalities: for every `!b` in the space, `!b ≠ b` (via
+    -- `Bool.eq_not_self : b = !b ↔ False`) — merging `!a ~ a` (e.g. `!a = c`, `c = a`)
+    -- refutes outright, grind's Bool propagator behavior.
+    let mut notNeqs : Array (Expr × Expr × Expr) := #[]
+    for sub in collectSubterms space do
+      if sub.isAppOfArity ``Bool.not 1 then
+        let b := sub.appArg!
+        let pf? ← try
+          let pf ← withLocalDeclD `h (← mkEq sub b) fun h => do
+            let iff ← mkAppM ``Bool.eq_not_self #[b]
+            mkLambdaFVars #[h] (← mkAppM ``Iff.mp #[iff, ← mkEqSymm h])
+          pure (some pf)
+        catch _ => pure none
+        if let some pf := pf? then notNeqs := notNeqs.push (sub, b, pf)
+    -- The Bool literal clash is *always* armed: rules can merge `true ~ false` in-graph even
+    -- when `false` never appears in the goal or hypotheses (`!true → false` mid-chain).
+    do
+      let bt := mkConst ``Bool.true
+      let bf := mkConst ``Bool.false
+      let pfTF? ← try
+        let pf ← withLocalDeclD `h (← mkEq bt bf) fun h => do
+          mkLambdaFVars #[h] (← mkNoConfusion (mkConst ``False) h)
+        pure (some pf)
+      catch _ => pure none
+      if let some pf := pfTF? then notNeqs := notNeqs.push (bt, bf, pf)
+    pure { facts with neqs := facts.neqs ++ extra ++ notNeqs }
   let eg ← EGraph.new
   -- Reify the goal, hypotheses, and disequalities on one shared atom table. A non-equational
   -- goal is also reified as a bare proposition, for forward-to-`True` closure.

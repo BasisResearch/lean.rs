@@ -61,6 +61,10 @@ def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
     return (← reifyEqType name.toString info.type {}).1
   catch _ => return none   -- e.g. a variable-headed application: not egg-expressible
 
+/-- `!=` unfolds to `!(a == b)` definitionally; no core lemma states it, so egrind carries
+its own (an egg rule that lets `bne` collapse through the `==`/`not` machinery). -/
+theorem bne_unfold {α : Type u} [BEq α] (a b : α) : (a != b) = !(a == b) := rfl
+
 /-- A small built-in set of unconditional `Nat` identities, so the common arithmetic goals close
 even before any `@[grind]` lemma is consulted. These are ordinary theorems, reified exactly like
 any DB-sourced one — no hardcoded egg rules. -/
@@ -90,6 +94,7 @@ def builtinLemmas : List Name :=
    -- downward `∧`-propagation then takes apart; `(!b) = true/false` flips the literal.
    ``Bool.and_eq_true, ``Bool.or_eq_true, ``Bool.not_eq_true', ``Bool.not_eq_false',
    ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff,
+   ``Egrind.bne_unfold, ``beq_self_eq_true,
    -- `BEq`/`LawfulBEq` bridging (M11): boolean equality tests collapse to propositional
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]

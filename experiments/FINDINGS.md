@@ -1547,3 +1547,25 @@ Mathlib v7: **306/1,039** (v6: 292, +14; phase-2 start: 92). The relevel/well-ty
 dependent-app bridging, sizeOf seeding, diseq propagation, Bool exhaustion, DB-cache fix,
 offset patterns, and premiseless-∀ sources all hold at scale — 14 net new files with zero
 corpus losses across v37–v46.
+
+grind_bool_prop 11 → 2 — the Bool/BEq propagator family (all grind-parity pieces, each proved
+per-instance and asserted as ground merges):
+- **Bool not-fixpoint neqs**: `!b ≠ b` armed for every `!b` in the space (`Bool.eq_not_self`).
+- **Always-armed Bool literal clash**: `true ≠ false` seeded unconditionally — rules can merge
+  `true ~ false` mid-chain when `false` never appears in the goal (`!true → false`).
+- **Eq-prop → False via disequalities**: an Eq-node whose sides egg equates with a `≠` fact's
+  ends becomes `False` (`f (as = bs) ~ f False` under `as ~ []`, `bs ~ b::bs'`).
+- **beq/decide mirrors + reverses**: `a == b`/`decide p` collapse to literals when the prop is
+  settled in-graph (`beq_eq_false_iff_ne`, `decide_eq_false/true`) and conversely term-level
+  literal merges settle the prop (`eq_of_beq`, `of_decide_eq_true/false`) — the reverse
+  direction is what pair-injectivity chains need.
+- **Not-inversion**: `!x ~ false/true` settles `x` (`Bool.not_eq_false'/true'`).
+- **bne**: `Egrind.bne_unfold : (a != b) = !(a == b)` (rfl, no core name) + `beq_self_eq_true`
+  as egg rules; xor/bne `~ false` settles `a = b` (`bne_eq_false_iff_eq`).
+- **Constructor injectivity** (grind's core upward propagator, previously MISSING): same-ctor
+  terms merged in-graph yield componentwise merges via the ctor's `injEq` conjunction.
+- Scan space bug: these passes iterated `st.known` only — terms that exist only in-graph
+  (eclass reprs) were invisible; now `st.known ++ eclassTerms`. Seen-guard bug: pre-guarding
+  the passes on `st.seen.contains sub` blocked second-stage propagation after the first
+  instance named the same lhs.
+Remaining in the file: the `▸`-cast HEq goal and the beq-comm-under-ite goal.
