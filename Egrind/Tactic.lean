@@ -582,10 +582,34 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       return
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
   let graphConds ← IO.mkRef (#[] : Array Expr)
+  let derivedEqs ← IO.mkRef (#[] : Array (Expr × Expr × Expr))
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
-      (maxInstances := p.maxInstances) (graphConds? := some graphConds) then
+      (maxInstances := p.maxInstances) (graphConds? := some graphConds)
+      (derivedEqs? := some derivedEqs) then
     trace[Egrind] "closed via the egg saturation core"; return
+  -- M16 forward exchange: egg-derived ground equalities become hypotheses for the solvers.
+  do
+    let fresh ← goal.withContext do
+      let mut tys : Array Expr := #[]
+      for ldecl in ← getLCtx do
+        unless ldecl.isImplementationDetail do
+          tys := tys.push (← instantiateMVars ldecl.type)
+      let mut fresh : Array (Expr × Expr) := #[]
+      for (a, b, pf) in ← derivedEqs.get do
+        let ty ← mkEq a b
+        unless tys.contains ty || (fresh.map (·.2)).contains ty do
+          fresh := fresh.push (pf, ty)
+      pure fresh
+    if fresh.size > 0 then
+      trace[Egrind] "asserting {fresh.size} egg-derived equality(ies)"
+      let mut goal := goal
+      for (pf, ty) in fresh do
+        goal ← goal.assert `hegg ty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 3. M5: grind-parity case split — collect candidates (`∨` hyps, `[grind cases]` inductives,
   -- `ite`/`dite` conditions, `match` applications, `splitImp` antecedents), select the best by
   -- grind's heuristic, and recurse under the split budget. grind's counter rule: the first

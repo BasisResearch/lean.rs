@@ -664,12 +664,46 @@ partial def satLoop (goal : MVarId) (target : Expr)
     (goalProp? : Option (Expr × Sexp)) (sTrue sFalse : Sexp)
     (neqs : Array (Expr × Expr × Expr × Sexp × Sexp))
     (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat)
-    (graphConds? : Option (IO.Ref (Array Expr)) := none) : MetaM Bool := do
+    (graphConds? : Option (IO.Ref (Array Expr)) := none)
+    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none) : MetaM Bool := do
   -- On a non-closing exit, expose the graph-derived ite conditions using the *current* atom
   -- table — the caller's pre-loop table cannot parse atoms interned mid-loop.
   let exitOpen (st : Loop) : MetaM Bool := do
     if let some ref := graphConds? then
       ref.set (← graphIteConds st.eg st.rstate)
+    -- M16: **egg→solver forward exchange** — ground equalities egg derived between known
+    -- arithmetic terms are reconstructed and exposed; `egrindCore` asserts them as hypotheses
+    -- so the integer solvers (which cannot see egg's classes) get e.g.
+    -- `sizeOf ⟨a,b⟩ = 1 + sizeOf a + sizeOf b`.
+    if let some ref := derivedEqs? then
+      let mut out : Array (Expr × Expr × Expr) := #[]
+      let arith : Array Expr ← st.known.filterM fun e => do
+        unless e.isApp do return false
+        let ty ← try inferType e catch _ => pure (mkConst ``Unit)
+        pure (ty.isConstOf ``Nat || ty.isConstOf ``Int)
+      -- Hard gate: the pairwise scan + reconstruction is quadratic; only small term sets.
+      let arith := if arith.size > 8 then #[] else arith
+      for i in [0:arith.size] do
+        if out.size ≥ 8 then break
+        for j in [i+1:arith.size] do
+          if out.size ≥ 8 then break
+          let a := arith[i]!
+          let b := arith[j]!
+          -- Differing heads only: same-head pairs are congruence noise the solvers don't
+          -- need; the valuable exchanges are cross-shape (`sizeOf ⟨a,b⟩ = 1 + …`).
+          if a.getAppFn == b.getAppFn then continue
+          let pf? ← try
+            let ((sa, sb), _) ← ReifyM.run (do pure (← Egrind.reify a, ← Egrind.reify b)) st.rstate
+            if ← st.eg.are_equal sa sb then
+              let expl ← st.eg.explain sa sb
+              let (cur, proof) ← reconstruct a expl st.hypProofs
+              if ← isDefEq cur b then
+                pure (some (← mkExpectedTypeHint proof (← mkEq a b)))
+              else pure none
+            else pure (none : Option Expr)
+          catch _ => pure none
+          if let some pf := pf? then out := out.push (a, b, pf)
+      ref.set out
     return false
   st.eg.saturate_with caps.iters caps.nodes caps.seconds
   if let some (lhs, rhs, sl, sr) := goalEq? then
@@ -932,14 +966,15 @@ partial def satLoop (goal : MVarId) (target : Expr)
   if !newAny && deep then return (← exitOpen st)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
-    graphConds?
+    graphConds? derivedEqs?
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
 `true` on success. -/
 def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
     (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
-    (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none) :
+    (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none)
+    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none) :
     MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
@@ -1086,7 +1121,17 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     if funCCSet.contains h then
       if let some eqns ← getEqnsFor? h then
         for e in eqns do funCCEqns := e :: funCCEqns
-  let lemmas := (conditionalLemmas ++ extras ++ dbConds ++ funCCEqns ++ (← gatherMatchEqns known))
+  -- M16: `sizeOf` reasoning — constructor `sizeOf_spec` equations join the rules whenever
+  -- `sizeOf` and a constructor both appear among the known heads.
+  let mut sizeofEqns : List Name := []
+  if knownHeads.contains ``SizeOf.sizeOf then
+    let env ← getEnv
+    for h in knownHeads.toList do
+      if let some (.ctorInfo _) := env.find? h then   -- constructor heads only
+        let specName := h ++ `sizeOf_spec
+        if env.contains specName then sizeofEqns := specName :: sizeofEqns
+  let lemmas := (conditionalLemmas ++ extras ++ dbConds ++ funCCEqns
+      ++ (← gatherMatchEqns known))
     |>.filter (fun n => !erased.contains n)
   -- M9: **projection-of-constructor** rules for the structures the goal/hypotheses use, at
   -- their *observed* universe instantiations — `S.f (S.mk …) ⇝ …`, proved by a closed `rfl`
@@ -1164,5 +1209,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     hypRules }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
+    derivedEqs?
 
 end Egrind
