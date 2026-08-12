@@ -1861,3 +1861,11 @@ catch). Fresh-eyes item; the corpus effect of the chase's mechanisms is +grind_a
 Corpus v70: **114/341 held, timeouts 15** — the extraction internals-penalty is safe (and
 trims another timeout). Standing records: corpus 114/341 strict (~133 modulo texts), mathlib
 308/1,039, timeout tails 15 corpus / 210 mathlib, median time ratio 1.08×.
+
+grind_list_sublist diagnostic NARROWED (fresh pass): the prop-conclusion e-class path WORKS —
+`PLentry` fires for the dbConds-sourced IsPrefix lemmas (transitivity shapes) — but the
+STORED-theorem source block registers nothing (`propsrc` trace silent): either
+`gatherAllRelevant`'s activation set lacks `prefix_append` for this goal (check its stored
+pattern's head constants against knownHeads) or the block's proof-instantiation `try` throws
+for every stored thm (validate by hoisting the try). ONE of those two — a small fix once
+identified. This is the entry point for the next session on this file.
