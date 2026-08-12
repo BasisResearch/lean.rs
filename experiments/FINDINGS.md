@@ -1599,3 +1599,6 @@ Lean-side deep pass scanned a 10k-node graph — grind_lazy_ite burned 19.5s/goa
 reshuffles (`add_assoc` — lh-headed or bare-variable arguments) stay egg rules; growing ones
 route to the stored/conditional matchers, grind's once-per-call-site behavior.
 grind_lazy_ite: 42s → 9s, 4 → 3 errors. Suite green.
+
+Corpus v50: **100/341 strict** (+grind_ac_4 — the `++ []` AC case resolved by the
+recursive-unfold routing; no losses). Session arc: 48 → 100 strict, mathlib 92 → 306.
