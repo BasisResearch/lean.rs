@@ -1418,3 +1418,11 @@ Also: the ground-eval `whnf` and the relevel `check` each get a private heartbea
 it was killing whole goals), and relevel results + failed ground decisions are cached across
 rounds in `Loop`. grind_list_count: `countP_flatten` closes; failing-line set otherwise
 unchanged; suite green.
+
+Corpus v36→v37 (the relevel arc): v36 dropped to **78/341** — the relevel-check rejected every
+candidate containing a proof atom, since those parse back as applications of the
+`«egrind.proof»` *marker*, which is not a real constant and can never typecheck. Exempting
+marker-containing terms (pass through unchecked, the pre-relevel behavior) plus a check-only
+fast path for well-typed originals recovered all 16 regressed files: v37 = **94/341 strict**,
+exactly the v35 pass set, timeouts 15 → 12. The map_nil replay fix is goal-level progress
+inside still-failing files (countP_flatten closes within grind_list_count).
