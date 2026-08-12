@@ -1611,3 +1611,9 @@ repr is `True`, so repr-level ground decision never sees the closed form. Three 
 Decidable instances (`Nat.hasNotBit` unfolds to a decidable `≠`; a definitional-equality
 hint carries the proof back). Ground-eval literal detection also widened (whnf results like
 `OfNat.ofNat 0` and `Nat.zero`, not just raw literals).
+
+Corpus v51: **106/341 strict** (+6: grind_casting_issue, grind_cutsat_pow,
+grind_diseq_cancel_var_bug, grind_ite_congr, grind_rat, grind_universe_polymorphism — the
+True-shadowed closed-prop decide family lands broadly; cutsat_pow closes via the ord-node
+decide where the forward exchange could not). No losses; timeouts 17 → 13 (the lazy_ite
+routing + decide short-circuits pay off). Session arc: 48 → 106 strict.
