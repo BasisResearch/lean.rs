@@ -1277,3 +1277,9 @@ equalities (the `3327 % 65536`-is-graph-internal case — no rule computes arith
 Open thread on `grind_11498`: the goal literal (`OfNat` form) and raw-literal classes should
 bridge through the same mechanism; verify the `@[grind]`-def unfolding (`RMASK`) reaches the
 rule set, and whether the deep round runs before the fixpoint on that goal.
+
+Corpus v29: **76/341 strict** (grind_11498 flips; ≈109 effective). The **ground-preferring
+extraction** finding: egg's `AstSize` tie-breaks hid closed class members behind fvar-atom
+forms (`a &&& b` over `3 &&& 6`), starving ground evaluation — atoms now cost more than
+literals in the extractor, so representatives surface the evaluable member. Session arc:
+48 → 76 strict over 29 monotone sweeps, mathlib 92 → 121.
