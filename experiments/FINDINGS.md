@@ -1663,3 +1663,5 @@ regression); decide failures cached across rounds for the ord-node/closed-prop p
 scans run once per site per tactic call, not per recursion. Fin/VecNotation recovers
 (23.1s → 2.3s, PASS); the residual v8-lost files are single-goal heartbeat deaths (6s+ on one
 goal) — the M15 incremental-deep-round redesign remains open.
+
+Corpus v55: **108/341 strict** preserved under the M15 containments (timeouts 14 → 13).
