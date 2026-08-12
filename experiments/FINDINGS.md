@@ -1332,3 +1332,18 @@ divergence is confined to the vendored search's per-run environment: next step i
 vendored `Search.lean` branch points (case-split/model-assignment decisions) across the two
 runs, or diffing the shim `Context`/`Goal` seeds of the two `.run` invocations field by field.
 All diagnostics are committed under `trace.Egrind.debug`.
+
+### The cast-sub thread, resolved (corpus v31 = 77)
+
+The divergence was **defeq-but-structurally-distinct instance spellings**: the M6 normalizer
+and the raw elaborator produce different (definitionally equal) instance subterms inside casts
+(`↑x`), so `ShareCommon` — which is structural — kept both, the same `↑x` became *two* cutsat
+variables (`vars=4` vs the probe's `vars=2`, exposed by the new `Egrind.debug` pre-check
+diagnostic), and the search saw no conflict. This is the third incarnation of the M3-F
+pointer-identity hazard (after cross-hypothesis sharing and the `canon` gaps). Fix:
+**driver-boundary fact normalization** — every fed ord/eq fact re-normalizes through grind's
+simp pipeline (proof carried by `Eq.mp`), collapsing all spellings to the simp-canonical form
+before `ShareCommon` and `varMap` see them. `grind_9467` flips; corpus **77/341 strict**
+across 31 monotone sweeps, zero regressions ever. The debugging chain for the record:
+probe-vs-pipeline divergence → five environmental hypotheses eliminated empirically →
+per-step feed traces identical → pre-check state dump revealed the variable split.
