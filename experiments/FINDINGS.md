@@ -1267,3 +1267,13 @@ and separately, tracking eq-goals as `= True` props — each *lost* 6 goal closu
 file with no time gain (the file's failing goals are arithmetic-carried and keep `by_contra`
 regardless; the eq-prop tracking perturbed rule application). Both reverted; the multiplier
 fix needs actual attempt-memoization across the `by_contra` boundary, not path-skipping.
+
+### M13 tier 2 (in progress) + ground evaluation
+
+The `testBit` pointwise family is already `@[grind =]`-tagged upstream, so it flows through
+the existing gathering by construction; `grind_bv_anchors` passes. Ground-term **evaluation**
+landed: closed `Nat`-typed class representatives whnf to raw literals with rfl-backed
+equalities (the `3327 % 65536`-is-graph-internal case — no rule computes arithmetic).
+Open thread on `grind_11498`: the goal literal (`OfNat` form) and raw-literal classes should
+bridge through the same mechanism; verify the `@[grind]`-def unfolding (`RMASK`) reaches the
+rule set, and whether the deep round runs before the fixpoint on that goal.
