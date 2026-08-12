@@ -1735,3 +1735,7 @@ assert-recursions keep the shared one.
 PROCESS NOTE: mathlib v11 is CONTAMINATED — the nat_dvd fix batch was built and committed
 while ~170 v11 files were still queued, so its tail ran against different dylibs. v11's
 number will not be recorded; v12 re-measures cleanly after the corpus sweep.
+
+Corpus v60: **109/341 strict** (+grind_min via the Nat div/mod seeding batch; no losses).
+Session arc: 48 → 109. Mathlib v12 (clean re-measure of the instance-wildcard + nat_dvd
+batches) launching.
