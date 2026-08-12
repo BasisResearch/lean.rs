@@ -1639,3 +1639,5 @@ Vendored cutsat **trace restoration**: the vendoring had stubbed all 71 grind tr
 rename applied inside trace interpolations. `#guard_msgs` files expecting grind's lia traces
 now match wherever the search finds the same model (grind_cutsat_div_1 7 → 5; the residue is
 assignment-order divergence — a different-but-valid model, inherently modulo-text).
+
+Corpus v53: **108/341 strict** (+grind_cutsat_le_1 via trace restoration; no losses).
