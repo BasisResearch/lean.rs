@@ -1460,3 +1460,6 @@ exchange only cost — its per-branch quadratic scan re-tipped grind_countP into
 exhaustion (v39: +11259/−countP). Seeding alone closes grind_11259 AND countP recovers
 (both 0 errors solo). The gate + normalized loop-safe assert machinery stays in place,
 disabled, for any future class that needs egg→solver equality transport beyond sizeOf.
+
+Corpus v40: **96/341 strict** (+grind_11259, no losses; timeouts back to 12). Session ledger:
+48 → 96 strict.
