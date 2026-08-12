@@ -635,14 +635,44 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM
     registerDiseqProof d.a d.b d.h
     Egrind.Grind.Arith.Cutsat.processNewDiseq d.a d.b
     trace[Egrind.debug] "cutsat fed diseq {d.a} ≠ {d.b}"
+  let st ← Egrind.Grind.Arith.Cutsat.get'
+  trace[Egrind.debug] "cutsat pre-check: vars={st.vars.size} le={st.lowers.size}+{st.uppers.size} diseqs-int={st.diseqs.size}"
   discard <| Egrind.Grind.Arith.Cutsat.check
   return (← get).falseProof?
+
+/-- Re-normalize a fed fact with grind's simp pipeline so every fact's subterm *spelling* is
+canonical: the M6 normalizer and the raw elaborator produce structurally different (defeq)
+instance subterms inside casts (`↑x`), which defeats the `ShareCommon` pass — the same `↑x`
+became **two** cutsat variables and the search missed the conflict (the measured `vars=4`
+vs `vars=2` divergence). -/
+def cutsatNormFact (e : Expr) (h : Expr) : MetaM (Expr × Expr) := do
+  try
+    let ctx ← Lean.Meta.Grind.getSimpContext {}
+    let procs ← Lean.Meta.Grind.getSimprocs
+    let (r, _) ← Meta.simp e ctx procs
+    match r.proof? with
+    | some rp =>
+      if r.expr == e then pure (e, h)
+      else pure (r.expr, ← mkAppM ``Eq.mp #[rp, h])
+    | none => pure (e, h)
+  catch _ => pure (e, h)
 
 /-- Try to close `goal` with grind's vendored cutsat solver on the shim (same shapes as the other
 arith drivers: an ordering/equality goal is proved by refuting its negation; else refute directly). -/
 def trySolveCutsat (goal : MVarId) : MetaM Bool := goal.withContext do withDefault do
-  let ords ← collectOrdFacts
-  let (eqs, diseqs) ← collectACHyps
+  let ords0 ← collectOrdFacts
+  let (eqs0, diseqs0) ← collectACHyps
+  let ords ← ords0.mapM fun o => do
+    if o.eqTrue then
+      let (e, h) ← cutsatNormFact o.e o.h
+      pure { o with e, h }
+    else pure o
+  let eqs ← eqs0.mapM fun c => do
+    let (ty, h) ← cutsatNormFact (← mkEq c.a c.b) c.h
+    match ty.eq? with
+    | some (_, a, b) => pure { c with a, b, h }
+    | none => pure c
+  let diseqs := diseqs0
   trace[Egrind.debug] "cutsat sees: ords={ords.map (·.e)} eqs={eqs.size} diseqs={diseqs.map (·.a)}"
   let target ← instantiateMVars (← goal.getType)
   if (parseOrderCnstr? target).isSome then
