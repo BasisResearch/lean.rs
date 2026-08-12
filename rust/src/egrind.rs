@@ -12,7 +12,27 @@
 
 use std::cell::RefCell;
 
-use egg::{AstSize, EGraph as EggEGraph, Explanation, Extractor, Pattern, Rewrite, Runner, SymbolLang};
+use egg::{CostFunction, EGraph as EggEGraph, Explanation, Extractor, Id, Language, Pattern, Rewrite, Runner, SymbolLang};
+
+/// Extraction cost preferring **ground** terms: goal atoms (`a<n>`, opaque leaves standing for
+/// free variables) cost more than literals/constants, so a class holding both `a &&& b` and
+/// `3 &&& 6` extracts the closed form — which the Lean side can then *evaluate* (M13's
+/// ground-term evaluation needs the closed member to surface as the representative).
+struct GroundPreferring;
+impl CostFunction<SymbolLang> for GroundPreferring {
+    type Cost = usize;
+    fn cost<C>(&mut self, enode: &SymbolLang, mut costs: C) -> usize
+    where
+        C: FnMut(Id) -> usize,
+    {
+        let op = enode.op.as_str();
+        let is_atom = op.len() > 1
+            && op.starts_with('a')
+            && op[1..].chars().all(|c| c.is_ascii_digit());
+        let base = if is_atom { 4 } else { 1 };
+        enode.children().iter().fold(base, |acc, c| acc + costs(*c))
+    }
+}
 
 use crate::egg_demo::{arith_rules, Sexp};
 
@@ -295,7 +315,7 @@ impl EGraph {
     #[lean_io]
     pub fn class_reprs(&self) -> String {
         let inner = self.inner.borrow();
-        let extractor = Extractor::new(&inner.egraph, AstSize);
+        let extractor = Extractor::new(&inner.egraph, GroundPreferring);
         let mut out = String::new();
         for class in inner.egraph.classes() {
             let (_, best) = extractor.find_best(class.id);
@@ -316,7 +336,7 @@ impl EGraph {
         let inner = self.inner.borrow();
         let parsed: Result<Pattern<SymbolLang>, _> = pat.parse();
         let Ok(parsed) = parsed else { return String::new() };
-        let extractor = Extractor::new(&inner.egraph, AstSize);
+        let extractor = Extractor::new(&inner.egraph, GroundPreferring);
         let mut vars = parsed.vars();
         vars.sort();
         let mut out = String::new();
