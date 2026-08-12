@@ -1252,3 +1252,12 @@ pipeline with one extra hypothesis, and split branches each pay the leaf again. 
 step is multiplier-side (memoize the solver/egg attempt across the `by_contra` boundary, or
 carry the egg state into the negated attempt) rather than leaf-side. Leaf breakdown pending
 (`buildRuleSet` reify per refresh is the suspected term).
+
+### Measurement cycle close (corpus v28 + mathlib v4)
+
+Corpus v28: **75/341 strict** (zero regressions; the minIndexable-first ordering is
+behavior-safe). Mathlib v4: **121/1,039** (from 92 at the phase-2 start; 120 at the mid-point
+— the recent mechanism slices moved the corpus more than mathlib, whose failure mass sits in
+the deep-instantiation and cost items M15/M16 target). Standing tallies for the session:
+corpus 48 → 75 strict across 28 monotone sweeps, mathlib 92 → 121, suite green throughout,
+no design fork anywhere.
