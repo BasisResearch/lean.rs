@@ -1283,3 +1283,12 @@ extraction** finding: egg's `AstSize` tie-breaks hid closed class members behind
 forms (`a &&& b` over `3 &&& 6`), starving ground evaluation — atoms now cost more than
 literals in the extractor, so representatives surface the evaluable member. Session arc:
 48 → 76 strict over 29 monotone sweeps, mathlib 92 → 121.
+
+**Open M16 thread (isolated to one repro):** cutsat closes `a - b ≤ 0, a ≥ b, a ≠ b ⊢ False`
+over pure-`Int` fvar atoms but NOT with `Nat`-cast atoms (`(x:Int) - (y:Int) ≤ 0, (x:Int) ≥
+(y:Int), (x:Int) ≠ (y:Int)` fails — `/tmp/ztv.lean`). The `Not`-eq bridge extension works (the
+first grind_9467 goal closes); the blocker is the vendored cutsat path's treatment of
+`Int.ofNat`/`Nat.cast` atoms — check whether `toLinearExpr`/`isIntTerm` special-cases casts
+(grind's `toInt` machinery) and the driver misses the corresponding step (nonneg constraints
+for cast atoms, or the internalize gate). This is the last link for the grind_9467 file and
+the Nat-via-Int class generally.
