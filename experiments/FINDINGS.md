@@ -1392,3 +1392,9 @@ message-text exclusions). New root-cause fix: `induction`-created hypotheses car
 replay rule read as "not an equation" until `instantiateMVars` was added before the replay
 telescope — the whole `induction … with egrind` class was silently broken (grind_list_count:
 44 → 39 goal errors, the induction exemplar closes).
+
+Mathlib v6: **292/1,039** (v5: 290; phase-2 start: 92). The delayed-mvar and exchange-disable
+fixes hold at scale. Session ledger at this point: corpus **48 → 94 strict** (35 sweeps, one
+transient regression immediately reverted), mathlib **92 → 292 (3.2×)**, benchmark at grind
+parity or better, every closure kernel-checked, suite green across ~87 commits, no design
+fork at any point.
