@@ -1261,3 +1261,9 @@ behavior-safe). Mathlib v4: **121/1,039** (from 92 at the phase-2 start; 120 at 
 the deep-instantiation and cost items M15/M16 target). Standing tallies for the session:
 corpus 48 → 75 strict across 28 monotone sweeps, mathlib 92 → 121, suite green throughout,
 no design fork anywhere.
+
+**M15 negative result (recorded):** skipping `by_contra` for non-arithmetic equality goals —
+and separately, tracking eq-goals as `= True` props — each *lost* 6 goal closures on the List
+file with no time gain (the file's failing goals are arithmetic-carried and keep `by_contra`
+regardless; the eq-prop tracking perturbed rule application). Both reverted; the multiplier
+fix needs actual attempt-memoization across the `by_contra` boundary, not path-skipping.
