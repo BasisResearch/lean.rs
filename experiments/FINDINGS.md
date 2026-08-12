@@ -1764,3 +1764,8 @@ them (the identical system closes through the batch path). `runCutsatSolver` now
 drained facts; on a failed search the pipeline asserts them as hypotheses (`hcd`, new-fact
 gated) and recurses — everything re-enters through the front door, preamble seeding included.
 The odd/odd parity disjunction (`4 ∣ sum ∨ 4 ∣ diff`) closes end-to-end.
+
+Corpus v62: **112/341 strict** (+grind_arith_nonstd_insts, +grind_cutsat_instances,
++grind_norm — instance canonicalization + export-and-recurse landing broadly; no losses).
+Timeouts 15 → 21: the export-recursion re-runs failing arith pipelines — added to the M15
+cost ledger. Session arc: 48 → 112 strict.
