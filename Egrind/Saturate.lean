@@ -911,7 +911,19 @@ partial def satLoop (goal : MVarId) (target : Expr)
                   initHeartbeats := hb }) do
                 try
                   let v ← whnf e
-                  if v.isRawNatLit && v != e then pure (some v) else pure none
+                  -- Accept any literal-valued whnf: raw literals, `OfNat.ofNat n` wrappers,
+                  -- and small `Nat.succ`-towers (`T.ctorIdx (con1 5)` whnfs to the *elaborated*
+                  -- numeral, not a raw literal).
+                  let lit? : Option Nat :=
+                    if let some n := v.rawNatLit? then some n
+                    else if v.isAppOfArity ``OfNat.ofNat 3 then v.getAppArgs[1]!.rawNatLit?
+                    else if v.isConstOf ``Nat.zero then some 0
+                    else none
+                  match lit? with
+                  | some n =>
+                    let v' := mkRawNatLit n
+                    if v' != e then pure (some v') else pure none
+                  | none => pure none
                 catch _ => pure none)
               (fun _ => pure none)
             if let some v := v? then
@@ -1050,6 +1062,113 @@ partial def satLoop (goal : MVarId) (target : Expr)
                     if !st.seen.contains prop then
                       propInsts := propInsts.push
                         { lhs := prop, rhs := mkConst ``False, eqProof := pfEqF }
+  -- **Ord e-nodes with ground sides** (grind's arith propagation into the truth layer): a
+  -- seeded ord fact's class repr is `True`, so repr-level ground decision never sees the
+  -- closed form (`6 ≤ ctorIdx (double n)` with `ctorIdx ~ 0`). Search the ord nodes,
+  -- rebuild from child reprs, decide, and assert — congruence merges the rebuilt prop with
+  -- the original node, closing through the True~False clash.
+  for (pat, hd) in [("(LE.le ?v0 ?v1 ?v2 ?v3)", ``LE.le), ("(LT.lt ?v0 ?v1 ?v2 ?v3)", ``LT.lt),
+                    ("(GE.ge ?v0 ?v1 ?v2 ?v3)", ``GE.ge), ("(GT.gt ?v0 ?v1 ?v2 ?v3)", ``GT.gt)] do
+    let lines ← if deep then st.eg.search_pattern pat else pure ""
+    for line in lines.splitOn "
+" do
+      if line.isEmpty then continue
+      let mut vals : Std.HashMap String Expr := {}
+      for f in line.splitOn "	" do
+        if f.startsWith "#" then continue
+        let toks := f.splitOn " "
+        let v :: rest := toks | continue
+        if let some e0 := parseClassRepr? st.rstate (" ".intercalate rest) then
+          if let some e ← relevelChecked e0 then
+            vals := vals.insert v e
+      let some a := vals["?v2"]? | continue
+      let some b := vals["?v3"]? | continue
+      if a.hasFVar || b.hasFVar || a.hasExprMVar || b.hasExprMVar then continue
+      let prop? ← try
+        let p ← mkAppOptM hd #[none, none, some a, some b]
+        pure (some p)
+      catch _ => pure none
+      let some prop := prop? | continue
+      if st.seen.contains prop then continue
+      let hb ← IO.getNumHeartbeats
+      let dec? ← tryCatchRuntimeEx
+        (withTheReader Core.Context (fun ctx => {
+            ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
+          try
+            let pf ← mkDecideProof prop
+            Meta.check pf
+            pure (some (true, pf))
+          catch _ =>
+          try
+            let pf ← mkDecideProof (mkNot prop)
+            Meta.check pf
+            pure (some (false, pf))
+          catch _ => pure none)
+        (fun _ => pure none)
+      match dec? with
+      | some (true, pf) =>
+        propInsts := propInsts.push {
+          lhs := prop
+          rhs := mkConst ``True
+          eqProof := ← mkEqTrue pf
+          fact? := some (prop, pf) }
+      | some (false, pf) =>
+        propInsts := propInsts.push {
+          lhs := prop
+          rhs := mkConst ``False
+          eqProof := ← mkAppM ``eq_false #[pf] }
+      | none => pure ()
+  -- Closed props among the known terms: a seeded fact's class repr is `True`, hiding the
+  -- prop from repr-level ground decision (`Nat.hasNotBit 1 0` seeded as a hypothesis).
+  -- Decide them directly; a False verdict clashes with the seeded True.
+  for sub in (if deep then st.known else #[]) do
+    if sub.isApp && !sub.hasFVar && !sub.hasExprMVar && !st.seen.contains sub then
+      if ← (try isProp sub catch _ => pure false) then
+        let hb ← IO.getNumHeartbeats
+        let dec? ← tryCatchRuntimeEx
+          (withTheReader Core.Context (fun ctx => {
+              ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
+            -- Direct decide; on instance-synthesis failure, whnf-unfold the prop (e.g.
+            -- `Nat.hasNotBit`, no Decidable instance, unfolds to a decidable `≠`) and
+            -- decide the unfolded form — a definitional-equality hint carries it back.
+            try
+              let pf ← mkDecideProof sub
+              Meta.check pf
+              pure (some (true, pf))
+            catch _ =>
+            try
+              let pf ← mkDecideProof (mkNot sub)
+              Meta.check pf
+              pure (some (false, pf))
+            catch _ =>
+            (do
+              let u ← whnf sub
+              if u == sub then pure none else
+              try
+                let pf ← mkDecideProof u
+                Meta.check pf
+                pure (some (true, ← mkExpectedTypeHint pf sub))
+              catch _ =>
+              try
+                let pf ← mkDecideProof (mkNot u)
+                Meta.check pf
+                pure (some (false, ← mkExpectedTypeHint pf (mkNot sub)))
+              catch _ => pure none)
+            <|> pure none)
+          (fun _ => pure none)
+        match dec? with
+        | some (true, pf) =>
+          propInsts := propInsts.push {
+            lhs := sub
+            rhs := mkConst ``True
+            eqProof := ← mkEqTrue pf
+            fact? := some (sub, pf) }
+        | some (false, pf) =>
+          propInsts := propInsts.push {
+            lhs := sub
+            rhs := mkConst ``False
+            eqProof := ← mkAppM ``eq_false #[pf] }
+        | none => pure ()
   -- `==` mirror of refuted equality props: a known `a == b` whose `a = b` is `False`
   -- in-graph collapses to the *term* `false` (`beq_eq_false_iff_ne` under `LawfulBEq`), so
   -- congruence sees `f (a == b) ~ f false`.

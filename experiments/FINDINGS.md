@@ -1602,3 +1602,12 @@ grind_lazy_ite: 42s → 9s, 4 → 3 errors. Suite green.
 
 Corpus v50: **100/341 strict** (+grind_ac_4 — the `++ []` AC case resolved by the
 recursive-unfold routing; no losses). Session arc: 48 → 100 strict, mathlib 92 → 306.
+
+grind_ctorIdx 16 → 14 — the **True-shadowed closed-prop family**: a seeded fact's e-class
+repr is `True`, so repr-level ground decision never sees the closed form. Three additions:
+(1) ord e-node search (`LE/LT/GE/GT` patterns) rebuilding props from child reprs and deciding
+(`6 ≤ ctorIdx (double n)` with `ctorIdx ~ 0` → `6 ≤ 0` → False → True~False clash);
+(2) direct decide over known closed props, with (3) a whnf-unfold fallback for props without
+Decidable instances (`Nat.hasNotBit` unfolds to a decidable `≠`; a definitional-equality
+hint carries the proof back). Ground-eval literal detection also widened (whnf results like
+`OfNat.ofNat 0` and `Nat.zero`, not just raw literals).
