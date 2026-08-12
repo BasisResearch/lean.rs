@@ -1051,7 +1051,10 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       let closed ← try
         let subs ← goal.applyConst ``Classical.byContradiction
         for s in subs do
-          egrindCore s p splits resolved
+          -- M15: the retry runs the whole pipeline again with ONE new fact (`¬goal`).
+          -- Refutations that need it close within few rounds; re-paying the full round
+          -- budget doubled every failing goal's cost (the measured timeout tail).
+          egrindCore s { p with maxGen := min p.maxGen 4 } splits resolved
         pure true
       catch _ => pure false
       if closed then return
