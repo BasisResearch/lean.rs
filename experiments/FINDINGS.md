@@ -1463,3 +1463,21 @@ disabled, for any future class that needs egg→solver equality transport beyond
 
 Corpus v40: **96/341 strict** (+grind_11259, no losses; timeouts back to 12). Session ledger:
 48 → 96 strict.
+
+grind_11539 (nonlinear-pow) analysis: M6 normalization already collapses
+`(b+(a-b))^(n+1) → a^(n+1)` and `n+1-1 → n` in the fed facts. cutsat receives
+`(↑n+1) * ↑b^n * (↑a-↑b) + -1*↑a^(n+1) + ↑b^(n+1) ≤ 0` (hyp) and the negated goal — with
+monomials DISTRIBUTED and `b*b^n` collapsed to `b^(n+1)`, summing the two gives `1 ≤ 0`
+outright. The gap is a canonical ring normal form over nonlinear monomials (grind's
+CommRing Poly layer shared with its cutsat); core `Simp.Arith` is linear-only, and factored
+forms feed as misaligned opaque atoms. Closing this class means vendoring/driving
+`Grind.Arith.CommRing`'s normalization into the fed-fact path (`cutsatNormFact`
+distribution + sorted-monomial rebuild with ring-proved equalities). Deferred behind
+cheaper queue classes; design recorded here.
+
+Modulo-texts metric formalized (`/tmp/egrind_corpus/modcheck.sh`): a guard-classified file
+counts iff EVERY error is a `#guard_msgs` docstring mismatch (e.g. grind_10500 expects grind's
+linarith counterexample-model traces on goals egrind closes silently). v40: 17/39 guard files
+qualify → **113/341 modulo message texts** (96 strict). The 22 residual guard files mostly
+test grind *tooling* (grind_interactive: 102 errors, try?/suggestions/lint/trace UX), plus a
+tail of one-residual proving files (grind_ring_1 5/6, grind_split 1/3 …).
