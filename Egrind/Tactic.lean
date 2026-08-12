@@ -654,6 +654,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- Congruence / equational / refutation-by-disequality goals: the egg saturation core.
   let graphConds ← IO.mkRef (#[] : Array Expr)
   let derivedEqs ← IO.mkRef (#[] : Array (Expr × Expr × Expr))
+  let goalAliases ← IO.mkRef (#[] : Array Expr)
   -- Forward exchange is *gated* on an arithmetic goal shape: ungated it measured −1 file (the
   -- quadratic scan ran on every failing non-arith goal); the exchanges only ever help the
   -- integer solvers, which only apply here.
@@ -674,12 +675,29 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
-      (derivedEqs? := none) then
+      (derivedEqs? := none) (goalAliases? := some goalAliases) then
       -- Forward exchange stays disabled even under the arith gate: with sizeOf preamble
       -- seeding covering its target class, the per-branch quadratic scan only costs (it
       -- re-tipped grind_countP into heartbeat exhaustion). The gate + loop-safe assert
       -- machinery above/below stays, ready if a future class needs it.
     trace[Egrind] "closed via the egg saturation core"; return
+  -- M16 **goal-alias proving**: the goal is a bare prop egg equates with an ord-shaped
+  -- arith prop (through an `↔`/`=` hypothesis). Prove the alias as its own goal with the
+  -- integer solvers, assert it, and recurse — egg then closes through the alias's class.
+  for a in (← goalAliases.get).extract 0 2 do
+    let closed ← goal.withContext do
+      let m ← mkFreshExprMVar a
+      let ok ← try
+        if ← trySolveCutsat m.mvarId! then pure true
+        else trySolveLinarith m.mvarId!
+      catch _ => pure false
+      if ok then pure (some (← instantiateMVars m)) else pure none
+    if let some pf := closed then
+      trace[Egrind] "proved goal alias via integer solvers: {a}"
+      let goal ← goal.assert `hga a pf
+      let (_, goal) ← goal.intro1P
+      egrindCore goal p splits resolved
+      return
   -- M16 forward exchange: egg-derived ground equalities become hypotheses for the solvers.
   do
     let fresh ← goal.withContext do

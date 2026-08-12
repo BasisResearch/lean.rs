@@ -1503,3 +1503,9 @@ equality, derived diseq) instantiates with no existing fact bound to the first p
 before, `(d ≠ b → p)` could never fire because no hypothesis *was* `d ≠ b`.
 
 Corpus v42: **97/341 strict** (+grind_diseq, no losses).
+
+grind_cutsat_nat_le proving residual CLOSED — **goal-alias proving** (M16): when the goal is a
+bare prop egg equates with an ord-shaped arith prop (`p` with hypothesis `p ↔ z + x < 3*z`),
+`exitOpen` exports the LE/LT-shaped known props in the goal's e-class (cap 4); the pipeline
+proves the alias as its own goal with cutsat/linarith, asserts it, and recurses — egg then
+closes through the alias's class. The solvers otherwise never see the alias as a goal.

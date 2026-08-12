@@ -764,12 +764,29 @@ partial def satLoop (goal : MVarId) (target : Expr)
     (neqs : Array (Expr × Expr × Expr × Sexp × Sexp))
     (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat)
     (graphConds? : Option (IO.Ref (Array Expr)) := none)
-    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none) : MetaM Bool := do
+    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
+    (goalAliases? : Option (IO.Ref (Array Expr)) := none) : MetaM Bool := do
   -- On a non-closing exit, expose the graph-derived ite conditions using the *current* atom
   -- table — the caller's pre-loop table cannot parse atoms interned mid-loop.
   let exitOpen (st : Loop) : MetaM Bool := do
     if let some ref := graphConds? then
       ref.set (← graphIteConds st.eg st.rstate)
+    -- M16: **goal-alias export** — ord-shaped known props egg equates with the (bare-prop)
+    -- goal (`p ↔ z + x < 3*z` internalized as `p ~ (z+x<3z)`). The caller proves the alias
+    -- with the integer solvers and recurses; the solvers never see the alias as a goal
+    -- otherwise.
+    if let some ref := goalAliases? then
+      if let some (prop, sprop) := goalProp? then
+        let mut out : Array Expr := #[]
+        for e in st.known do
+          if out.size ≥ 4 then break
+          if e != prop && (e.isAppOfArity ``LE.le 4 || e.isAppOfArity ``LT.lt 4) then
+            let hit ← try
+              let (se, _) ← ReifyM.run (Egrind.reify e) st.rstate
+              st.eg.are_equal se sprop
+            catch _ => pure false
+            if hit then out := out.push e
+        ref.set out
     -- M16: **egg→solver forward exchange** — ground equalities egg derived between known
     -- arithmetic terms are reconstructed and exposed; `egrindCore` asserts them as hypotheses
     -- so the integer solvers (which cannot see egg's classes) get e.g.
@@ -1102,7 +1119,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
   if !newAny && deep then return (← exitOpen st)
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
-    graphConds? derivedEqs?
+    graphConds? derivedEqs? goalAliases?
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
@@ -1110,7 +1127,8 @@ grind's equational rules and in-loop conditional/forward E-matching. Assigns the
 def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {})
     (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
     (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none)
-    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none) :
+    (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
+    (goalAliases? : Option (IO.Ref (Array Expr)) := none) :
     MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
@@ -1348,6 +1366,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     hypRules }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
-    derivedEqs?
+    derivedEqs? goalAliases?
 
 end Egrind
