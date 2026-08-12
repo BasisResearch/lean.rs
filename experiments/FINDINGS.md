@@ -1509,3 +1509,8 @@ bare prop egg equates with an ord-shaped arith prop (`p` with hypothesis `p ↔ 
 `exitOpen` exports the LE/LT-shaped known props in the goal's e-class (cap 4); the pipeline
 proves the alias as its own goal with cutsat/linarith, asserts it, and recurses — egg then
 closes through the alias's class. The solvers otherwise never see the alias as a goal.
+
+grind_bool_diseq CLOSED (all 8) — **Bool exhaustion** in the Eq-node downward search: an
+equality-with-a-Bool-literal prop proven *False* in-graph (`(x = false) ~ False` through
+`x = false ↔ q`, `¬q`) flips to the other literal as a ground merge, via `Or.resolve` on
+`Bool.eq_false_or_eq_true` (either literal orientation). grind's Bool propagator equivalent.

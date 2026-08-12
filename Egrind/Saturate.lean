@@ -991,6 +991,36 @@ partial def satLoop (goal : MVarId) (target : Expr)
             if let some pf := pf then
               propInsts := propInsts.push
                 { lhs := prop, rhs := mkConst ``True, eqProof := pfEq, fact? := some (prop, pf) }
+          else if a.isConstOf ``Bool.true || a.isConstOf ``Bool.false
+              || b.isConstOf ``Bool.true || b.isConstOf ``Bool.false then
+            -- **Bool exhaustion** (grind's Bool propagator): an equality-with-a-literal prop
+            -- proven *False* in-graph flips to the other literal — `(x = false) ~ False`
+            -- (e.g. through `x = false ↔ q`, `¬q`) yields the ground merge `x = true` via
+            -- `Or.resolve` on `Bool.eq_false_or_eq_true`.
+            if let some pfF ← eqProver prop (mkConst ``False) then
+              let inst? ← try
+                let hne ← mkAppM ``of_eq_false #[pfF]     -- ¬(a = b)
+                let (x, lit, hneX) ←
+                  if b.isConstOf ``Bool.true || b.isConstOf ``Bool.false then
+                    pure (a, b, hne)
+                  else do
+                    -- literal on the left: reorient `¬(lit = x)` to `¬(x = lit)`
+                    let hne' ← withLocalDeclD `h (← mkEq b a) fun h => do
+                      mkLambdaFVars #[h] (mkApp hne (← mkEqSymm h))
+                    pure (b, a, hne')
+                  let exh ← mkAppM ``Bool.eq_false_or_eq_true #[x]
+                  let pfX ← if lit.isConstOf ``Bool.false then
+                      mkAppM ``Or.resolve_right #[exh, hneX]   -- : x = true
+                    else
+                      mkAppM ``Or.resolve_left #[exh, hneX]    -- : x = false
+                  let eqProp ← inferType pfX
+                  pure (some (eqProp, pfX))
+              catch _ => pure none
+              if let some (eqProp, pfX) := inst? then
+                if !st.seen.contains eqProp then
+                  propInsts := propInsts.push
+                    { lhs := eqProp, rhs := mkConst ``True, eqProof := ← mkEqTrue pfX,
+                      fact? := some (eqProp, pfX) }
   for sub in andCands do
     if sub.isAppOfArity ``And 2 && !st.seen.contains sub then
       if let some pfEq ← eqProver sub (mkConst ``True) then
