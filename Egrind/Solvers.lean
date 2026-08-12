@@ -11,6 +11,7 @@ import Egrind.Grind.Arith.Cutsat.EqCnstr
 import Egrind.Grind.Arith.Cutsat.LeCnstr
 import Egrind.Reify
 import Egrind.Reconstruct
+import Egrind.Rules
 import EGraph
 import EggExpl
 import Lean.Elab.Tactic
@@ -668,14 +669,78 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
     if pushed.isEmpty then break
     modify fun g => { g with pushedFacts := #[] }
     for h in pushed do
-      let hty ← inferType h
+      let mut h := h
+      let mut hty ← inferType h
+      -- `GT`/`GE` facts (Int's `of_not_dvd` emits `b % a > 0`) convert defeq-wise to `LT`/`LE`.
+      match hty.getAppFnArgs with
+      | (``GT.gt, #[_, _, a, b]) =>
+        hty ← mkAppM ``LT.lt #[b, a]
+        h ← mkExpectedTypeHint h hty
+      | (``GE.ge, #[_, _, a, b]) =>
+        hty ← mkAppM ``LE.le #[b, a]
+        h ← mkExpectedTypeHint h hty
+      | _ => pure ()
       if (parseOrderCnstr? hty).isSome then
-        registerFactTrue hty h
-        if (parseOrderCnstr? hty).any (·.1 matches .lt) then
-          Egrind.Grind.Arith.Cutsat.propagateLt hty true
+        -- Same conversion as the main ord feed: Int strict `<` must become `≤` before
+        -- `propagateLe` (cutsat's own `<` path needs the ToInt machinery the shim lacks).
+        let o ← cutsatConvertLt { e := hty, eqTrue := true, h }
+        registerFactTrue o.e o.h
+        if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
+          Egrind.Grind.Arith.Cutsat.propagateLt o.e true
         else
-          Egrind.Grind.Arith.Cutsat.propagateLe hty true
-        trace[Egrind.debug] "cutsat drained pushed fact {hty}"
+          Egrind.Grind.Arith.Cutsat.propagateLe o.e true
+        trace[Egrind.debug] "cutsat drained pushed fact {o.e}"
+        -- Emod sites born inside the drain (`(m+n+1) % 2` from `of_not_dvd`) have no
+        -- defining facts — the preamble's div/mod seeding never saw them. Feed the
+        -- omega triple inline: Euclidean identity + both mod bounds.
+        for sub in collectSubterms #[o.e] do
+          if sub.isAppOfArity ``HMod.hMod 6 then
+            let t := sub.getAppArgs[4]!
+            let k := sub.getAppArgs[5]!
+            let tyInt ← pure ((← inferType t).isConstOf ``Int)
+            if tyInt then
+              let fed? ← try
+                let pf1 ← mkAppM ``Int.emod_add_ediv #[t, k]
+                let hkNe ← mkDecideProof (← mkAppM ``Ne #[k, mkIntLit 0])
+                let pf2 ← mkAppM ``Int.emod_nonneg #[t, hkNe]
+                let hkPos ← mkDecideProof (← mkAppM ``LT.lt #[mkIntLit 0, k])
+                let pf3 ← mkAppM ``Int.emod_lt_of_pos #[t, hkPos]
+                pure (some (pf1, pf2, pf3))
+              catch _ => pure none
+              if let some (pf1, pf2, pf3) := fed? then
+                -- Swap the drained fact's own `%`-subterm pointer back into the fed types:
+                -- `mkAppM` minted a fresh (defeq, pointer-distinct) app, and the pointer-keyed
+                -- varMap would give it a SEPARATE variable (the ShareCommon lesson, again).
+                let fix (ty : Expr) : Expr := ty.replace fun x =>
+                  if x != sub && x.isAppOfArity ``HMod.hMod 6
+                      && x.getAppArgs[4]! == t && x.getAppArgs[5]! == k then some sub
+                  else none
+                let ty1 := fix (← inferType pf1)
+                let pf1 ← mkExpectedTypeHint pf1 ty1
+                if let some (_, l, r) := ty1.eq? then
+                  Egrind.Grind.Arith.Cutsat.internalize l none
+                  Egrind.Grind.Arith.Cutsat.internalize r none
+                  registerEqProof l r pf1
+                  Egrind.Grind.Arith.Cutsat.processNewEq l r
+                for pf in [pf2, pf3] do
+                  let ty := fix (← inferType pf)
+                  let pf ← mkExpectedTypeHint pf ty
+                  let o2 ← cutsatConvertLt { e := ty, eqTrue := true, h := pf }
+                  registerFactTrue o2.e o2.h
+                  Egrind.Grind.Arith.Cutsat.propagateLe o2.e true
+      else
+        -- `Ne`-shaped pushed facts (Int's `of_not_dvd` emits `p % d ≠ 0`) feed as diseqs.
+        let ne? : Option (Expr × Expr) :=
+          match hty.getAppFnArgs with
+          | (``Ne, #[_, a, b]) => some (a, b)
+          | (``Not, #[p]) => p.eq?.map fun (_, a, b) => (a, b)
+          | _ => none
+        if let some (a, b) := ne? then
+          Egrind.Grind.Arith.Cutsat.internalize a none
+          Egrind.Grind.Arith.Cutsat.internalize b none
+          registerDiseqProof a b h
+          Egrind.Grind.Arith.Cutsat.processNewDiseq a b
+          trace[Egrind.debug] "cutsat drained pushed diseq {a} ≠ {b}"
   let st ← Egrind.Grind.Arith.Cutsat.get'
   trace[Egrind.debug] "cutsat pre-check: vars={st.vars.size} le={st.lowers.size}+{st.uppers.size} diseqs-int={st.diseqs.size} dvds={st.dvds.toList.filterMap id |>.length}"
   discard <| Egrind.Grind.Arith.Cutsat.check
@@ -691,11 +756,35 @@ def cutsatNormFact (e : Expr) (h : Expr) : MetaM (Expr × Expr) := do
     let ctx ← Lean.Meta.Grind.getSimpContext {}
     let procs ← Lean.Meta.Grind.getSimprocs
     let (r, _) ← Meta.simp e ctx procs
-    match r.proof? with
-    | some rp =>
-      if r.expr == e then pure (e, h)
-      else pure (r.expr, ← mkAppM ``Eq.mp #[rp, h])
-    | none => pure (e, h)
+    let (e', h') ← match r.proof? with
+      | some rp =>
+        if r.expr == e then pure (e, h)
+        else pure (r.expr, ← mkAppM ``Eq.mp #[rp, h])
+      | none => pure (e, h)
+    -- **Instance canonicalization** (grind's canonicalizer): a nonstandard-but-defeq
+    -- arithmetic instance (`@instHMul Nat instDistrib.toMul`) defeats cutsat's structural
+    -- instance checks and the pointer-keyed varMap. Rebuild arith-op applications over
+    -- Nat/Int with the standard instances (`mkAppM` synthesizes them); the result is defeq,
+    -- so the fact's proof carries over with an expected-type hint.
+    let canonOps : List Name :=
+      [``HMul.hMul, ``HAdd.hAdd, ``HSub.hSub, ``HDiv.hDiv, ``HMod.hMod, ``HPow.hPow]
+    let e'' ← Core.transform e' (post := fun sub => do
+      if sub.isApp && sub.getAppNumArgs == 6 then
+        if let .const n _ := sub.getAppFn then
+          if canonOps.contains n then
+            let ty := sub.getAppArgs[0]!
+            if ty.isConstOf ``Nat || ty.isConstOf ``Int then
+              let a := sub.getAppArgs[4]!
+              let b := sub.getAppArgs[5]!
+              let canon? ← try
+                let c ← mkAppM n #[a, b]
+                pure (if c == sub then none else some c)
+              catch _ => pure none
+              if let some c := canon? then
+                return .done c
+      return .continue)
+    if e'' == e' then pure (e', h')
+    else pure (e'', ← mkExpectedTypeHint h' e'')
   catch _ => pure (e, h)
 
 /-- Try to close `goal` with grind's vendored cutsat solver on the shim (same shapes as the other

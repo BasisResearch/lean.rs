@@ -1745,3 +1745,15 @@ wildcards + nat_dvd batches neither regressed nor flipped whole files (their cor
 were goal-level). Perf snapshot (v10 passing set): median egrind/grind ratio 1.08×, aggregate
 1.35×, 120/306 files FASTER than grind, 211/306 within the 1.5× M15 bar — the cost tail
 (~30% of files >1.5×) is the same population as the 245 timeout failures.
+
+grind_cutsat_instances: Nat case CLOSED via **instance canonicalization** in `cutsatNormFact`
+(nonstandard-but-defeq arith instances — `@instHMul Nat instDistrib.toMul` — rebuilt with the
+standard instances via `mkAppM`; defeq, so proofs carry with an expected-type hint — grind's
+canonicalizer equivalent). The Int case (odd/odd → 4∣sum ∨ 4∣diff) remains OPEN with a precise
+reproduction: the drain now converts GT/GE→LT/LE (`of_not_dvd` emits `b % a > 0`), feeds
+Ne-shaped pushed facts as diseqs, and seeds drain-born emod sites inline (Euclidean identity +
+bounds, pointer-fixed against the varMap) — the assert trace shows a COMPLETE, hand-refutable
+linear system (`x₁=1, x₂=1, sum₁=mod₁+2div₁, …`), the pure-linear core closes standalone, yet
+`check` returns SAT. Suspicion: the shim's `processNewEq` for drain-time equalities lands in a
+queue the vendored `check` does not pump (grind's main loop would). Next probe: compare
+EqCnstr.assert's pending-queue path against the shim's single-shot check.
