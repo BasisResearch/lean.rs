@@ -90,6 +90,10 @@ structure Params where
   simprocs (`pushNot`, `Simp.Arith`, …) built once per tactic call by `Grind.getSimpContext`/
   `Grind.getSimprocs`. `none` disables fact normalization. -/
   norm? : Option (Simp.Context × Simp.SimprocsArray) := none
+  /-- Sites already seeded this tactic call (div/mod, sizeOf, sub/natAbs/toNat blocks):
+  recursions skip them without rebuilding + re-normalizing the facts — the scans ran on
+  every branch of every recursion, a measured mathlib-scale tax. -/
+  seeded? : Option (IO.Ref (Std.HashSet Expr)) := none
   /-- The goal as the user wrote it, for error reporting — normalization/`by_contra` may have
   rewritten the live goal into a shape (`False`, a normal form) that would make the failure
   message unrecognizable. -/
@@ -449,6 +453,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           if (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``HDiv.hDiv 6) &&
               !seenSites.contains sub then
             seenSites := seenSites.insert sub
+            if let some ref := p.seeded? then
+              if (← ref.get).contains sub then continue
+              ref.modify (·.insert sub)
             let t := args[4]!
             let k := args[5]!
             if (← inferType t).isConstOf ``Int && (posLit? k).isSome then
@@ -509,6 +516,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         for sub in collectSubterms #[ty] do
           if sub.isAppOfArity ``SizeOf.sizeOf 3 && !seenSites.contains sub then
             seenSites := seenSites.insert sub
+            if let some ref := p.seeded? then
+              if (← ref.get).contains sub then continue
+              ref.modify (·.insert sub)
             let arg := sub.getAppArgs[2]!
             let pf? ← try
               let ctorSpec? : Option Name := do
@@ -571,6 +581,11 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         for sub in collectSubterms #[ty] do
           if seenSites.contains sub then continue
           seenSites := seenSites.insert sub
+          unless sub.isAppOfArity ``HSub.hSub 6 || sub.isAppOfArity ``Int.natAbs 1
+              || sub.isAppOfArity ``Int.toNat 1 do continue
+          if let some ref := p.seeded? then
+            if (← ref.get).contains sub then continue
+            ref.modify (·.insert sub)
           let pfs? ← try
             if sub.isAppOfArity ``HSub.hSub 6 then
               let a := sub.getAppArgs[4]!
@@ -1002,7 +1017,8 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
     casesExtra := casesExtra,
     splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred,
     maxGen := c.gen, maxInstances := c.instances,
-    norm? := some (normCtx, normProcs), origGoal? := some origGoal }
+    norm? := some (normCtx, normProcs), origGoal? := some origGoal,
+    seeded? := some (← IO.mkRef {}) }
   egrindCore goal p (splits := c.splits)
   replaceMainGoal []
 

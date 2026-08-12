@@ -1062,6 +1062,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
                     if !st.seen.contains prop then
                       propInsts := propInsts.push
                         { lhs := prop, rhs := mkConst ``False, eqProof := pfEqF }
+  let mut decideFailedExtra : Array Expr := #[]
   -- **Ord e-nodes with ground sides** (grind's arith propagation into the truth layer): a
   -- seeded ord fact's class repr is `True`, so repr-level ground decision never sees the
   -- closed form (`6 ≤ ctorIdx (double n)` with `ctorIdx ~ 0`). Search the ord nodes,
@@ -1089,7 +1090,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
         pure (some p)
       catch _ => pure none
       let some prop := prop? | continue
-      if st.seen.contains prop then continue
+      if st.seen.contains prop || st.decideFailed.contains prop then continue
       let hb ← IO.getNumHeartbeats
       let dec? ← tryCatchRuntimeEx
         (withTheReader Core.Context (fun ctx => {
@@ -1117,12 +1118,13 @@ partial def satLoop (goal : MVarId) (target : Expr)
           lhs := prop
           rhs := mkConst ``False
           eqProof := ← mkAppM ``eq_false #[pf] }
-      | none => pure ()
+      | none => decideFailedExtra := decideFailedExtra.push prop
   -- Closed props among the known terms: a seeded fact's class repr is `True`, hiding the
   -- prop from repr-level ground decision (`Nat.hasNotBit 1 0` seeded as a hypothesis).
   -- Decide them directly; a False verdict clashes with the seeded True.
   for sub in (if deep then st.known else #[]) do
-    if sub.isApp && !sub.hasFVar && !sub.hasExprMVar && !st.seen.contains sub then
+    if sub.isApp && !sub.hasFVar && !sub.hasExprMVar && !st.seen.contains sub
+        && !st.decideFailed.contains sub then
       if ← (try isProp sub catch _ => pure false) then
         let hb ← IO.getNumHeartbeats
         let dec? ← tryCatchRuntimeEx
@@ -1168,7 +1170,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
             lhs := sub
             rhs := mkConst ``False
             eqProof := ← mkAppM ``eq_false #[pf] }
-        | none => pure ()
+        | none => decideFailedExtra := decideFailedExtra.push sub
   -- `==` mirror of refuted equality props: a known `a == b` whose `a = b` is `False`
   -- in-graph collapses to the *term* `false` (`beq_eq_false_iff_ne` under `LawfulBEq`), so
   -- congruence sees `f (a == b) ~ f false`.
@@ -1360,7 +1362,10 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- solver proves equal become ground merges, so congruence sees through wrappers —
   -- `f (f ((c∘a)∘(b∘u)∘c))` needs the ∘-subterms merged, which no top-level AC goal covers.
   let mut acInsts : Array MatchInst := #[]
-  if deep then
+  -- First deep round only, and never for arithmetic heads (the integer/ring solvers own
+  -- those; pairing every `*`-app in a mathlib file invoked the AC solver quadratically —
+  -- the v8 mathlib regression).
+  if deep && round == 1 then
     let mut acGroups : Std.HashMap Expr (Array Expr) := {}
     for sub in st.known do
       if sub.isApp && sub.getAppNumArgs == 2 then
@@ -1481,6 +1486,8 @@ partial def satLoop (goal : MVarId) (target : Expr)
   -- A cheap (round-0) miss engages the deep machinery before giving up; a deep-round miss
   -- is the real fixpoint.
   if !newAny && deep then return (← exitOpen st)
+  st := { st with
+    decideFailed := decideFailedExtra.foldl (fun s e => s.insert e) st.decideFailed }
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
     graphConds? derivedEqs? goalAliases? acProver?

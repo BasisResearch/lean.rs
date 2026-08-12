@@ -1653,3 +1653,13 @@ disjunctions. The truncated-sub ord goals close.
 
 Corpus v54: **108/341 strict** stable (sub/natAbs/toNat seedings land goal-level inside
 still-failing files; timeouts 13 → 14 — seeding cost on marginal files).
+
+Mathlib v8: **290/1,039 — a 21-file REGRESSION vs v7's 306** (5 gained). The propagator/
+seeding passes added since v7 cost 4–8× on mathlib-scale goals (egrind=23–43s vs grind=2–7s,
+heartbeat deaths). Containments applied: AC-exchange restricted to the first deep round and
+non-arithmetic heads (pairing every `*`-app invoked the AC solver quadratically — the main
+regression); decide failures cached across rounds for the ord-node/closed-prop passes
+(`decideFailed`); per-invocation seeded-sites ref so the div/mod / sizeOf / sub-natAbs-toNat
+scans run once per site per tactic call, not per recursion. Fin/VecNotation recovers
+(23.1s → 2.3s, PASS); the residual v8-lost files are single-goal heartbeat deaths (6s+ on one
+goal) — the M15 incremental-deep-round redesign remains open.
