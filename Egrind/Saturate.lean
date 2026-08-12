@@ -492,7 +492,7 @@ def ematchEclass (src : MatchSource) (eg : EGraph) (rstate : ReifyState)
         unless lhs.isApp do return (none, rstate)
         let idxOf : Std.HashMap FVarId Nat :=
           xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
-        let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) lhs) rstate
+        let (p, rstate) ← ReifyM.run (reifyWith (fun fid => idxOf[fid]?) none lhs) rstate
         return (some p.render, rstate)
     catch _ => pure (none, rstate)
   let some patStr := patStr? | return (#[], rstate)

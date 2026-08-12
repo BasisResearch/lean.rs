@@ -1700,3 +1700,14 @@ Mathlib v10: **306/1,039 — the v8 regression is fully closed** (v7 peak restor
 growth analysis for recursive-rule routing, marker guards on builders with the precise
 replay step-guard, M15 containments (AC-exchange scoping, decide caching, once-per-site
 seeding, scan-round caps). Net since phase-2 start: corpus 48 → 107, mathlib 92 → 306.
+
+grind_commsemiring CLOSED (4 → 0) — **instance wildcards in pattern reification**, a
+foundational fix. Class-generic lemmas (`Lean.Grind.Semiring.zero_mul : 0 * a = 0`) never
+fired as egg rules: the `0` literal's instance path is spelled through the lemma's own class
+projections, structurally different from (though defeq to) the goal's spelling — the pattern
+missed every real term. Pattern reification now renders instance-position arguments (per
+`getFunInfo` binder info) as canonical wildcard variables — same instance expr → same var, so
+LHS/RHS stay linked and egg's rewrite is well-formed; goal reification keeps concrete
+instances, and replay re-checks with `isDefEq`, so the added laxness is sound. The Grind
+algebra axioms (zero/one collapse + comm) join the builtins as spelling-blind egg rules.
+Every class-generic rule in the DB was spelling-brittle before this.

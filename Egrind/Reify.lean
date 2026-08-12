@@ -83,10 +83,11 @@ def symOfName (n : Name) : String :=
 makes it the pattern variable `?vᵢ` (theorem-bound variables), `none` interns it as an opaque
 goal atom. The two modes share this one walk so the goal and a rewrite's patterns are reified
 identically. -/
-partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp := fun e => do
+partial def reifyWith (patVar? : FVarId → Option Nat)
+    (instVar? : Option (Expr → ReifyM (Option Nat)) := none) : Expr → ReifyM Sexp := fun e => do
   let e ← instantiateMVars e
   match e with
-  | .mdata _ b => reifyWith patVar? b
+  | .mdata _ b => reifyWith patVar? instVar? b
   | .lit (.natVal k) => return Sexp.atom s!"#{k}"
   | .lit (.strVal s) => return Sexp.atom s!"#str:{s}"
   | .fvar fid =>
@@ -114,12 +115,30 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
       -- changes). Children: [cond, then, else] — `childAt?`/`setChild` know this mapping.
       if (e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5) then
         let op := if e.isAppOfArity ``ite 5 then "ITE" else "DITE"
-        let children ← [args[1]!, args[3]!, args[4]!].mapM (reifyWith patVar?)
+        let children ← [args[1]!, args[3]!, args[4]!].mapM (reifyWith patVar? instVar?)
         return Sexp.mk op children
       match fn with
       | .const n _ =>
         recordSym (symOfName n) fn
-        let children ← args.toList.mapM (reifyWith patVar?)
+        -- **Instance wildcards** (pattern mode): a class-generic lemma's instance-position
+        -- arguments (and the instance paths inside its `0`/`1` literals) never match the
+        -- goal's structurally-different-but-defeq spellings. Canonical wildcard variables
+        -- (same instance expr → same var, so LHS/RHS stay linked) make the pattern
+        -- spelling-blind; replay re-checks with `isDefEq`, so laxness is sound.
+        let children ← do
+          match instVar? with
+          | none => args.toList.mapM (reifyWith patVar? instVar?)
+          | some iv => do
+            let finfo ← try pure (some (← Lean.Meta.getFunInfo fn)) catch _ => pure none
+            args.toList.zipIdx.mapM fun (a, i) => do
+              let isInst := match finfo with
+                | some fi => i < fi.paramInfo.size && fi.paramInfo[i]!.isInstImplicit
+                | none => false
+              if isInst then
+                if let some idx ← iv a then
+                  pure (Sexp.atom s!"?v{idx}")
+                else reifyWith patVar? instVar? a
+              else reifyWith patVar? instVar? a
         return Sexp.mk (symOfName n) children
       | .fvar fid =>
         -- A free-variable head (e.g. a hypothesis's function `f` in `f a`): reify structurally
@@ -132,7 +151,7 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
         let head ← match patVar? fid with
           | some _ => throwError "egrind reify: variable-headed application (not egg-expressible)"
           | none   => internAtom (mkFVar fid)
-        let children ← args.toList.mapM (reifyWith patVar?)
+        let children ← args.toList.mapM (reifyWith patVar? instVar?)
         return Sexp.mk head children
       | _ => return Sexp.atom (← internAtom e)
     else
@@ -145,6 +164,6 @@ partial def reifyWith (patVar? : FVarId → Option Nat) : Expr → ReifyM Sexp :
 
 /-- Reify a goal subterm: free variables become opaque atoms. -/
 def reify (e : Expr) : ReifyM Sexp :=
-  reifyWith (fun _ => none) e
+  reifyWith (fun _ => none) none e
 
 end Egrind

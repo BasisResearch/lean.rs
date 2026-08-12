@@ -88,8 +88,18 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
           | _ => false
         if growing then return (none, rstate)
     let patVar? := fun fid => idxOf[fid]?
-    let (lpat, rstate) ← ReifyM.run (reifyWith patVar? lhs) rstate
-    let (rpat, rstate) ← ReifyM.run (reifyWith patVar? rhs) rstate
+    -- Instance wildcards: canonical per-lemma variables (same instance expr → same var, so
+    -- both sides stay linked), numbered after the binder variables.
+    let instMap ← IO.mkRef ({} : Std.HashMap Expr Nat)
+    let nextIdx ← IO.mkRef xs.size
+    let instVar? : Expr → ReifyM (Option Nat) := fun inst => do
+      if let some i := (← instMap.get)[inst]? then return some i
+      let i ← nextIdx.get
+      nextIdx.set (i + 1)
+      instMap.modify (·.insert inst i)
+      return some i
+    let (lpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVar?) lhs) rstate
+    let (rpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVar?) rhs) rstate
     return (some (ruleName, lpat.render, rpat.render), rstate)
 
 /-- Reify an equational theorem `name : ∀ xs, lhs = rhs` into an egg rewrite `(ruleName, lhsPat,
@@ -155,6 +165,16 @@ def builtinLemmas : List Name :=
    -- List append units — `only` mode suppresses the DB, but grind's AC handles identity
    -- elements instance-wise, so the units must hold as builtins.
    ``List.append_nil, ``List.nil_append,
+   -- Grind algebra-class axioms as egg rules — instance wildcards make the patterns
+   -- spelling-blind, so the class-generic `0`/`1` literals match any defeq instance path.
+   ``Lean.Grind.Semiring.zero_mul, ``Lean.Grind.Semiring.mul_zero,
+   ``Lean.Grind.Semiring.one_mul, ``Lean.Grind.Semiring.mul_one,
+   ``Lean.Grind.CommSemiring.mul_comm,
+   -- Grind algebra-class axioms (class-generic egg rules): zero/one collapse + comm for
+   -- `Lean.Grind.Semiring/CommSemiring` goals (grind's ring propagator floor).
+   ``Lean.Grind.Semiring.zero_mul, ``Lean.Grind.Semiring.mul_zero,
+   ``Lean.Grind.Semiring.one_mul, ``Lean.Grind.Semiring.mul_one,
+   ``Lean.Grind.CommSemiring.mul_comm,
    -- `BEq`/`LawfulBEq` bridging (M11): boolean equality tests collapse to propositional
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]
