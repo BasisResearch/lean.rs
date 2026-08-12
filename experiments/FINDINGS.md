@@ -1682,3 +1682,15 @@ PASSES (5.5s vs grind 2.7s); corpus spot-checks hold.
 Corpus v57: **107/341 strict** (grind_ac_4's `++ []` only-mode case regressed vs v55 — back on
 the queue; all 16 marker files + the rest recovered). Mathlib v10 next to measure the
 regression fix.
+
+Post-v57 attack-list mining (while mathlib v10 runs). Mathlib v9's failure population:
+**245 of ~745 failures are heartbeat/timeout deaths** — one third of the failing set is M15
+cost, not coverage; the fail-fast redesign is the single biggest mathlib lever. Corpus
+failing-file clusters by feature prefix: cutsat 17, list 10, pattern 7, match 6, order 5,
+ematch 5, ac 5, split 4. Priority queue for the next cycles:
+1. **M15 incremental deep rounds** — the deep passes re-scan the full repr dump every round;
+   plan: a rust-side `class_reprs_delta` (egrind.rs is in-bounds) or a Lean-side
+   changed-repr hash skip, plus the by_contra short-circuit from the plan.
+2. cutsat cluster (17 files) — post-dvd residue, probe file-by-file.
+3. list + pattern/match/ematch clusters (~28 files) — instantiation-depth/quantifier classes,
+   overlaps the recorded generation-chaining design.
