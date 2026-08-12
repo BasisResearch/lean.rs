@@ -1491,3 +1491,5 @@ inversion (`h₂ : HasType (.plus a b) t₂`, 1 viable) over a generative variab
 HasType hyps) until the budget died. (2) **`egrind [I]` on an inductive predicate** now also
 enables case-splitting its hypotheses (grind's behavior) via `Params.casesExtra`, alongside
 the existing intro-rules seeding.
+
+Corpus v41: 96 strict / **114 modulo texts** (grind_split joins the pure-guard class).
