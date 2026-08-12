@@ -1569,3 +1569,7 @@ per-instance and asserted as ground merges):
   the passes on `st.seen.contains sub` blocked second-stage propagation after the first
   instance named the same lhs.
 Remaining in the file: the `▸`-cast HEq goal and the beq-comm-under-ite goal.
+
+Corpus v47: **99/341 strict** (+grind_canon_bug — a free win from the propagator family; no
+losses; timeouts 12→15 are mode-shifts of already-failing files, the propagators' per-round
+cost on unclosable goals — the M15 fail-fast item's territory).
