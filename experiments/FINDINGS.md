@@ -1536,3 +1536,9 @@ bookkeeping: a generation stamp per TERM (goal terms 0, instance conclusions
 max(trigger)+1), instances killed above `Config.gen`, and MP completions inheriting (not
 incrementing) generation. Deferred; the two-rounds-per-link behavior (closes `Even 6`, not
 `Even 16`) is restored.
+
+Corpus v45–v46: **98 strict** stable, no losses. v45 validated the DB-cache + offset-matching
+fixes corpus-wide; v46 added premiseless-∀ hypothesis sources (`h : ∀ x, p x` now
+conclusion-matches known props — grind's local-forall activation), moving
+grind_activate_local_issue to pure text-parity (its guard expects grind's
+`[grind.ematch] activated` trace line).
