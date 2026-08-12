@@ -1839,3 +1839,8 @@ by_contra short-circuit + retry budgets) before more coverage classes.
 Corpus v68: **114/341 strict** — session high (+grind_canon_bug back; the by_contra retry cap
 freed load margin; zero losses; timeouts 24 → 23). The retry-budget discipline is safe —
 extending it to split branches next.
+
+Corpus v69: **114/341 held, timeouts 23 → 16** — the split-branch round cap (maxGen min 5)
+cut a third of the corpus timeout tail with zero losses. The two M15 budget cuts (by_contra
+retry min 4, split branches min 5) are safe; mathlib v13 measures them against the
+245-file timeout population.
