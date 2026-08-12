@@ -1739,3 +1739,9 @@ number will not be recorded; v12 re-measures cleanly after the corpus sweep.
 Corpus v60: **109/341 strict** (+grind_min via the Nat div/mod seeding batch; no losses).
 Session arc: 48 → 109. Mathlib v12 (clean re-measure of the instance-wildcard + nat_dvd
 batches) launching.
+
+Mathlib v12 (clean): **306/1,039** — file-level flat vs v10 with mild churn; the instance
+wildcards + nat_dvd batches neither regressed nor flipped whole files (their corpus gains
+were goal-level). Perf snapshot (v10 passing set): median egrind/grind ratio 1.08×, aggregate
+1.35×, 120/306 files FASTER than grind, 211/306 within the 1.5× M15 bar — the cost tail
+(~30% of files >1.5×) is the same population as the 245 timeout failures.
