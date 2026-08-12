@@ -621,6 +621,7 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM
       Egrind.Grind.Arith.Cutsat.propagateLt o.e o.eqTrue
     else
       Egrind.Grind.Arith.Cutsat.propagateLe o.e o.eqTrue
+    trace[Egrind.debug] "cutsat fed ord {o.e} (eqTrue={o.eqTrue})"
   -- cutsat's `processNewEq`/`processNewDiseq` gate on `isIntTerm` = `hasVar` (grind internalizes
   -- terms in its main loop first); the egrind driver internalizes the equality/disequality sides here
   -- so they have cutsat variables before being fed.
@@ -633,6 +634,7 @@ def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp) : GoalM
   for d in diseqs do
     registerDiseqProof d.a d.b d.h
     Egrind.Grind.Arith.Cutsat.processNewDiseq d.a d.b
+    trace[Egrind.debug] "cutsat fed diseq {d.a} ≠ {d.b}"
   discard <| Egrind.Grind.Arith.Cutsat.check
   return (← get).falseProof?
 
