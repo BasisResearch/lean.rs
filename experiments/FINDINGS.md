@@ -1778,3 +1778,10 @@ component equalities via `injEq` and asserts them as hypotheses, M6-normalized b
 presence check (the raw form re-asserted every recursion — heartbeat death). The integer
 solvers only read the local context, so `[a+c] = [5-c]` must reach them as `a+c = 5-c`;
 the in-graph injectivity pass alone cannot cross that boundary.
+
+Corpus v63: **113/341 strict** (+grind_cutsat_eq_1 via eager ctor-equality injection; no
+losses; timeouts 21 → 16). Session arc: 48 → 113 strict / 132 modulo texts. The grind-core
+mechanism inventory now includes: assertInjEqs (eager injection), constructor injectivity
+(in-graph), the Bool/BEq propagator family, diseq propagation, Bool exhaustion, ground
+decision + ord-node decide, dvd + emod export-recurse, instance canonicalization, instance
+wildcards, offset patterns, and the omega seedings (div/mod Nat+Int, sub, natAbs, toNat).
