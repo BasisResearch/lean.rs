@@ -561,6 +561,18 @@ def Loop.refreshRules (st : Loop) : MetaM Loop := do
     st.eg.set_rules rs
   return { st with ruleNames := names }
 
+/-- The egg-backed premise prover (M9) as a `Loop` method: a premise equality that holds in
+the e-graph discharges with a reconstructed, kernel-checked proof. -/
+def Loop.eqProver (st : Loop) (l r : Expr) : MetaM (Option Expr) := do
+  try
+    let ((sl, sr), _) ← ReifyM.run (do pure (← Egrind.reify l, ← Egrind.reify r)) st.rstate
+    unless ← st.eg.are_equal sl sr do return none
+    let expl ← st.eg.explain sl sr
+    let (cur, proof) ← reconstruct l expl st.hypProofs (rstate? := some st.rstate)
+    unless ← isDefEq cur r do return none
+    return some (← mkExpectedTypeHint proof (← mkEq l r))
+  catch _ => return none
+
 /-- Try to reconstruct a kernel-checked proof that egg's derivation closes the goal, given egg
 now equates the sides. Returns the goal-closing proof term, or `none` if reconstruction/`isDefEq`
 rejects it (a wrong egg proof from loose reification fails here — never closes a false goal). -/
@@ -614,6 +626,88 @@ def graphIteConds (eg : EGraph) (rstate : ReifyState) : MetaM (Array Expr) := do
           if let some c ← relevelChecked c then
             unless out.contains c do out := out.push c
   return out
+
+/-- M16 **dependent-app bridging**: close a propositional goal `f a₁ … aₙ` from a hypothesis
+`f b₁ … bₙ` whose arguments differ, proving value arguments equal via the e-graph and
+discharging *dependent* arguments through `mkHCongrWithArity`'s heterogeneous congruence
+(proof irrelevance for proofs, local `HEq` hypotheses for data). This is grind's HEq-aware
+congruence closure, which the untyped e-graph cannot express: in `q (a/0) h₁` vs `q 0 h₂`
+the `h` child's *type* depends on the argument being rewritten, so egg either sees distinct
+atoms (no merge) or would go through ill-typed intermediates. -/
+def tryDepBridge (prop : Expr) (st : Loop) : MetaM (Option Expr) := do
+  unless prop.isApp do return none
+  let f := prop.getAppFn
+  unless f.isConst do return none
+  let gargs := prop.getAppArgs
+  -- Local `HEq` facts, for dependent (non-proof) argument pairs.
+  let mut pool : Array (Expr × Expr × Expr) := #[]
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let ty ← instantiateMVars ldecl.type
+    if let some (_, a, _, b) := ty.heq? then
+      pool := pool.push (a, b, ldecl.toExpr)
+  for ldecl in ← getLCtx do
+    if ldecl.isImplementationDetail then continue
+    let hty ← instantiateMVars ldecl.type
+    unless hty.isApp && hty.getAppFn == f && hty.getAppNumArgs == gargs.size do continue
+    if hty == prop then continue
+    unless ← (try isProp hty catch _ => pure false) do continue
+    let pf? ← try
+      let ct ← Meta.mkHCongrWithArity f gargs.size
+      let (mvars, _, _) ← forallMetaTelescope ct.type
+      let hargs := hty.getAppArgs
+      let mut idx := 0
+      let mut ok := true
+      for i in [0:ct.argKinds.size] do
+        unless ok do break
+        match ct.argKinds[i]! with
+        | .fixed =>
+          ok := hargs[i]! == gargs[i]! && (← isDefEq mvars[idx]! hargs[i]!)
+          idx := idx + 1
+        | .fixedNoParam =>
+          ok := hargs[i]! == gargs[i]!
+        | .eq =>
+          let a := hargs[i]!
+          let b := gargs[i]!
+          let epf? ← if a == b then pure (some (← mkEqRefl a)) else st.eqProver a b
+          match epf? with
+          | none => ok := false
+          | some epf =>
+            ok := (← isDefEq mvars[idx]! a) && (← isDefEq mvars[idx+1]! b)
+                  && (← isDefEq mvars[idx+2]! epf)
+          idx := idx + 3
+        | .heq =>
+          let a := hargs[i]!
+          let b := gargs[i]!
+          let hpf? ←
+            if a == b then pure (some (← mkAppM ``HEq.refl #[a]))
+            else if (← isProof a) && (← isProof b) then
+              pure (some (← mkAppM ``proof_irrel_heq #[a, b]))
+            else do
+              let mut found : Option Expr := none
+              for (x, y, hp) in pool do
+                if found.isNone && x == a && y == b then
+                  found := some hp
+                else if found.isNone && x == b && y == a then
+                  found := some (← mkAppM ``HEq.symm #[hp])
+              pure found
+          match hpf? with
+          | none => ok := false
+          | some hpf =>
+            ok := (← isDefEq mvars[idx]! a) && (← isDefEq mvars[idx+1]! b)
+                  && (← isDefEq mvars[idx+2]! hpf)
+          idx := idx + 3
+        | .cast | .subsingletonInst =>
+          ok := (← isDefEq mvars[idx]! hargs[i]!) && (← isDefEq mvars[idx+1]! gargs[i]!)
+          idx := idx + 2
+      if !ok then pure none
+      else
+        let heqPf := mkAppN ct.proof (← mvars.mapM instantiateMVars)
+        let eqPf ← mkAppM ``eq_of_heq #[heqPf]
+        pure (some (← mkAppM ``Eq.mp #[eqPf, ldecl.toExpr]))
+    catch _ => pure none
+    if let some pf := pf? then return some pf
+  return none
 
 /-- The saturation loop: saturate, test closure, else E-match one round and recurse. Assigns
 `goal` and returns `true` on closure; `false` at a fixpoint or the round cap. -/
@@ -684,6 +778,20 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let pf ← if ← isDefEq target (mkConst ``False) then mkExpectedTypeHint falseProof target
                else mkExpectedTypeHint (← mkAppOptM ``False.elim #[target, falseProof]) target
       goal.assign pf; return true
+  -- M16: dependent-app bridging — the goal prop (or a negated prop's body) matches a
+  -- hypothesis up to graph equalities on value arguments and HEq'd dependent arguments.
+  if let some (prop, _) := goalProp? then
+    if let some pf ← tryDepBridge prop st then
+      goal.assign (← mkExpectedTypeHint pf target); return true
+  for (a, b, hproof, _, _) in neqs do
+    if b.isConstOf ``True then
+      if let some pf ← tryDepBridge a st then
+        let falseProof := mkApp hproof (← mkEqTrue pf)
+        let pf' ← if ← isDefEq target (mkConst ``False) then
+            mkExpectedTypeHint falseProof target
+          else
+            mkExpectedTypeHint (← mkAppOptM ``False.elim #[target, falseProof]) target
+        goal.assign pf'; return true
   if round ≥ maxRounds then return (← exitOpen st)
   -- M7c: e-class E-matching — extend this round's search space with egg-*derived*
   -- representative terms (terms that exist only inside the e-graph, e.g. through congruence),
@@ -764,17 +872,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
           if dins.size == sizeBefore then failed := failed.insert e
     pure (extra, dins, cache, failed)
   let st := { st with releveled, decideFailed }
-  -- The egg-backed premise prover (M9): a premise equality that holds only in the e-graph
-  -- discharges with a reconstructed, kernel-checked proof.
-  let eqProver : Expr → Expr → MetaM (Option Expr) := fun l r => do
-    try
-      let ((sl, sr), _) ← ReifyM.run (do pure (← Egrind.reify l, ← Egrind.reify r)) st.rstate
-      unless ← st.eg.are_equal sl sr do return none
-      let expl ← st.eg.explain sl sr
-      let (cur, proof) ← reconstruct l expl st.hypProofs (rstate? := some st.rstate)
-      unless ← isDefEq cur r do return none
-      return some (← mkExpectedTypeHint proof (← mkEq l r))
-    catch _ => return none
+  let eqProver := st.eqProver
   -- M9 downward `∧`-propagation (grind's `∧` propagator): a known conjunction egg has proven
   -- `= True` yields its components as facts (`of_eq_true` + `And.left/right`).
   let mut propInsts : Array MatchInst := #[]

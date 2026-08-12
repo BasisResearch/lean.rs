@@ -74,6 +74,10 @@ def builtinLemmas : List Name :=
    ``true_and, ``and_true, ``false_and, ``and_false,
    ``true_or, ``or_true, ``false_or, ``or_false,
    ``not_true_eq_false, ``not_false_eq_true,
+   -- Integer division identities (M16): division by the unit constants is unconditional —
+   -- these let dependent-type goals over `a / 0`, `a / 1`, `a / -1` merge with their reduced
+   -- forms (grind normalizes these away; our keepShape exemption can preserve them).
+   ``Int.ediv_zero, ``Int.ediv_one, ``Int.ediv_neg, ``Int.zero_ediv, ``Int.neg_neg,
    -- Unconditional truncated-`Nat`-subtraction identities (M9).
    ``Nat.add_sub_cancel, ``Nat.add_sub_cancel_left,
    -- `Bool` connective collapse (M9) — the `Bool`-valued mirror of the M8 truth propagation:

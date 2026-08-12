@@ -1426,3 +1426,15 @@ marker-containing terms (pass through unchecked, the pre-relevel behavior) plus 
 fast path for well-typed originals recovered all 16 regressed files: v37 = **94/341 strict**,
 exactly the v35 pass set, timeouts 15 → 12. The map_nil replay fix is goal-level progress
 inside still-failing files (countP_flatten closes within grind_list_count).
+
+grind_9907 CLOSED (all 6 goals) — **dependent-app bridging** (new M16 closure rule in
+`satLoop`): a propositional goal `f a₁ … aₙ` closes from a hypothesis `f b₁ … bₙ` by proving
+value arguments equal via the e-graph (`Loop.eqProver`, hoisted from the inline closure) and
+discharging *dependent* arguments through `mkHCongrWithArity`'s heterogeneous congruence —
+`proof_irrel_heq` for proof pairs, local `HEq` hypotheses (either orientation) for data pairs.
+This is the piece of grind's HEq-aware congruence the untyped e-graph cannot express: in
+`q (a/0) h₁` vs `q 0 h₂` the `h` child's type depends on the argument being rewritten, so egg
+either sees distinct atoms or would pass through ill-typed intermediates. Also runs against
+the ¬P-wrapper "neqs" (bridge P, then wrapper + eq_true refutes). New builtin egg rules:
+`Int.ediv_zero/ediv_one/ediv_neg/zero_ediv/neg_neg` (the `a / -1 = -a` chain needs `neg_neg`
+after `ediv_neg`'s `-b` pattern matches literal `-1`).
