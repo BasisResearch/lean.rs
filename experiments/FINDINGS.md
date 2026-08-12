@@ -1694,3 +1694,9 @@ ematch 5, ac 5, split 4. Priority queue for the next cycles:
 2. cutsat cluster (17 files) — post-dvd residue, probe file-by-file.
 3. list + pattern/match/ematch clusters (~28 files) — instantiation-depth/quantifier classes,
    overlaps the recorded generation-chaining design.
+
+Mathlib v10: **306/1,039 — the v8 regression is fully closed** (v7 peak restored: 306 → 290 →
+293 → 306), with the corpus meanwhile at 107 (98 at v7-time). The fix stack: positional
+growth analysis for recursive-rule routing, marker guards on builders with the precise
+replay step-guard, M15 containments (AC-exchange scoping, decide caching, once-per-site
+seeding, scan-round caps). Net since phase-2 start: corpus 48 → 107, mathlib 92 → 306.
