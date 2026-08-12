@@ -556,6 +556,64 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         goal := g
       egrindCore goal p splits resolved
       return
+  -- 2a⁗″ (M16). **Nat-sub / natAbs / toNat defining facts** (omega's encodings): each site
+  -- seeds its linear identity + case split as hypotheses, so cutsat and the splitter decide
+  -- truncated subtraction and the Int↔Nat coercion functions. New-fact gating terminates.
+  do
+    let sz ← goal.withContext do
+      let mut tys : Array Expr := #[]
+      let mut fresh : Array (Expr × Expr) := #[]
+      let mut seenSites : Std.HashSet Expr := {}
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        tys := tys.push (← instantiateMVars ldecl.type)
+      for ty in tys do
+        for sub in collectSubterms #[ty] do
+          if seenSites.contains sub then continue
+          seenSites := seenSites.insert sub
+          let pfs? ← try
+            if sub.isAppOfArity ``HSub.hSub 6 then
+              let a := sub.getAppArgs[4]!
+              let b := sub.getAppArgs[5]!
+              if (← inferType a).isConstOf ``Nat then
+                pure (some #[← mkAppM ``Egrind.sub_ident #[a, b],
+                             ← mkAppM ``Egrind.sub_total #[a, b]])
+              else pure none
+            else if sub.isAppOfArity ``Int.natAbs 1 then
+              let a := sub.appArg!
+              pure (some #[← mkAppM ``Int.natAbs_eq #[a],
+                           ← mkAppM ``Int.natCast_nonneg #[sub]])
+            else if sub.isAppOfArity ``Int.toNat 1 then
+              let a := sub.appArg!
+              pure (some #[← mkAppM ``Int.self_le_toNat #[a],
+                           ← mkAppM ``Egrind.toNat_cases #[a],
+                           ← mkAppM ``Int.natCast_nonneg #[sub]])
+            else pure none
+          catch _ => pure none
+          let some pfs := pfs? | continue
+          for pf in pfs do
+            let mut pf := pf
+            let mut fty ← inferType pf
+            if let some (nctx', nprocs') := p.norm? then
+              unless fty.isAppOfArity ``LE.le 4 || fty.isAppOfArity ``Or 2 do
+                let (r, _) ← Meta.simp fty nctx' nprocs'
+                if let some rp := r.proof? then
+                  if r.expr != fty then
+                    pf ← mkAppM ``Eq.mp #[rp, pf]
+                    fty := r.expr
+            if fty.isConstOf ``True then continue
+            unless tys.contains fty || (fresh.map (·.2)).contains fty do
+              fresh := fresh.push (pf, fty)
+      pure fresh
+    if sz.size > 0 then
+      trace[Egrind] "asserting {sz.size} sub/natAbs/toNat defining fact(s)"
+      let mut goal := goal
+      for (pf, fty) in sz do
+        goal ← goal.assert `hsn fty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2a⁗ (M16). **HEq → Eq**: a heterogeneous-equality hypothesis whose sides' types are
   -- definitionally equal converts to a plain equality (`eq_of_heq`), joining the ground-
   -- rewrite machinery. New-fact gating terminates the recursion.

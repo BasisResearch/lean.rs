@@ -88,6 +88,21 @@ def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
 its own (an egg rule that lets `bne` collapse through the `==`/`not` machinery). -/
 theorem bne_unfold {α : Type u} [BEq α] (a b : α) : (a != b) = !(a == b) := rfl
 
+/-- Truncated-subtraction totality: one of the two differences is zero. Seeded per `Nat`-sub
+site (with `sub_ident`) so cutsat + the splitter decide truncated subtraction, omega's
+encoding. -/
+theorem sub_total (a b : Nat) : a - b = 0 ∨ b - a = 0 :=
+  (Nat.le_total a b).imp Nat.sub_eq_zero_of_le Nat.sub_eq_zero_of_le
+
+/-- The linear identity coupling the two truncated differences. -/
+theorem sub_ident (a b : Nat) : (a - b) + b = (b - a) + a := by omega
+
+/-- `Int.toNat` case split, seeded per `toNat` site. -/
+theorem toNat_cases (a : Int) : ((a.toNat : Int) = a) ∨ a.toNat = 0 := by
+  rcases Int.le_total 0 a with h | h
+  · exact .inl (Int.toNat_of_nonneg h)
+  · exact .inr (Int.toNat_eq_zero.mpr h)
+
 /-- A small built-in set of unconditional `Nat` identities, so the common arithmetic goals close
 even before any `@[grind]` lemma is consulted. These are ordinary theorems, reified exactly like
 any DB-sourced one — no hardcoded egg rules. -/

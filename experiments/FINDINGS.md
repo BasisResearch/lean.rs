@@ -1643,3 +1643,10 @@ assignment-order divergence — a different-but-valid model, inherently modulo-t
 Corpus v53: **108/341 strict** (+grind_cutsat_le_1 via trace restoration; no losses).
 
 Modulo-texts at v53: 19 pure-guard files → **127/341 modulo message texts** (108 strict).
+
+grind_cutsat_nat_eq 13 → 10 — **Nat-sub/natAbs/toNat seeding** (omega's encodings, the
+div/mod-seeding pattern): each site asserts its linear identity + case split —
+`(a-b)+b = (b-a)+a` with `a-b = 0 ∨ b-a = 0` (`Egrind.sub_total/sub_ident`),
+`Int.natAbs_eq` + cast-nonneg per natAbs, `Int.self_le_toNat` + `Egrind.toNat_cases` +
+cast-nonneg per toNat. cutsat gets the linear couplings; the splitter decides the
+disjunctions. The truncated-sub ord goals close.
