@@ -1358,3 +1358,13 @@ files at once**: `grind_fin_bug`, `grind_fin_zero`, `grind_countP`, `grind_smul_
 Nested proof arguments had been silently splitting e-classes across a wide swath of the
 corpus — every `Fin`/`Subtype`-adjacent term carries one. Corpus: **48 → 94 strict** across
 33 monotone, regression-free sweeps (≈127/341 with the message-text exclusion).
+
+### Mathlib v5 — the proof-irrelevance unlock at scale
+
+Full-mathlib swap with the current build: **290/1,039 files pass** — from 121 immediately
+before proof-irrelevant reification and 92 at the phase-2 start (**3.2× the baseline**).
+The single reify change (proofs intern by proposition) accounts for the jump from 121 → 290:
+mathlib's terms are saturated with `Fin`/`Subtype`/`Decidable`-adjacent proof arguments, and
+every one of them had been splitting e-classes. Session standing: corpus **48 → 94 strict**
+(≈127 effective) across 33 monotone sweeps; mathlib **92 → 290**; suite green throughout;
+no design fork anywhere.
