@@ -88,7 +88,22 @@ same constant, unify **argument-wise first**: plain `isDefEq` eagerly *reduces* 
 assigning the pattern's metavariables, so a matcher-headed pattern would never match its own
 redex. Falls back to full `isDefEq`. Both attempts are checkpointed (no partial assignments
 leak on failure). -/
-def unifyPattern (pat sub : Expr) : MetaM Bool := do
+partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
+  -- **Nat-offset patterns** (grind's offset E-matching): `?n + k` with `k` a literal matches
+  -- a literal `m ≥ k` by assigning `?n := m - k` — plain unification cannot see `2` as
+  -- `0 + 2`, so `Even (?n + 2)` would never match the goal `Even 2`.
+  let getNatLit? (e : Expr) : Option Nat :=
+    if let some n := e.rawNatLit? then some n
+    else if e.isAppOfArity ``OfNat.ofNat 3 then e.getAppArgs[1]!.rawNatLit?
+    else none
+  let tryOffset : MetaM Bool := do
+    unless pat.isAppOfArity ``HAdd.hAdd 6 do return false
+    let base := (← instantiateMVars pat.getAppArgs[4]!)
+    unless base.isMVar do return false
+    let some k := getNatLit? pat.getAppArgs[5]! | return false
+    let some m := getNatLit? (← instantiateMVars sub) | return false
+    unless (← inferType sub).isConstOf ``Nat && m ≥ k do return false
+    isDefEq base (mkNatLit (m - k))
   let tryFO : MetaM Bool := do
     let .const pn plvls := pat.getAppFn | return false
     let .const sn slvls := sub.getAppFn | return false
@@ -96,9 +111,10 @@ def unifyPattern (pat sub : Expr) : MetaM Bool := do
     for pl in plvls, sl in slvls do
       unless ← isLevelDefEq pl sl do return false
     for pa in pat.getAppArgs, sa in sub.getAppArgs do
-      unless ← isDefEq pa sa do return false
+      unless ← unifyPattern pa sa do return false
     return true
   if ← checkpointDefEq tryFO then return true
+  if ← (try checkpointDefEq tryOffset catch _ => pure false) then return true
   checkpointDefEq <| isDefEq pat sub
 
 /-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s

@@ -1516,3 +1516,23 @@ equality-with-a-Bool-literal prop proven *False* in-graph (`(x = false) ~ False`
 `Bool.eq_false_or_eq_true` (either literal orientation). grind's Bool propagator equivalent.
 
 Corpus v44: **98/341 strict** (+grind_bool_diseq, no losses).
+
+grind_ctor_ematch 12 → 7 real errors, two fixes. (1) **Stale E-match DB cache**: the
+`allEMatchTheorems` cache key (module count + map₂ size) missed same-file
+`attribute [grind]` commands — an egrind call before the attribute pinned a stale DB for every
+later call in the file (the minimal repro passed while the file failed). Key now includes the
+grind extension's origin count. (2) **Nat-offset patterns** (grind's offset E-matching) in
+`unifyPattern`: `?n + k` (k a literal) matches a literal `m ≥ k` by `?n := m - k`; plain
+unification cannot see `2` as `0 + 2`, so `Even (?n + 2)` never matched `Even 2`. The FO
+argwise loop now recurses through `unifyPattern` so nested offsets fire.
+
+NEGATIVE (reverted, design recorded): **within-round generation chaining** for the deep
+`Even 16` class. Chasing ematch to a within-round fixpoint (delta matching + derived
+implications as MP sources + premise types entering the space) un-links chain depth from egg
+rounds — but ungoverned it explodes: the up-chain (`Even k` fact ⇒ `Even (k+2)`) is unbounded
+without per-instance generation tracking, floods the 1000-instance budget, and starves
+closure (isDefEq heartbeat death even on `Even 6`). A correct version needs grind's actual
+bookkeeping: a generation stamp per TERM (goal terms 0, instance conclusions
+max(trigger)+1), instances killed above `Config.gen`, and MP completions inheriting (not
+incrementing) generation. Deferred; the two-rounds-per-link behavior (closes `Even 6`, not
+`Even 16`) is restored.

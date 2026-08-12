@@ -1108,11 +1108,9 @@ partial def satLoop (goal : MVarId) (target : Expr)
   unless injInsts.isEmpty do
     trace[Egrind] "injectivity: {injInsts.size} derived equalit(ies)"
   -- One Lean E-match round: fresh ground instances, each with a real proof.
-  let insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
-  let insts := insts ++ injInsts
-  let insts := insts ++ propInsts ++ decideInsts
+  let mut insts ← ematchRound st.lemmas st.stored (st.known ++ eclassTerms) st.derived (some eqProver)
+  insts := insts ++ injInsts ++ propInsts ++ decideInsts
   -- M7c: e-class E-matching (egg `Pattern::search`) for the conditional-equational sources.
-  let mut insts := insts
   let mut eclassSources : Array MatchSource := #[]
   for thm in st.lemmas do eclassSources := eclassSources.push (← MatchSource.ofName thm)
   eclassSources := eclassSources ++ (← gatherHypSources)

@@ -60,13 +60,17 @@ initialize ematchDbCache :
 
 /-- Enumerate every `@[grind]` E-match theorem, newest origin first, as `(origin, theorem)`. -/
 def allEMatchTheorems : MetaM (Array (Grind.Origin × EMatchTheorem)) := do
+  -- The key must see `attribute [grind]` commands too — they extend the grind extension
+  -- WITHOUT adding constants, so a same-file egrind call before the attribute would
+  -- otherwise pin a stale DB for every later call.
+  let s0 := grindExt.getState (← getEnv)
   let key := (← getEnv).header.moduleNames.size + (← getEnv).constants.map₂.toList.length
+    + s0.ematch.getOrigins.length
   if let some (k, cached) := ← ematchDbCache.get then
     if k == key then return cached
-  let s := grindExt.getState (← getEnv)
   let mut out := #[]
-  for origin in s.ematch.getOrigins do
-    for thm in s.ematch.find origin do
+  for origin in s0.ematch.getOrigins do
+    for thm in s0.ematch.find origin do
       out := out.push (origin, thm)
   ematchDbCache.set (some (key, out))
   return out
