@@ -1809,3 +1809,9 @@ every const-headed Prop among the known terms contributes a node search (`(Nat.h
 facts' class reprs are `True`, so only node-level search sees congruence-closed ground
 variants like `hasNotBit 1 0`. The 12 residuals are the HEq-indexed-type class (`(x : IT m) ≍
 IT.con1 4` — the full-HEq design item).
+
+Corpus v65: **113/341 strict** stable (ctorIdx gains goal-level; timeouts 16 → 17 from the
+dynamic search cost — M15 ledger). Running state at this point: 113 strict / 132 modulo
+texts; mathlib 306/1,039 (v10/v12 clean); median egrind/grind time ratio 1.08×; every closure
+kernel-checked; axiom set pinned; suite green (260 jobs) at every one of ~135 commits;
+no design fork needed at any point.
