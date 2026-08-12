@@ -280,8 +280,15 @@ def isRearrangement (l r : String) : Bool := Id.run do
     ((s.replace "(" " ").replace ")" " ").splitOn " " |>.filter (·.startsWith "?v")
   let lv := (vars l).eraseDups
   let rv := (vars r).eraseDups
-  return lv.length == rv.length && lv.all rv.contains && rv.all lv.contains
-    && lv.length > 1
+  unless lv.length == rv.length && lv.all rv.contains && rv.all lv.contains
+    && lv.length > 1 do return false
+  -- Assoc-like only: the head symbol NESTS on exactly one side (comm is self-inverse — its
+  -- reverse is the same rule renamed, pure cost; measured −4 files at v66 ungated).
+  let head (s : String) : String := ((s.drop 1).takeWhile (· != ' ')).toString
+  let h := head l
+  unless h == head r do return false
+  let nests (s : String) : Bool := (((s.drop 1).toString).splitOn ("(" ++ h ++ " ")).length > 1
+  return nests l != nests r
 
 /-- Build an egg `RuleSet` by reifying each lemma, skipping those that don't fit egg's
 static-rewrite model. -/
