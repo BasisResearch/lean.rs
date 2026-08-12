@@ -1629,3 +1629,6 @@ so their `↑x` was a structurally-equal-but-distinct pointer minting a SEPARATE
 variable (the ShareCommon lesson, third occurrence): qlia found a "precise" model because the
 divisibility constrained a phantom var. Remaining: the negative-dvd + Nat-sub example and the
 nonlinear `7 ∣ (660+i)*(1319-i)` class.
+
+Corpus v52: **107/341 strict** (+grind_cutsat_diseq_cooper — the dvd wiring unlocks cooper
+resolution; no losses). Session arc: 48 → 107 strict.
