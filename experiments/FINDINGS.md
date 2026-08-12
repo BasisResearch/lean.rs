@@ -1591,3 +1591,11 @@ solver proves equal become ground merges (acProver threaded from the tactic laye
 `f (f ((c∘a)∘((b∘u)∘c)))`. Plus `List.append_nil/nil_append` builtins (only-mode suppresses
 the DB; grind's AC handles identity elements instance-wise). grind_ac_2 6 → 3. The remaining
 ac_4 case (`++ []` inside AC chains under `only`) and ac_5's classes are recorded queue items.
+
+M15 fail-fast, first structural cut: **growing recursive unfoldings are not egg rules**. A
+rule whose RHS re-applies its own LHS head to a composite argument over pattern variables
+(`f.eq_def : f n m = if … f (n+1) m …`) made egg unfold to the node cap, after which every
+Lean-side deep pass scanned a 10k-node graph — grind_lazy_ite burned 19.5s/goal. Pure
+reshuffles (`add_assoc` — lh-headed or bare-variable arguments) stay egg rules; growing ones
+route to the stored/conditional matchers, grind's once-per-call-site behavior.
+grind_lazy_ite: 42s → 9s, 4 → 3 errors. Suite green.

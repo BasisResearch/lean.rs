@@ -48,6 +48,29 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
     -- Map each bound variable to a pattern variable `?vᵢ`.
     let idxOf : Std.HashMap FVarId Nat :=
       xs.zipIdx.foldl (fun m (x, i) => m.insert x.fvarId! i) {}
+    -- **Growing recursive unfoldings are not egg rules** (M15): a rule whose RHS re-applies
+    -- its own LHS head to a *composite* argument over pattern variables
+    -- (`f.eq_def : f n m = if … f (n+1) m …`) makes egg unfold unboundedly until the node
+    -- cap, and every Lean-side pass then scans a 10k-node graph. grind treats these as
+    -- E-match theorems firing once per call site — routing to the stored/conditional
+    -- matchers reproduces that. Pure reshuffles (`add_assoc`: lh-headed or bare-variable
+    -- arguments only) stay egg rules.
+    if let .const lh _ := lhs.getAppFn then
+      if lhs.isApp then
+        let growing := Option.isSome <| rhs.find? fun sub =>
+          match sub.getAppFn with
+          | .const n _ =>
+            n == lh && sub.getAppArgs.any fun a =>
+              a.isApp &&
+              (match a.getAppFn with
+               | .const m _ => m != lh
+               | _ => true) &&
+              (Option.isSome <| a.find? fun v =>
+                match v with
+                | .fvar fid => idxOf.contains fid
+                | _ => false)
+          | _ => false
+        if growing then return (none, rstate)
     let patVar? := fun fid => idxOf[fid]?
     let (lpat, rstate) ← ReifyM.run (reifyWith patVar? lhs) rstate
     let (rpat, rstate) ← ReifyM.run (reifyWith patVar? rhs) rstate
