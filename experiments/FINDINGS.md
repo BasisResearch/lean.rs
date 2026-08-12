@@ -1311,3 +1311,15 @@ The one remaining difference: normalization *replaces* the `Ne` hypothesis via
 the M3-F cross-hypothesis pointer-identity hazard, again; verify `canonCutsatFacts` covers
 the ord-facts' *sub-poly* leaves and not just the eq/diseq sides. This is a one-function fix
 once confirmed (extend the ShareCommon pass), and it unblocks the Nat-via-Int class.
+
+**Cast-sub thread — hypotheses eliminated, next probe named.** In-pipeline, cutsat sees the
+exact fact set the passing probe sees (`cutsat sees:` diagnostic) and its search returns
+false (`cutsat search: false`), while the identical direct call returns true in the same
+process, same file, same context. Ruled out empirically: transparency (withDefault — no
+change), heartbeat budget (4M — no change), process-global solver state (probe passes *after*
+the failed pipeline in one elaboration), hypothesis replacement (pre-normalized `¬(=)` form
+fails identically), solver interference (all others disabled — fails identically). The
+remaining divergence must be inside `runCutsatSolver`'s per-run state as entered from
+`egrindCore` — next probe: `trace[Egrind]` counts at each register/propagate step of the
+driver (grind's own trace classes were stripped in vendoring), diffing pipeline vs probe runs
+line by line.
