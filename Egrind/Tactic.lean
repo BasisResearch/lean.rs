@@ -586,7 +586,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
-      (derivedEqs? := some derivedEqs) then
+      (derivedEqs? := none) then   -- forward exchange disabled: measured -1 file (cost > gain)
     trace[Egrind] "closed via the egg saturation core"; return
   -- M16 forward exchange: egg-derived ground equalities become hypotheses for the solvers.
   do
