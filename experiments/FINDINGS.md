@@ -2045,3 +2045,12 @@ zero losses)** — net +11 vs the corrected HEAD baseline 94, sole loss grind_98
 Also landed: `egrind [h]`/`[s.add_comm]` local-name parameters (term-elaborated; bare local
 hyps skip, prop-valued local terms assert as facts — the Unknown-constant param class).
 Suite green (271). Mathlib v17 measures the marker-class recovery at scale next.
+
+Mathlib v17 (post marker-fix): **135/1,039** vs v16's 140 — 12 lost / 7 gained. The marker
+class converted as predicted crash → clean failure, but the un-crashed E-match sources now
+RUN (a crash was a cheap abort; full matching is not), and the cost tide took a few marginal
+passers with it. The corrected-metric mathlib trajectory: the old "310" (v14) was ~180
+marker-crashes miscounted as passes; honest state is **~135-140 with a 260-file heartbeat
+class (139 whnf timeouts + 121 contained internal-limits) as the dominant failure mass** —
+~60% of all mathlib failures are now COST, not reasoning. M15 is the payoff lever; the
+whnf-burn profile on the marker-class repro (AddConstMap) is the entry point.
