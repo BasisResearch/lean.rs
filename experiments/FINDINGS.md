@@ -1895,3 +1895,9 @@ strict, mathlib 92 → 308.
 
 Mathlib v14: **310/1,039 — all-time high** (v13: 308; the assoc chain lands at scale too).
 Timeouts 209. Session arc: corpus 48 → 115, mathlib 92 → 310.
+
+NEGATIVE (reverted): widening `gatherGrindEqLemmas` to `.default`-kind equations — corpus v72
+showed 115 held with ZERO gains and timeouts 14 → 21 (rule volume charges the failing tail;
+the concrete beneficiary, `append_assoc`, is already a builtin). The kind-filter stays
+eq-kinds-only; specific default-kind rules that prove out (assoc-family) go to builtins
+case-by-case.

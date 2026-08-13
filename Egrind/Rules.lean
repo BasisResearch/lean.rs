@@ -231,11 +231,8 @@ def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
   let mut out : Array Name := #[]
   let mut seen : NameSet := {}
   for (origin, thm) in thms do
-    -- `.default`-kind (plain `@[grind]`) theorems whose statements are unconditional
-    -- equations also qualify — `List.append_assoc` is registered `.default` and never
-    -- reached the egg path (`reifyLemma` filters the non-equational ones downstream).
     let isEq := match thm.kind with
-      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd | .default _ => true
+      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
       | _ => false
     if isEq then
       if let .decl d := origin then
