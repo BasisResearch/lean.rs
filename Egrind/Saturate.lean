@@ -239,6 +239,11 @@ def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr
   let mut out : Array MatchInst := #[]
   for sub in known do
     unless sub.isApp do continue
+    -- Marker-containing candidates are egg-side match targets only: the Lean matcher
+    -- MATERIALIZES instances, and a `«egrind.proof»` marker in an instantiated argument
+    -- throws unknown-constant out of `unifyPattern`/`inferType` — the crash that killed
+    -- ~180 mathlib files (miscounted as passes by the old error classifier).
+    if hasProofMarker sub then continue
     if let some h := headConst? then
       unless sub.isAppOf h do continue
     let src ← src.fresh
@@ -251,7 +256,7 @@ def ematchEqCond (src : MatchSource) (known : Array Expr) (derived : Array (Expr
       | none => match body.heq? with
         | some (_, l, _, r) => pure (true, l, r)
         | none => return out   -- not equational: nothing to do
-    unless ← unifyPattern lhsPat sub do continue
+    unless ← tryCatchRuntimeEx (unifyPattern lhsPat sub) (fun _ => pure false) do continue
     unless ← dischargeAll mvars derived eqProver? do continue
     let pf := mkAppN src.pf mvars
     let pf? ← if isHEq then
@@ -425,12 +430,16 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
       let mut acc : Array MatchInst := #[]
       for sub in known do
         unless sub.isApp do continue
+        -- Marker candidates are egg-side targets only (see `ematchEqCond`): materializing
+        -- an instance around a `«egrind.proof»` marker throws unknown-constant.
+        if hasProofMarker sub then continue
         let s ← saveState
-        try
-          if ← unifyPattern p sub then
-            acc := acc ++ (← search rest)
-        catch _ => pure ()   -- e.g. a projection over an untyped don't-care: skip this candidate
+        let more ← tryCatchRuntimeEx
+          (do
+            if ← unifyPattern p sub then search rest else pure #[])
+          (fun _ => pure #[])   -- e.g. a projection over an untyped don't-care: skip
         restoreState s
+        acc := acc ++ more
       return acc
   search pats
 
@@ -584,12 +593,17 @@ def ematchRound (thms : List Name) (stored : Array Lean.Meta.Grind.EMatchTheorem
     sources := sources.push (← MatchSource.ofName thm)
   sources := sources ++ (← gatherHypSources)
   for src in sources do
-    out := out ++ (← ematchEqCond src known derived eqProver?)
-    out := out ++ (← try ematchForward src known derived eqProver? catch _ => pure #[])
+    -- Skipping a source on any exception (runtime included) is sound: fewer instances,
+    -- never a wrong one.
+    out := out ++ (← tryCatchRuntimeEx (ematchEqCond src known derived eqProver?)
+      (fun _ => pure #[]))
+    out := out ++ (← tryCatchRuntimeEx (ematchForward src known derived eqProver?)
+      (fun _ => pure #[]))
   for thm in stored do
     -- A malformed-for-us pattern (e.g. a projection over a don't-care of unknown type) throws
     -- mid-match; skipping the theorem is sound (fewer instances, never a wrong one).
-    out := out ++ (← try ematchStored thm known derived eqProver? catch _ => pure #[])
+    out := out ++ (← tryCatchRuntimeEx (ematchStored thm known derived eqProver?)
+      (fun _ => pure #[]))
   return out
 
 /-- egg runaway caps, surfaced as `egrind` tactic options (M4). Each dimension overrides egg's

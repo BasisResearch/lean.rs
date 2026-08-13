@@ -2026,3 +2026,22 @@ ground-decide cache** (`Loop.decideCache` ↔ `Params.decideCache?`).
 
 Suite green (271 jobs). The harness fix lives in /tmp/egrind_corpus/run6.sh (re-create per
 the memory note if evicted: error grep must match kinded errors).
+
+THE MARKER LEAK LOCATED AND FIXED (the dominant mathlib failure class): mathlib v16
+(corrected classifier, session build) measured 140 — v14's "310" was inflated by ~180 files
+whose «egrind.proof» crash counted as PASS under the old `error:`-only grep (verified: every
+sampled "lost" file crashes with `Unknown constant «egrind.proof»` at v77). The thrower: the
+LEAN-SIDE E-MATCHER — `ematchRound`'s `ematchEqCond` call was unguarded, and `unifyPattern`
+against a marker-containing e-class candidate throws unknown-constant out of the whole
+saturation (v36's "markers stay in the match space" was only safe for the EGG-side string
+matchers; the Lean matcher MATERIALIZES instances). Fixes: marker candidates skipped in
+`ematchEqCond` + `ematchStored`'s per-candidate loops; all three E-match source calls
+runtime-exception-safe (skip a source, never kill the round); `unifyPattern`'s fallback
+unification moved to reducible+instances transparency (grind's E-match posture — the
+full-transparency fallback was also the mathlib-scale whnf bomb).
+
+Corpus v81: **105/341 (+3: grind_array recovered, +grind_11690, +grind_cutsat_proof_term_issue;
+zero losses)** — net +11 vs the corrected HEAD baseline 94, sole loss grind_9830 (budget).
+Also landed: `egrind [h]`/`[s.add_comm]` local-name parameters (term-elaborated; bare local
+hyps skip, prop-valued local terms assert as facts — the Unknown-constant param class).
+Suite green (271). Mathlib v17 measures the marker-class recovery at scale next.

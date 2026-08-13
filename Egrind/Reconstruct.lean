@@ -115,7 +115,10 @@ partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
     return true
   if ← checkpointDefEq tryFO then return true
   if ← (try checkpointDefEq tryOffset catch _ => pure false) then return true
-  checkpointDefEq <| isDefEq pat sub
+  -- Fallback unification at reducible+instances transparency (grind's E-match posture):
+  -- full-transparency defeq here unfolds structure-wrapped arithmetic (`UInt8.sub` →
+  -- symbolic `Nat.modCore` WF recursion) past `maxRecDepth` — the mathlib-scale whnf bomb.
+  checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub
 
 /-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
 

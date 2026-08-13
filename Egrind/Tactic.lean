@@ -1429,10 +1429,12 @@ add (`extras`) and the names to erase (`erased`). The grind modifiers (`=`, `←
 select *how* grind E-matches; egrind's matcher decides that from the theorem's shape, so only
 the named declaration matters here. A definition contributes its equation lemmas (grind's
 `grind [f]` unfolding). -/
-def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet × NameSet) := do
+def elabEgrindParams (params : Array Syntax) :
+    TacticM (List Name × NameSet × NameSet × Array (Expr × Expr)) := do
   let mut extras : Array Name := #[]
   let mut erased : NameSet := {}
   let mut casesExtra : NameSet := {}
+  let mut localFacts : Array (Expr × Expr) := #[]   -- (proof, type)
   for p in params do
     let alt := if p.getKind == ``Lean.Parser.Tactic.grindParam then p[0] else p
     match alt.getKind with
@@ -1442,20 +1444,37 @@ def elabEgrindParams (params : Array Syntax) : TacticM (List Name × NameSet × 
       let t := alt[alt.getNumArgs - 1]
       match paramHeadIdent? t with
       | some id =>
-        let n ← realizeGlobalConstNoOverload id
-        match ← getConstInfo n with
-        | .defnInfo _ => extras := extras ++ ((← getEqnsFor? n).getD #[n])
-        | .inductInfo info =>
-          -- `grind [I]` on an inductive adds its intro rules: the constructors become
-          -- facts/rules (`Foo.one : Foo 1` seeds `Foo 1 = True`) — and on an inductive
-          -- *predicate* it also enables case-splitting its hypotheses (grind's behavior;
-          -- `HasType.det` needs the `h₂` inversion, not just the intro rules).
-          extras := extras ++ info.ctors.toArray
-          if ← isInductivePredicate n then casesExtra := casesExtra.insert n
-        | _           => extras := extras.push n
+        let n? ← try pure (some (← realizeGlobalConstNoOverload id)) catch _ => pure none
+        match n? with
+        | some n =>
+          match ← getConstInfo n with
+          | .defnInfo _ => extras := extras ++ ((← getEqnsFor? n).getD #[n])
+          | .inductInfo info =>
+            -- `grind [I]` on an inductive adds its intro rules: the constructors become
+            -- facts/rules (`Foo.one : Foo 1` seeds `Foo 1 = True`) — and on an inductive
+            -- *predicate* it also enables case-splitting its hypotheses (grind's behavior;
+            -- `HasType.det` needs the `h₂` inversion, not just the intro rules).
+            extras := extras ++ info.ctors.toArray
+            if ← isInductivePredicate n then casesExtra := casesExtra.insert n
+          | _           => extras := extras.push n
+        | none =>
+          -- A *local* name (`grind [h]`, `grind [s.add_comm]`): grind accepts these. A bare
+          -- local hypothesis is already a fact/matcher input — skip silently; a prop-valued
+          -- term on locals is asserted as an extra fact before the run.
+          let fact? ← try
+            withMainContext do
+              let e ← Elab.Term.elabTermEnsuringType t none
+              Elab.Term.synthesizeSyntheticMVarsNoPostponing
+              let e ← instantiateMVars e
+              if e.isFVar then pure none
+              else
+                let ty ← instantiateMVars (← inferType e)
+                if ← Meta.isProp ty then pure (some (e, ty)) else pure none
+          catch _ => pure none
+          if let some f := fact? then localFacts := localFacts.push f
       | none => logWarningAt p m!"egrind: ignoring parameter (cannot extract a constant name)"
     | _ => pure ()   -- anchors (`#hex`) and anything else: no egrind counterpart
-  return (extras.toList, erased, casesExtra)
+  return (extras.toList, erased, casesExtra, localFacts)
 
 /-- Shared evaluator for `egrind` and `egrind?`: elaborate the grind-surface config, map the
 solver toggles, split controls, and egg caps, collect the bracket parameters, and run
@@ -1467,13 +1486,19 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
   let en : Enabled :=
     { order := c.order, ac := c.ac, ring := c.ring, linarith := c.linarith, lia := c.lia }
   let onlyLocal := !stx[2].isNone
-  let (extras, erased, casesExtra) ←
-    if stx[3].isNone then pure (([], {}, {}) : List Name × NameSet × NameSet)
+  let (extras, erased, casesExtra, localFacts) ←
+    if stx[3].isNone then
+      pure (([], {}, {}, #[]) : List Name × NameSet × NameSet × Array (Expr × Expr))
     else elabEgrindParams stx[3][1].getSepArgs
   -- M6: grind's normalization context, built once per call (grind builds it per goal too).
   let normCtx ← Lean.Meta.Grind.getSimpContext c.toConfig
   let normProcs ← Lean.Meta.Grind.getSimprocs
-  let goal ← getMainGoal
+  let mut goal ← getMainGoal
+  -- Local-term parameters (`egrind [s.add_comm]`) assert as hypotheses up front.
+  for (pf, ty) in localFacts do
+    goal ← goal.assert `hparam ty pf
+    let (_, g) ← goal.intro1P
+    goal := g
   let origGoal ← goal.withContext do instantiateMVars (← goal.getType)
   let p : Params := {
     caps := caps, en := en, onlyLocal := onlyLocal, extras := extras, erased := erased,
