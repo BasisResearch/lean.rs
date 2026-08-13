@@ -1941,3 +1941,10 @@ mirrored fact as a hypothesis (Eq.mp/mpr + contraposition wrappers), M6-normaliz
 presence check (the recurring-loop discipline, fourth application). Composed with the
 prop-eq em split, the negated-iff refutation shape closes end-to-end: egg's prop-level merges
 now cross to the integer solvers through the local context.
+
+Corpus v77: **116/341 strict — session high** (+grind_list_drop_take, a long-standing
+heartbeat file closed by the accumulated mechanisms; zero losses). Timeout band elevated
+(~22–30 across recent sweeps vs the 15 baseline) and persists across gates/reverts — solo
+probes stay clean, so machine-state drift after many hours of continuous 8-way load is
+suspected alongside code cost; the next mathlib measure arbitrates at scale. Session arc:
+corpus 48 → 116, mathlib 92 → 310.
