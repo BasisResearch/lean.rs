@@ -1929,3 +1929,8 @@ the em split now fires and ONE branch closes via egg. Residue: the second branch
 (¬(toNat=0) + prop-eq → ¬(z≥1) → z ≤ 0 → toNat_cases → both cases contradict the diseq) —
 verify the branch's cutsat feed sees the negated-ord `¬(1 ≤ z)` and the toNat Or split
 happens under the capped branch budget. One trace of branch 2's cutsat-sees line answers it.
+
+Corpus v75: **115/341 held, timeouts 15** — the prop-eq em split gated to refutation mode
+keeps the new capability at baseline cost (tn0's split fires; its branch-2 chain remains the
+recorded probe). Standing: 115 strict / ~134 modulo texts corpus, 310/1,039 mathlib, both
+records; cadence continues on the FINDINGS priority queue.
