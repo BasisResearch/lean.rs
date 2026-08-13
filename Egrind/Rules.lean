@@ -107,13 +107,37 @@ def reifyEqType (ruleName : String) (ty : Expr) (rstate : ReifyState) :
     let (rpat, rstate) ← ReifyM.run (reifyWith patVar? (some instVarRhs?) rhs) rstate
     return (some (ruleName, lpat.render, rpat.render), rstate)
 
+/-- Global `reifyLemma` memo (M15): whether (and how) a declaration reifies to an egg rule
+depends only on its immutable statement, and the rendering is content-derived — but the DB
+gathers re-reified every relevant theorem per goal per round, the dominant mathlib-scale
+whnf cost (arbitrary env statements get telescoped/`isProp`d). One entry per declaration,
+process-lifetime. -/
+initialize reifyLemmaCache : IO.Ref (Std.HashMap Name (Option (String × String × String))) ←
+  IO.mkRef {}
+
 /-- Reify an equational theorem `name : ∀ xs, lhs = rhs` into an egg rewrite `(ruleName, lhsPat,
 rhsPat)`. Returns `none` if the theorem is not an unconditional equation or does not reify. -/
 def reifyLemma (name : Name) : MetaM (Option (String × String × String)) := do
+  if let some r := (← reifyLemmaCache.get)[name]? then return r
   let info ← getConstInfo name
-  try
-    return (← reifyEqType name.toString info.type {}).1
-  catch _ => return none   -- e.g. a variable-headed application: not egg-expressible
+  let r ← try
+    pure (← reifyEqType name.toString info.type {}).1
+  catch _ => pure none   -- e.g. a variable-headed application: not egg-expressible
+  reifyLemmaCache.modify (·.insert name r)
+  return r
+
+/-- Pattern-head memo (M15), keyed by the patterns' expression hashes: the head-symbol sets
+drive DB activation and were recomputed per theorem per gather call. A hash collision only
+mis-activates a rule (soundness untouched — instances still carry closed proofs). -/
+initialize patSymsCache : IO.Ref (Std.HashMap UInt64 NameSet) ← IO.mkRef {}
+
+/-- The union of application-head constants across an E-match theorem's stored patterns. -/
+def patSymsOf (thm : Lean.Meta.Grind.EMatchTheorem) : BaseIO NameSet := do
+  let key := thm.patterns.foldl (fun h p => mixHash h p.hash) 7
+  if let some s := (← patSymsCache.get)[key]? then return s
+  let s := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
+  patSymsCache.modify (·.insert key s)
+  return s
 
 /-- `!=` unfolds to `!(a == b)` definitionally; no core lemma states it, so egrind carries
 its own (an egg rule that lets `bne` collapse through the `==`/`not` machinery). -/
@@ -184,21 +208,56 @@ def builtinLemmas : List Name :=
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]
 
+/-- Per-head DB frequency (M15): how many E-match theorems mention each application head in
+their patterns. Ubiquitous heads (`LE.le` in a mathlib env: thousands) activate rule floods;
+the rarity-prioritized cap below uses this to keep the specific rules. Computed once per
+process from the memoized pattern-head sets. -/
+initialize headFreqCache : IO.Ref (Option (Std.HashMap Name Nat)) ← IO.mkRef none
+
+def headFreqs : MetaM (Std.HashMap Name Nat) := do
+  if let some m := (← headFreqCache.get) then return m
+  let thms ← allEMatchTheorems
+  let mut m : Std.HashMap Name Nat := {}
+  for (_, thm) in thms do
+    for h in (← patSymsOf thm).toList do
+      m := m.insert h ((m.getD h 0) + 1)
+  headFreqCache.set (some m)
+  return m
+
 /-- One-pass gathering (M15): the goal-relevant equational lemma names, conditional/forward
 lemma names, and stored-pattern theorems, from a **single** scan of the ~10K-entry DB (three
 separate scans per goal were a measured per-goal cost). -/
 def gatherAllRelevant (knownHeads : NameSet) :
     MetaM (List Name × List Name × Array Lean.Meta.Grind.EMatchTheorem) := do
   let thms ← allEMatchTheorems
+  -- Rarity-prioritized candidate order + processing cap (M15): a ubiquitous head (`LE.le`
+  -- at mathlib scale) can activate thousands of candidates, and classification (reify) per
+  -- candidate is the measured first-gather whnf burn. Score by the rarest goal-shared
+  -- pattern head, process the most specific 512, log the truncation (no silent caps).
+  let freqs ← headFreqs
+  let mut cands : Array ((Lean.Meta.Grind.Origin × Lean.Meta.Grind.EMatchTheorem) × Nat) := #[]
+  for (origin, thm) in thms do
+    let patSyms ← patSymsOf thm
+    -- A head absent from the (per-process, possibly stale) frequency map is a NEWLY tagged
+    -- lemma — treat it as rarest (priority 1), never drop it (the frozen-map drop bug).
+    let mut score : Nat := 1000000
+    let mut shared := false
+    for h in patSyms.toList do
+      if knownHeads.contains h then
+        shared := true
+        score := min score (freqs.getD h 1)
+    if shared then
+      cands := cands.push ((origin, thm), score)
+  let sorted := cands.qsort (fun a b => a.2 < b.2)
+  if sorted.size > 512 then
+    trace[Egrind] "DB gather capped: processing 512 of {sorted.size} candidates (rarity-ordered)"
   let mut eqs : Array Name := #[]
   let mut conds : Array Name := #[]
   let mut stored : Array Lean.Meta.Grind.EMatchTheorem := #[]
   let mut seenEq : NameSet := {}
   let mut seenCond : NameSet := {}
   let mut seenStored : Std.HashSet Name := {}
-  for (origin, thm) in thms do
-    let patSyms := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
-    unless patSyms.any (knownHeads.contains ·) do continue
+  for ((origin, thm), _) in sorted.toSubarray 0 (min sorted.size 512) do
     let .decl d := origin | continue
     let isEqKind := match thm.kind with
       | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
@@ -224,11 +283,13 @@ def gatherAllRelevant (knownHeads : NameSet) :
   return (eqs.toList, conds.toList, stored)
 
 /-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
-declaration shares an application head with the goal. Returns their declaration names, to be
-reified like any other lemma. -/
+declaration shares an application head with the goal — **rarity-ordered** (M15): a theorem's
+score is the DB frequency of its rarest goal-shared pattern head, ascending, so callers can
+cap the flood a ubiquitous head activates while keeping the specific rules. -/
 def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
   let thms ← allEMatchTheorems
-  let mut out : Array Name := #[]
+  let freqs ← headFreqs
+  let mut out : Array (Name × Nat) := #[]
   let mut seen : NameSet := {}
   for (origin, thm) in thms do
     let isEq := match thm.kind with
@@ -237,11 +298,17 @@ def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
     if isEq then
       if let .decl d := origin then
         unless seen.contains d do
-          let patSyms := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
-          if patSyms.any (goalSyms.contains ·) then
-            out := out.push d
+          let patSyms ← patSymsOf thm
+          let mut score : Nat := 1000000
+          let mut shared := false
+          for h in patSyms.toList do
+            if goalSyms.contains h then
+              shared := true
+              score := min score (freqs.getD h 1)
+          if shared then
+            out := out.push (d, score)
             seen := seen.insert d
-  return out.toList
+  return ((out.qsort (fun a b => a.2 < b.2)).map (·.1)).toList
 
 /-- Goal-relevant `@[grind]` theorems the **egg-rewrite** path *can't* take — i.e. conditional
 equations (`H → l = r`) and forward rules (`→`) — to be E-matched in Lean by the saturation loop
@@ -262,7 +329,7 @@ def gatherGrindMatchLemmas (goalSyms : NameSet) : MetaM (List Name) := do
     if relevantKind then
       if let .decl d := origin then
         unless seen.contains d do
-          let patSyms := thm.patterns.foldl (init := ({} : NameSet)) fun s p => s.union (appHeads p)
+          let patSyms ← patSymsOf thm
           if patSyms.any (goalSyms.contains ·) then
             if (← reifyLemma d).isNone then
               out := out.push d

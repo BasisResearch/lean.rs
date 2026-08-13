@@ -656,13 +656,21 @@ def Loop.refreshRules (st : Loop) : MetaM Loop := do
     -- One DB scan over the union of heads (a per-term scan re-walked the ~10K-theorem DB
     -- `known.size` times per round — the dominant per-goal cost before this).
     let heads := st.known.foldl (fun s e => s.union (appHeads e)) ({} : NameSet)
-    for n in (← gatherGrindEqLemmas heads) do lemmaNames := lemmaNames.push n
+    -- Rarity-ordered gather + cap (M15): a ubiquitous head (`LE.le` at mathlib scale)
+    -- activates hundreds of rules; installing them all costs the gather AND the egg
+    -- saturation. Keep the most specific 256; log the truncation (no silent caps).
+    let gathered ← gatherGrindEqLemmas heads
+    let keep := gathered.take 256
+    if gathered.length > 256 then
+      trace[Egrind] "rule gather capped: keeping 256 of {gathered.length} (rarity-ordered)"
+    for n in keep do lemmaNames := lemmaNames.push n
   let mut names := st.ruleNames
   let mut changed := false
   for n in lemmaNames do
     if st.erased.contains n then continue
     unless names.contains n do names := names.insert n; changed := true
   if changed then
+    trace[Egrind.debug] "refreshRules: {names.size} rule name(s)"
     let mut rs ← buildRuleSet names.toList
     -- Local ∀-equation hypotheses ride along on every install (`set_rules` replaces the set).
     for (n, l, r) in st.hypRules do

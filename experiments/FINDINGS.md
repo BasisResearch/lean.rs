@@ -2054,3 +2054,17 @@ marker-crashes miscounted as passes; honest state is **~135-140 with a 260-file 
 class (139 whnf timeouts + 121 contained internal-limits) as the dominant failure mass** —
 ~60% of all mathlib failures are now COST, not reasoning. M15 is the payoff lever; the
 whnf-burn profile on the marker-class repro (AddConstMap) is the entry point.
+
+M15 DB-gather memoization + rarity caps LANDED (corpus-neutral: v82/v83 = 105/341, identical
+pass-set; suite green 271): `reifyLemma` results memoized per declaration (process-lifetime —
+statements are immutable, renderings content-derived), pattern-head sets memoized by pattern
+hash, per-head DB frequencies computed once, and both gathers rarity-ordered (score = DB
+frequency of the rarest goal-shared pattern head) with caps: 256 installed egg rules
+(refreshRules), 512 processed candidates (gatherAllRelevant), truncation traced. The
+AddConstMap mathlib repro: 875 installed rules → 318; at a 3.2M budget the goal now runs to
+completion and fails CLEANLY as a coverage gap (AddConstMapClass lemma chaining), so the
+heartbeat class decomposes into recoverable-coverage + genuine-cost. Gotchas: heads newly
+tagged after the frequency map froze must default to RAREST (priority 1), never drop — the
+frozen-map `getD 1000000` default silently filtered every locally-`@[grind]`-tagged lemma
+(caught by the suite's M1). And tactic-position `set_option maxHeartbeats` does NOT update
+the command budget — probe budgets must wrap the declaration.

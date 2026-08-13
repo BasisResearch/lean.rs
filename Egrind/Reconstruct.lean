@@ -118,7 +118,15 @@ partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
   -- Fallback unification at reducible+instances transparency (grind's E-match posture):
   -- full-transparency defeq here unfolds structure-wrapped arithmetic (`UInt8.sub` →
   -- symbolic `Nat.modCore` WF recursion) past `maxRecDepth` — the mathlib-scale whnf bomb.
-  checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub
+  -- Per-pair budget (M15): matching runs over sources × candidates; one pathological pair
+  -- (set-membership unfolding, `Ico`/`setOf` chains) must cost its own small budget, not
+  -- the command's — the 260-file mathlib heartbeat class is this product left unbounded.
+  let hb ← IO.getNumHeartbeats
+  tryCatchRuntimeEx
+    (withTheReader Core.Context (fun ctx => {
+        ctx with maxHeartbeats := 2000 * 1000, initHeartbeats := hb }) do
+      checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub)
+    (fun _ => pure false)
 
 /-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
 
