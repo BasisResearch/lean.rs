@@ -1934,3 +1934,10 @@ Corpus v75: **115/341 held, timeouts 15** — the prop-eq em split gated to refu
 keeps the new capability at baseline cost (tn0's split fires; its branch-2 chain remains the
 recorded probe). Standing: 115 strict / ~134 modulo texts corpus, 310/1,039 mathlib, both
 records; cadence continues on the FINDINGS priority queue.
+
+toNat-iff class CLOSED (tn0 + grind_cutsat_nat_eq 5 → 3): **eager prop-equality propagation**
+(grind's iff propagator) — a hypothesis `(A) = (B)` with `A`/`¬A`/`B`/`¬B` present yields the
+mirrored fact as a hypothesis (Eq.mp/mpr + contraposition wrappers), M6-normalized before the
+presence check (the recurring-loop discipline, fourth application). Composed with the
+prop-eq em split, the negated-iff refutation shape closes end-to-end: egg's prop-level merges
+now cross to the integer solvers through the local context.

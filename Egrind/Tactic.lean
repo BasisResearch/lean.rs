@@ -267,6 +267,65 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     let goal ← goal.clear fid
     egrindCore goal p splits resolved
     return
+  -- 2a-pre′. **Eager prop-equality propagation** (grind's iff propagator): a hypothesis
+  -- `(A) = (B)` with `A`/`¬A`/`B`/`¬B` present yields the mirrored fact — the integer
+  -- solvers read only the local context, and egg's prop-level merge cannot cross to them
+  -- (`(z ≥ 1) ~ False` never became the ord fact `¬(z ≥ 1)`). New-fact gating terminates.
+  do
+    let props ← goal.withContext do
+      let mut tys : Array Expr := #[]
+      for ldecl in ← getLCtx do
+        unless ldecl.isImplementationDetail do
+          tys := tys.push (← instantiateMVars ldecl.type)
+      let mut out : Array (Expr × Expr) := #[]
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        let ty ← instantiateMVars ldecl.type
+        let some (u, a, b) := ty.eq? | continue
+        unless u.isProp do continue
+        for ldecl2 in ← getLCtx do
+          if ldecl2.isImplementationDetail then continue
+          let ty2 ← instantiateMVars ldecl2.type
+          let pf? ← try
+            if ty2 == a then
+              -- A → B via h ▸
+              pure (some (b, ← mkAppM ``Eq.mp #[ldecl.toExpr, ldecl2.toExpr]))
+            else if ty2 == b then
+              pure (some (a, ← mkAppM ``Eq.mpr #[ldecl.toExpr, ldecl2.toExpr]))
+            else if ty2.isAppOfArity ``Not 1 && ty2.appArg! == a then
+              let nb ← withLocalDeclD `hb b fun hb => do
+                mkLambdaFVars #[hb] (mkApp ldecl2.toExpr (← mkAppM ``Eq.mpr #[ldecl.toExpr, hb]))
+              pure (some (mkNot b, nb))
+            else if ty2.isAppOfArity ``Not 1 && ty2.appArg! == b then
+              let na ← withLocalDeclD `ha a fun ha => do
+                mkLambdaFVars #[ha] (mkApp ldecl2.toExpr (← mkAppM ``Eq.mp #[ldecl.toExpr, ha]))
+              pure (some (mkNot a, na))
+            else pure none
+          catch _ => pure none
+          if let some (fty, pf) := pf? then
+            -- Normalize like the M6 pass will, so the presence check matches the *asserted*
+            -- forms (the raw form re-asserts every recursion — the recurring loop).
+            let mut fty := fty
+            let mut pf := pf
+            if let some (nctx', nprocs') := p.norm? then
+              let (r, _) ← Meta.simp fty nctx' nprocs'
+              if let some rp := r.proof? then
+                if r.expr != fty then
+                  pf ← mkAppM ``Eq.mp #[rp, pf]
+                  fty := r.expr
+            if fty.isConstOf ``True then continue
+            unless tys.contains fty || (out.map (·.1)).contains fty do
+              out := out.push (fty, pf)
+      pure out
+    if props.size > 0 then
+      trace[Egrind] "asserting {props.size} prop-equality propagation fact(s)"
+      let mut goal := goal
+      for (fty, pf) in props do
+        goal ← goal.assert `hpe fty pf
+        let (_, g) ← goal.intro1P
+        goal := g
+      egrindCore goal p splits resolved
+      return
   -- 2a-pre. **Eager constructor-equality injection** (grind's assertInjEqs): a hypothesis
   -- `C a… = C b…` (same constructor) decomposes into component equalities via the ctor's
   -- `injEq` — `[a+c] = [5-c]` must reach cutsat as `a+c = 5-c`, and the integer solvers
