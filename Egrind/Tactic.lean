@@ -283,6 +283,14 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         let ty ← instantiateMVars ldecl.type
         let some (u, a, b) := ty.eq? | continue
         unless u.isProp do continue
+        -- Arith-crossing gate: propagate only when a side is ord-shaped — the pass exists
+        -- to carry egg's prop merges to the integer solvers; ungated the lctx² scan doubled
+        -- the timeout tail (15 → 28 at v76).
+        let ordShaped (e : Expr) : Bool :=
+          e.isAppOfArity ``LE.le 4 || e.isAppOfArity ``LT.lt 4
+            || (e.isAppOfArity ``Not 1 &&
+                (e.appArg!.isAppOfArity ``LE.le 4 || e.appArg!.isAppOfArity ``LT.lt 4))
+        unless ordShaped a || ordShaped b do continue
         for ldecl2 in ← getLCtx do
           if ldecl2.isImplementationDetail then continue
           let ty2 ← instantiateMVars ldecl2.type
