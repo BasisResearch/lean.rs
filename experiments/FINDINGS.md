@@ -1914,3 +1914,10 @@ repro: the mpr branch's `z.toNat ≠ 0` Nat diseq must reach cutsat's Int side; 
 trace whether `collectACHyps`' diseq for a Nat pair feeds through `processNewDiseq`'s
 Nat path — `trace.Egrind.debug` shows "cutsat fed diseq" lines; if the Nat diseq is absent,
 image it through the Nat→Int bridge like the eq facts, or feed `Int.ofNat`-wrapped sides).
+
+tn0 refined once more: BOTH iff directions close in isolation (`z ≤ 0 → z.toNat = 0` core:
+cutsat sees the diseq AND its Int image — the bridge covers diseqs; the mp direction closed
+earlier) — yet the composed iff still fails. The ∧/↔-split branch states must differ from
+the isolated repros (seeded-fact or by_contra interplay across the split). NEXT: trace the
+mpr branch's actual lctx inside the composed goal vs the isolated core (one DBG of the
+branch hypotheses at egrindCore entry answers it).
