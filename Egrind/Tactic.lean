@@ -51,6 +51,10 @@ def findDestructHyp (goal : MVarId) : MetaM (Option FVarId) := goal.withContext 
       if declName == ``True then continue   -- nothing to expose
       if let some (.inductInfo info) := env.find? declName then
         if info.ctors.length == 0 then return some ldecl.fvarId
+        -- Fixed-width types the M12 site bridge owns must not be eagerly destructured: the
+        -- `⟨val, isLt⟩` spelling duplicates every bridged fact under a second atom identity
+        -- (and drags the `isLt` proof into reification).
+        if fixedWidthTypes.contains declName then continue
         if info.ctors.length == 1 && !info.isRec &&
             (casesTypes.isEagerSplit declName || Lean.Meta.Grind.isBuiltinEagerCases declName) then
           return some ldecl.fvarId
@@ -94,10 +98,41 @@ structure Params where
   recursions skip them without rebuilding + re-normalizing the facts — the scans ran on
   every branch of every recursion, a measured mathlib-scale tax. -/
   seeded? : Option (IO.Ref (Std.HashSet Expr)) := none
+  /-- Cross-round ground-decision cache (M15): closed props' decide results are context-free,
+  so one tactic call shares a single cache across rounds AND split branches. -/
+  decideCache? : Option (IO.Ref (Std.HashMap Expr (Option (Bool × Expr)))) := none
   /-- The goal as the user wrote it, for error reporting — normalization/`by_contra` may have
   rewritten the live goal into a shape (`False`, a normal form) that would make the failure
   message unrecognizable. -/
   origGoal? : Option Expr := none
+
+/-- A split branch's seeded-sites ref: a fresh ref SNAPSHOTTING the parent's state. Pre-split
+sites stay marked (their facts are inherited by every branch — re-deriving them per branch was
+pure waste, the grind_9830 budget overrun), while sites seeded inside one branch stay
+per-branch (a sibling's fresh context never saw those facts — the v60 leak). -/
+def branchSeeded (p : Params) : TacticM (Option (IO.Ref (Std.HashSet Expr))) := do
+  match p.seeded? with
+  | some ref => pure (some (← IO.mkRef (← ref.get)))
+  | none => pure (some (← IO.mkRef {}))
+
+/-- Normalize a fact's type with grind's pipeline, composing the rewrite into the proof.
+Runtime-safe: a simp recursion bomb (`Simp.Arith` atom comparison can send `isDefEq` through
+structure-wrapped fixed-width arithmetic — `UInt8.sub` → `Nat.modCore` WF recursion on
+symbolic args, past `maxRecDepth`) degrades to "unnormalized", never a dead goal. -/
+def normFactSafe (nctx : Simp.Context) (nprocs : Simp.SimprocsArray) (pf fty : Expr) :
+    MetaM (Expr × Expr) :=
+  tryCatchRuntimeEx
+    (do
+      let (r, _) ← Meta.simp fty nctx nprocs
+      if r.expr != fty then
+        match r.proof? with
+        | some rp => return (← mkAppM ``Eq.mp #[rp, pf], r.expr)
+        -- `proof? = none` is a DEFINITIONAL rewrite (rfl-simp), not "unchanged": the type
+        -- still moved. Ignoring it desynchronizes the presence check from the M6-normalized
+        -- hypothesis, and the derivation re-asserts every round (the grind_9830 loop).
+        | none => return (← mkExpectedTypeHint pf r.expr, r.expr)
+      pure (pf, fty))
+    (fun _ => pure (pf, fty))
 
 /-- Close `goal`: run grind's refutation preamble (intro/destructure/negation-pushing/modus
 ponens), the vendored theory solvers, the egg saturation core, then — if all fail — a
@@ -106,6 +141,17 @@ remaining split budget for this branch (grind's `Config.splits`); `resolved` the
 split on (grind's `markCaseSplitAsResolved`). -/
 partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     (resolved : Array Expr := #[]) : TacticM Unit := do
+  -- **Runtime containment** (SAFETY.md discipline): defeq/whnf on structure-wrapped
+  -- fixed-width arithmetic (`UInt8.sub` → symbolic `Nat.modCore` WF unfolding) can blow
+  -- `maxRecDepth` from many call sites — and the *site* varies run to run with egg's
+  -- iteration order. Convert any escaped runtime exception into a regular tactic failure,
+  -- so a recursion bomb fails the goal instead of killing elaboration.
+  tryCatchRuntimeEx (egrindCoreGo goal p splits resolved)
+    (fun e => do
+      if e.isRuntime then throwError "egrind: internal limit reached ({e.toMessageData})"
+      else throw e)
+where egrindCoreGo (goal : MVarId) (p : Params) (splits : Nat)
+    (resolved : Array Expr) : TacticM Unit := do
 
   -- M3: grind's vendored theory solvers on the egg-backed shim (Order, AC, CommRing, linarith, cutsat).
   -- Each is gated by an `Enabled` flag (grind's `-order`/`-ac`/`-ring`/`-linarith`/`-lia` parity).
@@ -202,7 +248,13 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         let ty ← instantiateMVars (← fid.getDecl).type
         if keepShape ty then return none
         unless ← isProp ty do return none
-        let (r, _) ← Meta.simp ty ctx procs
+        -- Runtime-safe: `Simp.Arith` can send `isDefEq`/`whnf` through structure-wrapped
+        -- fixed-width arithmetic (`UInt8.sub` → symbolic `Nat.modCore` WF unfolding, past
+        -- `maxRecDepth`) — degrade to "not normalized", never a dead goal.
+        let r? ← tryCatchRuntimeEx
+          (do let (r, _) ← Meta.simp ty ctx procs; pure (some r))
+          (fun _ => pure none)
+        let some r := r? | return none
         if r.expr == ty then return none
         pure (some r)
       if let some r := r? then
@@ -229,6 +281,28 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       trace[Egrind] "normalized goal/hypotheses (grind normExt + simprocs)"
       egrindCore goal p splits resolved
       return
+  -- 1a′. **Eager closed substitution** (grind's eq-internalization effect): a hypothesis
+  -- `x = e` / `e = x` with `x` a local variable and `e` CLOSED (no fvars) substitutes, so
+  -- type-level occurrences ground — `n : Fin (p + 1)` with `hp : p = 1` becomes `n : Fin 2`,
+  -- whose bounds/`OfNat` images the fixed-width bridge then evaluates. Closed-only keeps
+  -- general goals' atom structure untouched; each subst removes a variable, so it terminates.
+  do
+    let subst? ← goal.withContext do
+      (← getLCtx).findDeclM? fun ldecl => do
+        if ldecl.isImplementationDetail then return none
+        let ty ← instantiateMVars ldecl.type
+        let some (_, l, r) := ty.eq? | return none
+        if l.isFVar && !r.hasFVar && !r.hasExprMVar && !r.isFVar then
+          return some ldecl.fvarId
+        if r.isFVar && !l.hasFVar && !l.hasExprMVar && !l.isFVar then
+          return some ldecl.fvarId
+        return none
+    if let some fid := subst? then
+      let goal? ← try pure (some (← Lean.Meta.subst goal fid)) catch _ => pure none
+      if let some goal' := goal? then
+        trace[Egrind] "substituted a closed-equality hypothesis"
+        egrindCore goal' p splits resolved
+        return
   -- 1b. push a top-level hypothesis negation inward: `¬(A ∨ B) ↦ ¬A ∧ ¬B`, `¬(A ∧ B) ↦
   -- ¬A ∨ ¬B`, `¬∃ ↦ ∀¬`, `¬∀ ↦ ∃¬` (classical), `¬¬A ↦ A` — the shapes `by_contra` and
   -- nested logic leave behind. Each rewrite pushes the `¬` strictly inward (or removes it),
@@ -316,11 +390,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
             let mut fty := fty
             let mut pf := pf
             if let some (nctx', nprocs') := p.norm? then
-              let (r, _) ← Meta.simp fty nctx' nprocs'
-              if let some rp := r.proof? then
-                if r.expr != fty then
-                  pf ← mkAppM ``Eq.mp #[rp, pf]
-                  fty := r.expr
+              let (pf', fty') ← normFactSafe nctx' nprocs' pf fty
+              pf := pf'; fty := fty'
             if fty.isConstOf ``True then continue
             unless tys.contains fty || (out.map (·.1)).contains fty do
               out := out.push (fty, pf)
@@ -385,11 +456,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           let mut cty := cty
           let mut cpf := cpf
           if let some (nctx', nprocs') := p.norm? then
-            let (r, _) ← Meta.simp cty nctx' nprocs'
-            if let some rp := r.proof? then
-              if r.expr != cty then
-                cpf ← mkAppM ``Eq.mp #[rp, cpf]
-                cty := r.expr
+            let (cpf', cty') ← normFactSafe nctx' nprocs' cpf cty
+            cpf := cpf'; cty := cty'
           if cty.isConstOf ``True then continue
           if !tys.contains cty && !(out.map (·.1)).contains cty then
             out := out.push (cty, cpf)
@@ -465,11 +533,13 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       let mut fresh : Array (Expr × Expr) := #[]
       for (img, ity) in cands do
         let (r, _) ← Meta.simp ity nctx nprocs
-        let (img, ity) ← match r.proof? with
-          | some rp =>
-            if r.expr == ity then pure (img, ity)
-            else pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
-          | none => pure (img, ity)
+        let (img, ity) ← do
+          if r.expr != ity then
+            match r.proof? with
+            | some rp => pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
+            -- definitional rewrite: the type still moved (see `normFactSafe`)
+            | none => pure (← mkExpectedTypeHint img r.expr, r.expr)
+          else pure (img, ity)
         if r.expr.isConstOf ``True then continue
         unless tys.contains ity || (fresh.map (·.2)).contains ity do
           fresh := fresh.push (img, ity)
@@ -483,15 +553,12 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         goal := g
       egrindCore goal p splits resolved
       return
-  -- 2a‴ (M12). **Fixed-width → Nat bridge**: `UIntN`/`USize` facts mirror through `toNat`
-  -- (`le_iff_toNat_le`/`lt_iff_toNat_lt` are `.rfl`-iffs; `toNat_inj` carries `=`/`≠`), the
-  -- `toNat_add/mul/…` homomorphism rules rewrite the images into `… % 2^w` form, and the
-  -- div/mod + Nat→Int machinery finishes in the integer solvers. New-fact gating terminates.
+  -- 2a‴ (M12). **Fixed-width → Nat/Int bridge**: `Fin`/`UIntN`/`USize`/`BitVec`/`IntN`
+  -- facts mirror through their integer projection (`le_iff_toNat_le`-family iffs; the inj
+  -- iff carries `=`/`≠`), the site block below constrains the images, and the div/mod +
+  -- Nat→Int machinery finishes in the integer solvers. New-fact gating terminates.
   if let some (nctx2, nprocs2) := p.norm? then
     let uimages ← goal.withContext do
-      let uintTys : List (Name × Name) :=   -- (type, toNat-namespace)
-        [(``UInt8, ``UInt8), (``UInt16, ``UInt16), (``UInt32, ``UInt32),
-         (``UInt64, ``UInt64), (``USize, ``USize)]
       let mkIff2 (lem : Name) (pf : Expr) (ty : Expr) : MetaM (Option Expr) := do
         let iff ← mkConstWithFreshMVarLevels lem
         let (args, _, iffTy) ← forallMetaTelescope (← inferType iff)
@@ -513,20 +580,56 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           | (``Ne, #[t, _, _]) => some (t, 3)
           | (``Not, #[q]) => match q.getAppFnArgs with
             | (``Eq, #[t, _, _]) => some (t, 3)
+            -- negated comparisons (`by_contra` on an ord goal): no fixed-width type has a
+            -- `not_le` norm lemma, so the `¬` survives to here — mirror it by contraposition
+            | (``LE.le, #[t, _, _, _]) => some (t, 4)
+            | (``LT.lt, #[t, _, _, _]) => some (t, 5)
             | _ => none
           | _ => none
         let some (t, k) := sideTy? | continue
-        -- `UIntN`/`USize` are constants; `BitVec n` is an application — both bridge (M13's
-        -- `toNat` tier reuses this block with BitVec's `le_def`/`lt_def`).
-        let ns? : Option (Name × Bool) := match t with
-          | .const tn _ => (uintTys.find? (·.1 == tn)).map fun (_, ns) => (ns, false)
-          | _ => if t.isAppOf ``BitVec then some (``BitVec, true) else none
-        let some (ns, isBv) := ns? | continue
+        -- `UIntN`/`USize`/`IntN` are constants; `BitVec n`/`Fin n` are applications — all
+        -- bridge through their integer projection (toNat / toInt / val). Entries carry the
+        -- concrete lemma names: (le-iff, lt-iff, projection, inj-iff).
+        let info? : Option (Name × Name × Name × Name) := match t with
+          | .const tn _ =>
+            if [``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize].contains tn then
+              some (tn ++ `le_iff_toNat_le, tn ++ `lt_iff_toNat_lt, tn ++ `toNat, tn ++ `toNat_inj)
+            else if [``Int8, ``Int16, ``Int32, ``Int64, ``ISize].contains tn then
+              some (tn ++ `le_iff_toInt_le, tn ++ `lt_iff_toInt_lt, tn ++ `toInt, tn ++ `toInt_inj)
+            else none
+          | _ =>
+            if t.isAppOf ``BitVec then
+              some (``BitVec.le_def, ``BitVec.lt_def, ``BitVec.toNat, ``BitVec.toNat_inj)
+            else if t.isAppOf ``Fin then
+              some (``Fin.le_def, ``Fin.lt_def, ``Fin.val, ``Fin.val_inj)
+            else none
+        let some (leLem, ltLem, projC, injLem) := info? | continue
         let img? ← match k with
-          | 0 => mkIff2 (if isBv then ns ++ `le_def else ns ++ `le_iff_toNat_le) pf ty
-          | 1 => mkIff2 (if isBv then ns ++ `lt_def else ns ++ `lt_iff_toNat_lt) pf ty
-          | 2 => try pure (some (← mkAppM ``congrArg #[mkConst (ns ++ `toNat), pf]))
+          | 0 => mkIff2 leLem pf ty
+          | 1 => mkIff2 ltLem pf ty
+          | 2 => try
+                  -- eta-expand the projection (`Fin.val`'s implicit `{n}` defeats a bare
+                  -- const as `congrArg`'s function argument), then hint the beta-reduced
+                  -- type — a `(fun x => x.toNat) a` redex would fork the atom identity
+                  let projFn ← withLocalDeclD `x t fun x => do
+                    mkLambdaFVars #[x] (← mkAppM projC #[x])
+                  let pf' ← mkAppM ``congrArg #[projFn, pf]
+                  let some (_, a, b) := ty.eq? | throwError "egrind: not an eq"
+                  let hinted ← mkEq (← mkAppM projC #[a]) (← mkAppM projC #[b])
+                  pure (some (← mkExpectedTypeHint pf' hinted))
                  catch _ => pure none
+          | 4 | 5 => (do   -- `¬(a ≤ b)` / `¬(a < b)`: contrapose through the iff's `.mpr`
+              try
+                let iff ← mkConstWithFreshMVarLevels (if k == 4 then leLem else ltLem)
+                let (iargs, _, iffTy) ← forallMetaTelescope (← inferType iff)
+                let some (lhsI, rhsI) := iffTy.iff? | throwError "egrind: not an iff"
+                unless ← isDefEq lhsI ty.appArg! do throwError "egrind: no unify"
+                let iffI ← instantiateMVars (mkAppN iff iargs)
+                let rhsI ← instantiateMVars rhsI
+                let lam ← withLocalDeclD `h rhsI fun h => do
+                  mkLambdaFVars #[h] (mkApp pf (← mkAppM ``Iff.mpr #[iffI, h]))
+                pure (some (← mkExpectedTypeHint lam (mkNot rhsI)))
+              catch _ => pure none)
           | _ => (do   -- `a ≠ b` (or `by_contra`'s `Not (a = b)`) via `toNat_inj.mp`
               let ab? : Option (Expr × Expr) := match ty.getAppFnArgs with
                 | (``Ne, #[_, a, b]) => some (a, b)
@@ -537,10 +640,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
               match ab? with
               | some (a, b) =>
                 try
-                  let toNat := mkConst (ns ++ `toNat)
-                  let eqN ← mkEq (mkApp toNat a) (mkApp toNat b)
+                  let eqN ← mkEq (← mkAppM projC #[a]) (← mkAppM projC #[b])
                   let lam ← withLocalDeclD `h eqN fun h => do
-                    let inj ← mkConstWithFreshMVarLevels (ns ++ `toNat_inj)
+                    let inj ← mkConstWithFreshMVarLevels injLem
                     let (iargs, _, iTy) ← forallMetaTelescope (← inferType inj)
                     let some (lhsI, _) := iTy.iff? | throwError "egrind: no iff"
                     unless ← isDefEq lhsI eqN do throwError "egrind: no unify"
@@ -555,20 +657,159 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       for img in cands do
         let ity ← inferType img
         let (r, _) ← Meta.simp ity nctx2 nprocs2
-        let (img, ity) ← match r.proof? with
-          | some rp =>
-            if r.expr == ity then pure (img, ity)
-            else pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
-          | none => pure (img, ity)
+        let (img, ity) ← do
+          if r.expr != ity then
+            match r.proof? with
+            | some rp => pure (← mkAppM ``Eq.mp #[rp, img], r.expr)
+            -- definitional rewrite: the type still moved (see `normFactSafe`)
+            | none => pure (← mkExpectedTypeHint img r.expr, r.expr)
+          else pure (img, ity)
         if r.expr.isConstOf ``True then continue
         unless tys.contains ity || (fresh.map (·.2)).contains ity do
           fresh := fresh.push (img, ity)
       pure fresh
-    if uimages.size > 0 then
-      trace[Egrind] "asserting {uimages.size} UInt→Nat image fact(s)"
+    -- **Site facts**, same round (one assert batch, one recursion): every fixed-width-typed
+    -- site — lctx variables and app subterms — contributes its integer image facts: the
+    -- representation bound (`Fin.is_lt`, `toNat_lt`, `BitVec.isLt`; signed types get
+    -- min/max), the operation homomorphism (`Fin.val_add`, `toNat_mul`, …: images land in
+    -- `… % size` form, which the div/mod omega encoding then constrains), the `OfNat`
+    -- literal image (`val_ofNat`) for symbolic sizes, and the ground value of closed sites
+    -- (whnf-evaluated, by `rfl`) — grind's ToInt bridge as seeded facts.
+    let nctx3 := nctx2
+    let nprocs3 := nprocs2
+    let fw ← goal.withContext do
+      -- kind: 0 = Fin, 1 = unsigned toNat, 2 = BitVec, 3 = signed toInt
+      let classify (t : Expr) : Option (Nat × Name) := match t with
+        | .const tn _ =>
+          if [``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize].contains tn then some (1, tn)
+          else if [``Int8, ``Int16, ``Int32, ``Int64, ``ISize].contains tn then some (3, tn)
+          else none
+        | _ =>
+          if t.isAppOf ``BitVec then some (2, ``BitVec)
+          else if t.isAppOf ``Fin then some (0, ``Fin)
+          else none
+      let ops : List (Name × String) :=
+        [(``HAdd.hAdd, "add"), (``HMul.hMul, "mul"), (``HSub.hSub, "sub"),
+         (``HDiv.hDiv, "div"), (``HMod.hMod, "mod")]
+      let mut tys : Array Expr := #[]
+      let mut fresh : Array (Expr × Expr) := #[]
+      let mut seenSites : Std.HashSet Expr := {}
+      for ldecl in ← getLCtx do
+        if ldecl.isImplementationDetail then continue
+        tys := tys.push (← instantiateMVars ldecl.type)
+      let lctx ← getLCtx
+      -- candidate sites: fixed-width lctx variables (bounds for the atoms — `collectSubterms`
+      -- only yields apps) plus every app subterm of the hypothesis types
+      let mut cands3 : Array Expr := #[]
+      for ldecl in lctx do
+        unless ldecl.isImplementationDetail do
+          if (classify (← instantiateMVars ldecl.type)).isSome then
+            cands3 := cands3.push ldecl.toExpr
+      cands3 := cands3 ++ collectSubterms tys
+      -- **Activation gate**: the bridge fires only on fixed-width *arithmetic* — a mirrored
+      -- comparison (`uimages`) or an op site. A bare literal/variable of a fixed-width type
+      -- (a `(0 : Fin (n+1))` inside a Nat goal) must not seed: its facts crowd egg's budgets
+      -- on goals the plain path already closes (the canon_ofnat regression class).
+      let hasOp := cands3.any fun sub =>
+        if ops.any (fun (op, _) => sub.isAppOfArity op 6) then
+          (classify sub.getAppArgs[2]!).isSome
+        else if sub.isAppOfArity ``Neg.neg 3 then
+          (classify sub.getAppArgs[0]!).isSome
+        else false
+      unless !uimages.isEmpty || hasOp do return #[]
+      for sub in cands3 do
+          if seenSites.contains sub then continue
+          seenSites := seenSites.insert sub
+          -- the site's fixed-width type, computed without `inferType`: fvar decls carry it,
+          -- op/literal heads carry it as a type argument
+          let t? : Option Expr :=
+            if sub.isFVar then (lctx.find? sub.fvarId!).map (·.type)
+            else if ops.any (fun (op, _) => sub.isAppOfArity op 6) then
+              some sub.getAppArgs[2]!
+            else if sub.isAppOfArity ``Neg.neg 3 || sub.isAppOfArity ``OfNat.ofNat 3 then
+              some sub.getAppArgs[0]!
+            else if sub.isAppOfArity ``BitVec.ofNat 2 then
+              some (mkApp (mkConst ``BitVec) sub.getAppArgs[0]!)
+            else none
+          let some t := t? | continue
+          let some (kind, ns) := classify t | continue
+          if let some ref := p.seeded? then
+            if (← ref.get).contains sub then continue
+            ref.modify (·.insert sub)
+          let pfxStr : String := if kind == 0 then "val" else "toNat"
+          let projC : Name := if kind == 0 then ``Fin.val
+            else if kind == 3 then ns ++ `toInt else ns ++ `toNat
+          let mut pfs : Array Expr := #[]
+          -- representation bound(s)
+          let boundPfs ← try
+            match kind with
+            | 0 => pure #[← mkAppM ``Fin.is_lt #[sub]]
+            | 1 => pure #[← mkAppM (ns ++ `toNat_lt) #[sub]]
+            | 2 => pure #[← mkAppM ``BitVec.isLt #[sub]]
+            | _ => pure #[← mkAppM (ns ++ `minValue_le_toInt) #[sub],
+                          ← mkAppM (ns ++ `toInt_le) #[sub]]
+          catch _ => pure #[]
+          pfs := pfs ++ boundPfs
+          -- operation homomorphism (signed homs are `bmod`-shaped — no Int encoding yet)
+          if kind != 3 then
+            for (op, sfx) in ops do
+              if sub.isAppOfArity op 6 then
+                let a := sub.getAppArgs[4]!
+                let b := sub.getAppArgs[5]!
+                if let some pf ← try
+                    pure (some (← mkAppM (Name.str ns s!"{pfxStr}_{sfx}") #[a, b]))
+                  catch _ => pure none then
+                  pfs := pfs.push pf
+            if sub.isAppOfArity ``Neg.neg 3 then
+              if let some pf ← try
+                  pure (some (← mkAppM (Name.str ns s!"{pfxStr}_neg") #[sub.getAppArgs[2]!]))
+                catch _ => pure none then
+                pfs := pfs.push pf
+            -- `OfNat` image with a *symbolic* size (`(0 : Fin (p+1))`, `(1 : BitVec w)`):
+            -- `val_ofNat`/`toNat_ofNat` on the `Fin.ofNat`/`BitVec.ofNat` spelling, retyped
+            -- onto the literal's `OfNat` spelling (defeq via the instance)
+            if sub.isAppOfArity ``OfNat.ofNat 3 && (kind == 0 || kind == 2) && t.hasFVar then
+              let kLit := sub.getAppArgs[1]!
+              if let some pf ← try
+                  let n := t.appArg!
+                  let lem ← match kind with
+                    | 0 => mkAppM ``Fin.val_ofNat #[n, kLit]
+                    | _ => mkAppM ``BitVec.toNat_ofNat #[kLit, n]
+                  let some (_, _, rhs) := (← inferType lem).eq?
+                    | throwError "egrind: not an eq"
+                  let projSub ← mkAppM projC #[sub]
+                  pure (some (← mkExpectedTypeHint lem (← mkEq projSub rhs)))
+                catch _ => pure none then
+                pfs := pfs.push pf
+            -- ground value of a closed site: the projection whnf-evaluates to a literal
+            if !sub.hasFVar && !sub.hasMVar then
+              if let some pf ← try
+                  let img ← mkAppM projC #[sub]
+                  let w ← whnf img
+                  if w.isRawNatLit && w != img then
+                    pure (some (← mkExpectedTypeHint (← mkEqRefl img) (← mkEq img w)))
+                  else pure none
+                catch _ => pure none then
+                pfs := pfs.push pf
+          for pf0 in pfs do
+            let mut pf := pf0
+            let mut fty ← inferType pf
+            -- Normalize like the M6 pass will (folds `2 ^ 8` → `256`, `Nat.zero_mod`, …) so
+            -- the presence check matches the asserted forms — the recurring-loop discipline.
+            let (pf', fty') ← normFactSafe nctx3 nprocs3 pf fty
+            pf := pf'; fty := fty'
+            if fty.isConstOf ``True then continue
+            if resolved.contains fty then continue
+            unless tys.contains fty || (fresh.map (·.2)).contains fty
+                || (uimages.map (·.2)).contains fty do
+              fresh := fresh.push (pf, fty)
+      pure fresh
+    let fwAll := uimages ++ fw
+    if fwAll.size > 0 then
+      trace[Egrind] "asserting {fwAll.size} fixed-width bridge fact(s): {fwAll.map (·.2)}"
       let mut goal := goal
-      for (img, ity) in uimages do
-        goal ← goal.assert `hu ity img
+      for (pf, fty) in fwAll do
+        goal ← goal.assert `hfw fty pf
         let (_, g) ← goal.intro1P
         goal := g
       egrindCore goal p splits resolved
@@ -613,18 +854,15 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           pure (some #[pf1, pf2, pf3])
         catch _ => pure none
         let some facts := facts? | continue
-        for pf in facts do
-          let mut pf := pf
+        for pf0 in facts do
+          let mut pf := pf0
           let mut fty ← inferType pf
           -- Normalize like the M6 pass will, so the presence check matches the *asserted*
           -- (normalized) forms — a raw-form check would re-assert every recursion, looping.
           if let some (nctx', nprocs') := p.norm? then
             unless fty.isAppOfArity ``LE.le 4 || fty.isAppOfArity ``LT.lt 4 do
-              let (r, _) ← Meta.simp fty nctx' nprocs'
-              if let some rp := r.proof? then
-                if r.expr != fty then
-                  pf ← mkAppM ``Eq.mp #[rp, pf]
-                  fty := r.expr
+              let (pf', fty') ← normFactSafe nctx' nprocs' pf fty
+              pf := pf'; fty := fty'
           if fty.isConstOf ``True then continue
           unless tys.contains fty || (fresh.map (·.2)).contains fty do
             fresh := fresh.push (pf, fty)
@@ -690,11 +928,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
               -- Normalize like the M6 pass will, so the presence check matches the *asserted*
               -- forms (an un-normalized check re-asserts every recursion — a loop).
               if let some (nctx', nprocs') := p.norm? then
-                let (r, _) ← Meta.simp fty nctx' nprocs'
-                if let some rp := r.proof? then
-                  if r.expr != fty then
-                    pf ← mkAppM ``Eq.mp #[rp, pf]
-                    fty := r.expr
+                let (pf', fty') ← normFactSafe nctx' nprocs' pf fty
+                pf := pf'; fty := fty'
               if fty.isConstOf ``True then continue
               unless tys.contains fty || (fresh.map (·.2)).contains fty do
                 fresh := fresh.push (pf, fty)
@@ -764,16 +999,13 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
             else pure none
           catch _ => pure none
           let some pfs := pfs? | continue
-          for pf in pfs do
-            let mut pf := pf
+          for pf0 in pfs do
+            let mut pf := pf0
             let mut fty ← inferType pf
             if let some (nctx', nprocs') := p.norm? then
               unless fty.isAppOfArity ``LE.le 4 || fty.isAppOfArity ``Or 2 do
-                let (r, _) ← Meta.simp fty nctx' nprocs'
-                if let some rp := r.proof? then
-                  if r.expr != fty then
-                    pf ← mkAppM ``Eq.mp #[rp, pf]
-                    fty := r.expr
+                let (pf', fty') ← normFactSafe nctx' nprocs' pf fty
+                pf := pf'; fty := fty'
             if fty.isConstOf ``True then continue
             if resolved.contains fty then continue
             -- A disjunction one of whose disjuncts is already a hypothesis is DECIDED (we
@@ -782,9 +1014,16 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
             if fty.isAppOfArity ``Or 2 then
               let d1 := fty.appFn!.appArg!
               let d2 := fty.appArg!
+              -- Full-transparency defeq (Simp.Arith-respelled branch hypotheses are only
+              -- *definitionally* equal to the disjunct at default transparency), but
+              -- runtime-safe: on structure-wrapped fixed-width arithmetic the unfolding
+              -- (`UInt8.toNat (c - a - b)` → symbolic `Nat.modCore` WF recursion) blows
+              -- `maxRecDepth` — degrade that pair to "not decided", never a dead goal.
               let decided ← tys.anyM fun t => do
                 if t.isAppOfArity ``Or 2 then pure false
-                else (isDefEq t d1 <||> isDefEq t d2)
+                else
+                  let chk d := tryCatchRuntimeEx (isDefEq t d) (fun _ => pure false)
+                  chk d1 <||> chk d2
               if decided then continue
             unless tys.contains fty || (fresh.map (·.2)).contains fty do
               fresh := fresh.push (pf, fty)
@@ -875,17 +1114,22 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     -- Assert as hypotheses and re-run the pipeline; new-fact gating terminates.
     let pushed ← pushedRef.get
     if !pushed.isEmpty then
-      let fresh ← goal.withContext do
-        let mut tys : Array Expr := #[]
-        for ldecl in ← getLCtx do
-          unless ldecl.isImplementationDetail do
-            tys := tys.push (← instantiateMVars ldecl.type)
-        let mut fresh : Array (Expr × Expr) := #[]
-        for pf in pushed do
-          let ty ← instantiateMVars (← inferType pf)
-          unless tys.contains ty || (fresh.map (·.2)).contains ty do
-            fresh := fresh.push (pf, ty)
-        pure fresh
+      -- Runtime-safe: `inferType` on a solver-produced proof term can recurse past
+      -- `maxRecDepth` (structure-wrapped arithmetic); a dead drain must degrade to "no
+      -- derived facts", not kill the goal.
+      let fresh ← tryCatchRuntimeEx
+        (goal.withContext do
+          let mut tys : Array Expr := #[]
+          for ldecl in ← getLCtx do
+            unless ldecl.isImplementationDetail do
+              tys := tys.push (← instantiateMVars ldecl.type)
+          let mut fresh : Array (Expr × Expr) := #[]
+          for pf in pushed do
+            let ty ← instantiateMVars (← inferType pf)
+            unless tys.contains ty || (fresh.map (·.2)).contains ty do
+              fresh := fresh.push (pf, ty)
+          pure fresh)
+        (fun _ => pure #[])
       if fresh.size > 0 then
         trace[Egrind] "asserting {fresh.size} cutsat-derived fact(s)"
         let mut goal := goal
@@ -901,7 +1145,9 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   -- recursion re-derives them, finds them present, and moves on — terminating.
   if p.en.order then
     let fresh ← goal.withContext do
-      let eqs ← try orderDerivedEqs goal catch _ => pure #[]
+      -- `tryCatchRuntimeEx`: a recursion bomb in the derived-eqs pass (a *runtime*
+      -- exception plain `catch` skips) degrades to "no derived equalities".
+      let eqs ← tryCatchRuntimeEx (orderDerivedEqs goal) (fun _ => pure #[])
       let mut fresh : Array (Expr × Expr) := #[]
       for (a, b, pf) in eqs do
         let ty ← mkEq a b
@@ -953,7 +1199,11 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         | (``GT.gt, #[_, _, a, _]) => chk a
         | _ => return false
     | _ => pure false
-  if ← trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
+  -- Runtime-safe (SAFETY.md discipline, as for the solvers): a `maxRecDepth`/heartbeat bomb
+  -- inside saturation (e.g. reduction through structure-wrapped fixed-width arithmetic) must
+  -- degrade to "egg couldn't close" — the pipeline then continues to the split stage.
+  let saturated ← tryCatchRuntimeEx
+    (trySaturateClose goal (maxRounds := p.maxGen) (caps := p.caps)
       (onlyLocal := p.onlyLocal) (extras := p.extras) (erased := p.erased)
       (maxInstances := p.maxInstances) (graphConds? := some graphConds)
       (derivedEqs? := none) (goalAliases? := some goalAliases)
@@ -961,7 +1211,11 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         some (fun a b => do
           let m ← mkFreshExprMVar (← mkEq a b)
           if ← trySolveAC m.mvarId! then pure (some (← instantiateMVars m)) else pure none)
-      else none) then
+      else none)
+      (decideCache := p.decideCache?))
+    (fun e => do
+      trace[Egrind] "the egg core died ({e.toMessageData})"; pure false)
+  if saturated then
       -- Forward exchange stays disabled even under the (widened) arith gate: measured twice,
       -- it costs more than it gains (grind_countP loses 3 goals to the per-branch scan while
       -- grind_cutsat_pow still fails — its eval-merge never surfaces in time). The gate +
@@ -973,10 +1227,12 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
   for a in (← goalAliases.get).extract 0 2 do
     let closed ← goal.withContext do
       let m ← mkFreshExprMVar a
-      let ok ← try
-        if ← trySolveCutsat m.mvarId! then pure true
-        else trySolveLinarith m.mvarId!
-      catch _ => pure false
+      -- `tryCatchRuntimeEx`: a solver recursion/heartbeat bomb on the alias goal (a *runtime*
+      -- exception plain `catch` skips) degrades to "alias not proved", not a dead goal.
+      let ok ← tryCatchRuntimeEx
+        (if ← trySolveCutsat m.mvarId! then pure true
+         else trySolveLinarith m.mvarId!)
+        (fun _ => pure false)
       if ok then pure (some (← instantiateMVars m)) else pure none
     if let some pf := closed then
       trace[Egrind] "proved goal alias via integer solvers: {a}"
@@ -998,11 +1254,8 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         -- Normalize like the M6 pass will, so the presence check matches the *asserted*
         -- (normalized) forms — a raw-form check re-asserts the same fact every recursion.
         if let some (nctx', nprocs') := p.norm? then
-          let (r, _) ← Meta.simp ty nctx' nprocs'
-          if let some rp := r.proof? then
-            if r.expr != ty then
-              pf ← mkAppM ``Eq.mp #[rp, pf]
-              ty := r.expr
+          let (pf', ty') ← normFactSafe nctx' nprocs' pf ty
+          pf := pf'; ty := ty'
         if ty.isConstOf ``True then continue
         unless tys.contains ty || (fresh.map (·.2)).contains ty do
           fresh := fresh.push (pf, ty)
@@ -1050,7 +1303,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
           -- Fresh seeded-sites ref per branch: the memo is per-*context* — a sibling branch
           -- never saw the facts the first branch's seeding asserted.
           egrindCore subs[i].mvarId
-            { p with seeded? := some (← IO.mkRef {}), maxGen := min p.maxGen 5 }
+            { p with seeded? := (← branchSeeded p), maxGen := min p.maxGen 5 }
             (branchBudget i) (resolved.push hypTy)
         return
       | .em cond =>
@@ -1063,7 +1316,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
         let subs ← goal.cases fv
         for h : i in [0:subs.size] do
           egrindCore subs[i].mvarId
-            { p with seeded? := some (← IO.mkRef {}), maxGen := min p.maxGen 5 }
+            { p with seeded? := (← branchSeeded p), maxGen := min p.maxGen 5 }
             (branchBudget i) resolved
         return
       | .matchApp e =>
@@ -1083,7 +1336,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
               if ty.isEq then Lean.Meta.subst s fv   -- picks the substitutable side itself
               else pure s
             catch _ => pure s
-          egrindCore s { p with seeded? := some (← IO.mkRef {}) }
+          egrindCore s { p with seeded? := (← branchSeeded p) }
             (branchBudget i) (resolved.push e)
           i := i + 1
         return
@@ -1097,7 +1350,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
       let closed ← try
         let subs ← goal.applyConst ``funext
         for s in subs do
-          egrindCore s { p with seeded? := some (← IO.mkRef {}) } splits resolved
+          egrindCore s { p with seeded? := (← branchSeeded p) } splits resolved
         pure true
       catch _ => pure false
       if closed then return
@@ -1107,7 +1360,7 @@ partial def egrindCore (goal : MVarId) (p : Params) (splits : Nat := 9)
     let ctor := if target.isAppOfArity ``And 2 then ``And.intro else ``Iff.intro
     let subs ← goal.applyConst ctor
     for s in subs do
-      egrindCore s { p with seeded? := some (← IO.mkRef {}) } splits resolved
+      egrindCore s { p with seeded? := (← branchSeeded p) } splits resolved
     return
   -- 5. refutation fallback: negate a still-open `Prop` goal (grind's core move) and derive
   -- `False` — `¬goal` lands in the context, where the solvers/egg/E-matching can use it.
@@ -1228,7 +1481,7 @@ def evalEgrindCore (stx : Syntax) : TacticM Unit := do
     splitIte := c.splitIte, splitImp := c.splitImp, splitIndPred := c.splitIndPred,
     maxGen := c.gen, maxInstances := c.instances,
     norm? := some (normCtx, normProcs), origGoal? := some origGoal,
-    seeded? := some (← IO.mkRef {}) }
+    seeded? := some (← IO.mkRef {}), decideCache? := some (← IO.mkRef {}) }
   egrindCore goal p (splits := c.splits)
   replaceMainGoal []
 

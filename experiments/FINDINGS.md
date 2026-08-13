@@ -1948,3 +1948,81 @@ heartbeat file closed by the accumulated mechanisms; zero losses). Timeout band 
 probes stay clean, so machine-state drift after many hours of continuous 8-way load is
 suspected alongside code cost; the next mathlib measure arbitrates at scale. Session arc:
 corpus 48 → 116, mathlib 92 → 310.
+
+M12 fixed-width bridge LANDED (the ToInt class, grind_cutsat_toint_1 22 → 10 solo, 2 of
+those guard-texts): (1) the hypothesis mirror generalized from UIntN/BitVec to **Fin and
+signed IntN** (table carries concrete lemma names: le/lt-iff, projection, inj-iff; `Fin.le_def`,
+`IntN.le_iff_toInt_le`; Eq mirrors through an eta-expanded projection — `Fin.val`'s implicit
+`{n}` defeats a bare const in `congrArg`); negated comparisons `¬(a ≤ b)`/`¬(a < b)` mirror by
+contraposition through the iff's `.mpr` (no fixed-width type has a `not_le` norm lemma, so
+by_contra's `¬` survives to the mirror — without this the val-level system stays SAT);
+(2) **site facts**, same round: every fixed-width site (lctx fvars + app subterms) asserts its
+representation bound (`Fin.is_lt`/`toNat_lt`/`BitVec.isLt`/signed min-max), operation
+homomorphism (`val_add`, `toNat_mul`, `toNat_sub`, …: `% size` images land in the div/mod
+omega encoding; `2^w` folds to a literal in M6 norm), `OfNat` image for symbolic sizes
+(`val_ofNat` retyped onto the literal's spelling), and ground values of closed sites (whnf to
+literal, by rfl). One assert batch + one recursion for mirror+sites (cost discipline).
+
+Two structural consequences, both required: **fixed-width types must never eta/destructure**
+(`fixedWidthTypes` gate in findDestructHyp + the M9 structure-eta splitter) — the
+`⟨val, isLt⟩` spelling duplicates every bridged fact under a second atom identity, drags the
+`isLt` proof into reification (the «egrind.proof» marker leaked into instantiation — an
+unknown-constant error), and doubled cutsat's variable count. And **defeq through
+structure-wrapped fixed-width arithmetic is a recursion bomb**: `UInt8.sub → Nat.modCore`-
+style unfolding on symbolic args blows `maxRecDepth` from MANY call sites, and the site
+drifts run-to-run with egg's iteration order. Containments landed: the subnat Or-decided
+check now head-prefilters + compares at reducible+instances transparency; per-fact norm
+(`normFactSafe`), the M6 per-hyp simp, orderDerivedEqs, the cutsat drain, the goal-alias
+prover, and `trySaturateClose` are all runtime-exception-safe; and egrindCore has a
+**top-level runtime containment** converting any escaped runtime exception into a regular
+tactic failure (`e.isRuntime` gated — regular errors pass through untouched), so a bomb
+fails the goal instead of killing elaboration.
+
+toint_1 residue: 51/54 (Fin composed arith — closes at ~300k heartbeats, 200k default; the
+cost is repeated ground-decide/defeq work, M15) — 61/70 (UInt sub/neg chains — internal-limit,
+the recursion-bomb heartbeat burn) — 90/97+104/107 (Fin-3 diseq + Or-goals with symbolic
+`Fin (p+1)` bounds — not yet diagnosed) — 88/95 guard texts. Corpus v78 sweep launched.
+
+Corpus v78 (raw-PASS metric; baseline full35 = 94 raw): **101 raw passes, +7 net** — 24 gains
+(the M12 bridge lands broadly: toint/fin/casting/commsemiring/cutsat_* files return, plus
+grind_universe_polymorphism, grind_rat, grind_ite_congr) against 17 regressions (eta-gate
+casualties: grind_array/canon_ofnat-class structural Fin/UInt goals; orcheck-transparency
+casualties: heartbeat loops in grind_9830/ematch_type_error; plus a beta-redex atom fork in
+the generalized Eq mirror). Timeouts 12 → 27 (band + new cost). Three fixes queued for v79:
+structure-eta split RESTORED for fixed-width types (late stage only — bridged goals close
+before reaching it; the eager destructure stays gated), the Or-decided check back to
+full-transparency defeq but per-pair runtime-caught (Simp.Arith respellings are only
+default-transparency defeq; the fixed-width bomb now degrades pairwise), and the mirror's
+congrArg images hinted to their beta-reduced types. Also queued: eager closed substitution
+(`p = 1` substs so `Fin (p+1)` grounds — the symbolic-bound Or-goal class) and the
+cross-round/branch ground-decide cache (M15).
+
+METRIC CORRECTION (v78–v80): run6.sh's classifier greped `error:` only — Lean's KINDED
+errors (`error(lean.unknownIdentifier):` — the «egrind.proof» marker-leak crash, which
+exists at HEAD) counted as PASS, inflating uncorrected baselines (full22 "115"). Classifier
+fixed (`error(\([^)]+\))?:`); all numbers below are the corrected raw-PASS metric.
+Corrected HEAD baseline: **94/341** (39 FAIL[OTHER] = mostly marker crashes).
+
+Corpus v80 (the M12 session, verified stable across two sweeps): **102/341, +8 net vs HEAD**
+— gains: grind_10489, grind_11633, grind_9854, grind_cutsat_nat_dvd, grind_fin_bug,
+grind_fin_zero, grind_match_with_eq, grind_proof_perf_issue, grind_proveEqIssue; one known
+loss: grind_9830 (diagnosis: its Fin vars eta-split late, the mk-form's `isLt` proofs become
+marker atoms, egg dies (contained) per branch and the per-branch bridge+egg setup overruns
+200k heartbeats; recover via the M9 Fin-mk/full-HEq item or M15 budgets). FAIL[OTHER]
+39 → 16 (crash classes converted to clean failures by the containments), heartbeats 15 → 9,
+timeouts 15 → 16.
+
+Two more loop-class mechanisms landed en route: (1) **definitional simp results respected**
+— `Simp.Result.proof? = none` with `r.expr ≠` input is an rfl-REWRITE, not "unchanged";
+every normalize-before-presence-check site treated it as unchanged, desynchronizing from the
+M6-normalized hypothesis and re-asserting every round (the grind_9830 168-round loop; all
+sites now route through `normFactSafe`, which retypes via `mkExpectedTypeHint`);
+(2) **branch seeded-refs snapshot the parent** (`branchSeeded`) — fresh-empty per-branch refs
+re-derived every pre-split site's facts in every branch (pure waste; the sibling-correctness
+fix only needs branch-LOCAL sites unmarked). Plus: **eager closed substitution** (`x = e`,
+`e` closed, substs — `Fin (p+1)` grounds under `p = 1`; M4Diag's cutsat trace expectation
+updated: the normalizer now refutes post-subst directly), and the **cross-round/branch
+ground-decide cache** (`Loop.decideCache` ↔ `Params.decideCache?`).
+
+Suite green (271 jobs). The harness fix lives in /tmp/egrind_corpus/run6.sh (re-create per
+the memory note if evicted: error grep must match kinded errors).

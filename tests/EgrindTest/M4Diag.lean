@@ -35,10 +35,12 @@ theorem diag_order (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : Fa
   egrind
 
 -- (M6 note: a single-hypothesis parity conflict like `x + x = 1` is now refuted by grind's
--- *normalizer* itself; the two-hypothesis form below still needs cutsat's divisibility search.)
+-- *normalizer* itself; with eager closed substitution, `y = 1` substitutes first and the
+-- normalizer refutes the resulting `x + x = 1` directly — cutsat is no longer consulted.)
 /--
 trace: [Egrind] normalized goal/hypotheses (grind normExt + simprocs)
-[Egrind] closed by the cutsat (lia) solver
+[Egrind] substituted a closed-equality hypothesis
+[Egrind] normalization closed the goal (hypothesis became False)
 -/
 #guard_msgs in
 set_option trace.Egrind true in

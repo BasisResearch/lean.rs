@@ -332,6 +332,14 @@ def conditionalLemmas : List Name :=
    -- (`egrindCore` asserts `Classical.em c`, splits, and each branch discharges `c`/`¬c`).
    ``if_pos, ``if_neg, ``dif_pos, ``dif_neg]
 
+/-- The fixed-width types the M12 site bridge owns (`Fin`, `UIntN`, `BitVec`, `IntN`). These
+must never be destructured/eta-split into their `mk` form: the `⟨val, isLt⟩` spelling
+duplicates every bridged fact under a second atom identity and drags the `isLt` proof into
+reification. -/
+def fixedWidthTypes : List Name :=
+  [``Fin, ``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize, ``BitVec,
+   ``Int8, ``Int16, ``Int32, ``Int64, ``ISize]
+
 /-- Every application subterm of the given expressions (E-match search space). -/
 partial def collectSubterms (es : Array Expr) : Array Expr := Id.run do
   let mut acc : Array Expr := #[]

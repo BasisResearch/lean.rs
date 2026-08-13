@@ -621,6 +621,10 @@ structure Loop where
   releveled : Std.HashMap Expr (Option Expr) := {}  -- relevel-check results (reprs repeat per round)
   parsedLines : Std.HashMap String (Option Expr) := {}  -- repr-line → parsed Expr (M15: lines are stable strings; re-parsing the full dump every round was measured cost)
   decideFailed : Std.HashSet Expr := {}         -- closed reprs whose ground decision failed
+  /-- Cross-call ground-decision cache (M15): closed props' decide results are context-free,
+  but every `egrindCore` round (and every split branch) rebuilds the loop state — without
+  this, the same ground ords re-decide each round, the dominant fixed-width heartbeat cost. -/
+  decideCache : Option (IO.Ref (Std.HashMap Expr (Option (Bool × Expr)))) := none
 
 /-- Reify `e` (goal mode) in the loop's shared atom table, returning the loop with the table
 advanced. -/
@@ -1169,36 +1173,44 @@ partial def satLoop (goal : MVarId) (target : Expr)
       let some prop := prop? | continue
       unless ← (try isProp prop catch _ => pure false) do continue
       if st.seen.contains prop || st.decideFailed.contains prop then continue
-      let hb ← IO.getNumHeartbeats
-      let dec? ← tryCatchRuntimeEx
-        (withTheReader Core.Context (fun ctx => {
-            ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
-          try
-            let pf ← mkDecideProof prop
-            Meta.check pf
-            pure (some (true, pf))
-          catch _ =>
-          try
-            let pf ← mkDecideProof (mkNot prop)
-            Meta.check pf
-            pure (some (false, pf))
-          catch _ =>
-          -- whnf-unfold fallback (props without Decidable instances, e.g. `Nat.hasNotBit`).
-          (do
-            let u ← whnf prop
-            if u == prop then pure none else
-            try
-              let pf ← mkDecideProof u
-              Meta.check pf
-              pure (some (true, ← mkExpectedTypeHint pf prop))
-            catch _ =>
-            try
-              let pf ← mkDecideProof (mkNot u)
-              Meta.check pf
-              pure (some (false, ← mkExpectedTypeHint pf (mkNot prop)))
-            catch _ => pure none)
-          <|> pure none)
-        (fun _ => pure none)
+      let cached? ← match st.decideCache with
+        | some r => pure (some ((← r.get)[prop]?))
+        | none => pure none
+      let dec? ← match cached? with
+        | some (some d) => pure d
+        | _ => do
+          let hb ← IO.getNumHeartbeats
+          let d ← tryCatchRuntimeEx
+            (withTheReader Core.Context (fun ctx => {
+                ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
+              try
+                let pf ← mkDecideProof prop
+                Meta.check pf
+                pure (some (true, pf))
+              catch _ =>
+              try
+                let pf ← mkDecideProof (mkNot prop)
+                Meta.check pf
+                pure (some (false, pf))
+              catch _ =>
+              -- whnf-unfold fallback (props without Decidable instances, e.g. `Nat.hasNotBit`).
+              (do
+                let u ← whnf prop
+                if u == prop then pure none else
+                try
+                  let pf ← mkDecideProof u
+                  Meta.check pf
+                  pure (some (true, ← mkExpectedTypeHint pf prop))
+                catch _ =>
+                try
+                  let pf ← mkDecideProof (mkNot u)
+                  Meta.check pf
+                  pure (some (false, ← mkExpectedTypeHint pf (mkNot prop)))
+                catch _ => pure none)
+              <|> pure none)
+            (fun _ => pure none)
+          if let some r := st.decideCache then r.modify (·.insert prop d)
+          pure d
       match dec? with
       | some (true, pf) =>
         propInsts := propInsts.push {
@@ -1219,38 +1231,46 @@ partial def satLoop (goal : MVarId) (target : Expr)
     if sub.isApp && !sub.hasFVar && !sub.hasExprMVar && !st.seen.contains sub
         && !st.decideFailed.contains sub then
       if ← (try isProp sub catch _ => pure false) then
-        let hb ← IO.getNumHeartbeats
-        let dec? ← tryCatchRuntimeEx
-          (withTheReader Core.Context (fun ctx => {
-              ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
-            -- Direct decide; on instance-synthesis failure, whnf-unfold the prop (e.g.
-            -- `Nat.hasNotBit`, no Decidable instance, unfolds to a decidable `≠`) and
-            -- decide the unfolded form — a definitional-equality hint carries it back.
-            try
-              let pf ← mkDecideProof sub
-              Meta.check pf
-              pure (some (true, pf))
-            catch _ =>
-            try
-              let pf ← mkDecideProof (mkNot sub)
-              Meta.check pf
-              pure (some (false, pf))
-            catch _ =>
-            (do
-              let u ← whnf sub
-              if u == sub then pure none else
-              try
-                let pf ← mkDecideProof u
-                Meta.check pf
-                pure (some (true, ← mkExpectedTypeHint pf sub))
-              catch _ =>
-              try
-                let pf ← mkDecideProof (mkNot u)
-                Meta.check pf
-                pure (some (false, ← mkExpectedTypeHint pf (mkNot sub)))
-              catch _ => pure none)
-            <|> pure none)
-          (fun _ => pure none)
+        let cached? ← match st.decideCache with
+          | some r => pure (some ((← r.get)[sub]?))
+          | none => pure none
+        let dec? ← match cached? with
+          | some (some d) => pure d
+          | _ => do
+            let hb ← IO.getNumHeartbeats
+            let d ← tryCatchRuntimeEx
+              (withTheReader Core.Context (fun ctx => {
+                  ctx with maxHeartbeats := 20000 * 1000, initHeartbeats := hb }) do
+                -- Direct decide; on instance-synthesis failure, whnf-unfold the prop (e.g.
+                -- `Nat.hasNotBit`, no Decidable instance, unfolds to a decidable `≠`) and
+                -- decide the unfolded form — a definitional-equality hint carries it back.
+                try
+                  let pf ← mkDecideProof sub
+                  Meta.check pf
+                  pure (some (true, pf))
+                catch _ =>
+                try
+                  let pf ← mkDecideProof (mkNot sub)
+                  Meta.check pf
+                  pure (some (false, pf))
+                catch _ =>
+                (do
+                  let u ← whnf sub
+                  if u == sub then pure none else
+                  try
+                    let pf ← mkDecideProof u
+                    Meta.check pf
+                    pure (some (true, ← mkExpectedTypeHint pf sub))
+                  catch _ =>
+                  try
+                    let pf ← mkDecideProof (mkNot u)
+                    Meta.check pf
+                    pure (some (false, ← mkExpectedTypeHint pf (mkNot sub)))
+                  catch _ => pure none)
+                <|> pure none)
+              (fun _ => pure none)
+            if let some r := st.decideCache then r.modify (·.insert sub d)
+            pure d
         match dec? with
         | some (true, pf) =>
           propInsts := propInsts.push {
@@ -1611,7 +1631,8 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none)
     (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
     (goalAliases? : Option (IO.Ref (Array Expr)) := none)
-    (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) :
+    (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none)
+    (decideCache : Option (IO.Ref (Std.HashMap Expr (Option (Bool × Expr)))) := none) :
     MetaM Bool := goal.withContext do
   let target ← instantiateMVars (← goal.getType)
   let facts ← gatherLocalFacts
@@ -1871,7 +1892,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
   let st : Loop := {
     eg, rstate, hypProofs, known, stored, maxInstances,
     derived := #[], seen := {}, lemmas, ruleNames := {}, count := 0, onlyLocal, extras, erased,
-    hypRules }
+    hypRules, decideCache }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
     derivedEqs? goalAliases? acProver?

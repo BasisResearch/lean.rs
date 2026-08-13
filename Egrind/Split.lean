@@ -190,6 +190,9 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
     unless projected.contains ldecl.fvarId do continue
     let ty ← instantiateMVars ldecl.type
     if let .const declName _ := ty.getAppFn then
+      -- Fixed-width types stay eta-splittable HERE (late, after solvers/egg fail): goals the
+      -- M12 bridge closes never reach this stage, and `Fin.count`-style structural goals
+      -- still need the `⟨val, isLt⟩` exposure. Only the *eager* destructure is gated.
       if isStructure env declName && !Lean.isClass env declName then
         if let some (.inductInfo info) := env.find? declName then
           if info.ctors.length == 1 && !info.isRec then
