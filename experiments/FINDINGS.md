@@ -1892,3 +1892,6 @@ densifies append-heavy graphs and its induction goals now die at whnf heartbeats
 solo). Timeouts 14. Queued: dvd_propagate joins the M15 tail (its goals are
 heartbeat-marginal; the incremental-scan work should recover it). Session arc: 48 → 115
 strict, mathlib 92 → 308.
+
+Mathlib v14: **310/1,039 — all-time high** (v13: 308; the assoc chain lands at scale too).
+Timeouts 209. Session arc: corpus 48 → 115, mathlib 92 → 310.
