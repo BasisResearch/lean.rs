@@ -1901,3 +1901,9 @@ showed 115 held with ZERO gains and timeouts 14 → 21 (rule volume charges the 
 the concrete beneficiary, `append_assoc`, is already a builtin). The kind-filter stays
 eq-kinds-only; specific default-kind rules that prove out (assoc-family) go to builtins
 case-by-case.
+
+Corpus v73 (post-revert verification): **115/341 held, zero losses**. Timeouts 22 — the
+elevation vs v71's 14 is mode-shift of long-FAILING files (coverage→timeout under load after
+many hours of sweeps), not pass regressions; solo probes stay clean. Standing records:
+corpus 115/341 strict (~134 modulo texts), mathlib 310/1,039, median time ratio 1.08×.
+The loop continues on the FINDINGS priority queue.
