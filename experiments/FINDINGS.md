@@ -1907,3 +1907,10 @@ elevation vs v71's 14 is mode-shift of long-FAILING files (coverage→timeout un
 many hours of sweeps), not pass regressions; solo probes stay clean. Standing records:
 corpus 115/341 strict (~134 modulo texts), mathlib 310/1,039, median time ratio 1.08×.
 The loop continues on the FINDINGS priority queue.
+
+grind_cutsat_nat_eq residue (5): lines 42 (sub-of-sums eq — needs the sub-seed Or splits to
+compose across two sites), 58 (`x%4 - x%8 = 0` interval), 70/73/75 (toNat iffs — the tn0
+repro: the mpr branch's `z.toNat ≠ 0` Nat diseq must reach cutsat's Int side; NEXT PROBE:
+trace whether `collectACHyps`' diseq for a Nat pair feeds through `processNewDiseq`'s
+Nat path — `trace.Egrind.debug` shows "cutsat fed diseq" lines; if the Nat diseq is absent,
+image it through the Nat→Int bridge like the eq facts, or feed `Int.ofNat`-wrapped sides).
