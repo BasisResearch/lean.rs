@@ -119,6 +119,15 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
     let ty ← instantiateMVars ldecl.type
     if ty.isAppOfArity ``Or 2 then
       out := out.push { kind := .hyp ldecl.fvarId, numCases := 2, idx }; idx := idx + 1
+    else if ty.eq?.isSome then
+      -- A **prop-equality** hypothesis `(A) = (B)` (the normalizer turns `A ↔ B` into this)
+      -- decides by excluded middle on one side — grind splits internalized props' truth
+      -- values; without this the negated-iff refutation shape never splits.
+      if let some (_, a, _) := ty.eq? then
+        if (← try Meta.isProp a catch _ => pure false) then
+          unless (← isDecidedCond a) || seenEm.contains a do
+            seenEm := seenEm.insert a
+            out := out.push { kind := .em a, numCases := 2, idx }; idx := idx + 1
     else if let .const declName _ := ty.getAppFn then
       -- `[grind cases]`-tagged inductives; inductive predicates under `+splitIndPred`.
       -- The eager set (`And`/`Exists`/…) is destructured by the preamble, not split here.

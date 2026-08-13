@@ -1921,3 +1921,11 @@ earlier) — yet the composed iff still fails. The ∧/↔-split branch states m
 the isolated repros (seeded-fact or by_contra interplay across the split). NEXT: trace the
 mpr branch's actual lctx inside the composed goal vs the isolated core (one DBG of the
 branch hypotheses at egrindCore entry answers it).
+
+tn0 breakthrough: the composed iff NORMALIZES to a prop equality `(z.toNat = 0) = (z ≤ 0)` —
+the ∧/↔ split never fired (matches neither And nor Iff). New split class: **prop-equality
+hypotheses split by excluded middle** on one side (grind's internalized-prop truth split) —
+the em split now fires and ONE branch closes via egg. Residue: the second branch
+(¬(toNat=0) + prop-eq → ¬(z≥1) → z ≤ 0 → toNat_cases → both cases contradict the diseq) —
+verify the branch's cutsat feed sees the negated-ord `¬(1 ≤ z)` and the toNat Or split
+happens under the capped branch budget. One trace of branch 2's cutsat-sees line answers it.
