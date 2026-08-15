@@ -64,7 +64,28 @@ theorem cut_elim (x : Int) (h1 : 1 ≤ x) (h2 : x ≤ 0) : (0 : Nat) = 7 := by
 theorem cut_two_x_eq_one_egrind (x : Int) (h : 2 * x = 1) : False := by
   egrind
 
+theorem cut_nat_triangular_step (k : Nat) :
+    k * (k + 1) / 2 + (k + 1) = (k + 1) * (k + 2) / 2 := by
+  egrind
+
+theorem cut_sum_range (n : Nat) :
+    (List.range (n + 1)).sum = n * (n + 1) / 2 := by
+  induction n with
+  | zero => rfl
+  | succ k ih => egrind [List.range_succ]
+
+theorem cut_commring_instance_spelling (a b : Int)
+    (h₁ : 2 ∣ a * b) (h₂ : 2 ∣ 2 * b * a + 1 - a * b) : False := by
+  egrind
+
 #print axioms cut_two_x_eq_one_egrind
+
+/-! ## Variable-divisor value inference: a `_ % d` with a *variable* `d` whose bounds pin it to a
+constant is closed by inferring `d = c` and substituting (`grind_linearize`). -/
+
+theorem cut_var_divisor (a b c d : Nat) :
+    b > 1 → d = 1 → b ≤ d + 1 → a % b = 1 → a = 2 * c → False := by
+  egrind
 
 /-! ## Soundness: satisfiable hypothesis sets fail cleanly. -/
 

@@ -75,9 +75,16 @@ target genBindings pkg : FilePath := do
     }
 
 /-- The Lean support library: `#derive_repr` / `#derive_repr_def` macros that
-    describe an inductive's layout to the Rust FFI side. This is the importable
-    surface (`LeanRs` + `LeanRs.Repr`). -/
+    describe an inductive's layout to the Rust FFI side, plus the `@[nanoda]`
+    attribute and `#certify_module` command (`LeanRs.Certify`). This is the
+    importable surface (`LeanRs` + submodules).
+
+    `precompileModules := true` builds it as a shared library with the package's
+    `extern_lib`s linked in, so the IR interpreter can dispatch `@[nanoda]`'s
+    `@[extern]` calls into the Rust nanoda symbols during elaboration (the
+    `supportInterpreter` requirement for interpreted extern calls). -/
 lean_lib LeanRs where
+  precompileModules := true
 
 /-! ## egrind (`experiments/EGRIND_PLAN.md`)
 
@@ -100,6 +107,16 @@ lean_lib EgrindTests where
   globs := #[.submodules `EgrindTest]
   precompileModules := true
   extraDepTargets := #[``genBindings]
+
+/-- Exercises the Lean-facing nanoda surface (`@[nanoda]`, `#certify_module`) under
+plain `lake build`: importing the precompiled `LeanRs` loads its dynlibs, so the
+`@[extern]` certify calls resolve to the Rust nanoda symbols during elaboration. A
+`@[default_target]`, so CI enforces the `#guard_msgs` certification assertion. -/
+@[default_target]
+lean_lib NanodaTests where
+  srcDir := "tests"
+  globs := #[.submodules `NanodaTest]
+  precompileModules := true
 
 @[default_target]
 lean_exe lean_rs where

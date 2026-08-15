@@ -50,6 +50,29 @@ theorem lin_trans_egrind (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c :
 
 #print axioms lin_trans_egrind
 
+/-! ## Equality and disequality propagation for additive modules. -/
+
+theorem lin_nat_module_comm (M : Type) [Lean.Grind.NatModule M] (a b : M) :
+    a + b = b + a := by
+  egrind_linarith
+
+theorem lin_int_module_relation (M : Type) [Lean.Grind.IntModule M] (a b : M)
+    (h : a + b = 0) : 3 • a - 7 • b = 9 • a + a := by
+  egrind_linarith
+
+theorem lin_nat_module_hypothesis (M : Type) [Lean.Grind.NatModule M] (x y : M)
+    (h : x + x = y) (hne : 2 • x ≠ y) : False := by
+  egrind_linarith
+
+theorem lin_nat_module_atomic_endpoints (M : Type) [Lean.Grind.NatModule M]
+    [Lean.Grind.AddRightCancel M] (x y z : M)
+    (hxy : x + z = y) (hxz : x = z) (hne : 2 • x ≠ y) : False := by
+  egrind_linarith
+
+theorem lin_reverse_exchange (M : Type) [Lean.Grind.IntModule M] (f : M → Nat)
+    (a : Int) (x : M) (h : x - a • x = 0) : f x = f (a • x) := by
+  egrind
+
 /-! ## Soundness: satisfiable ordering-hypothesis sets fail cleanly. -/
 
 /-- error: egrind_linarith: the linarith solver derived no contradiction -/

@@ -970,6 +970,15 @@ float lrs_unbox_float32(b_lean_obj_arg o) { return lean_unbox_float32(o); }
 
 lean_obj_res lrs_io_mk_world() { return lean_io_mk_world(); }
 
+/* Closure application. Used to invoke a constant obtained from the IR
+ * interpreter (`lean_eval_const`): apply its arguments one at a time (partial
+ * application when arity > 1), then the IO world token, then read the IO result.
+ * `lean_apply_1` consumes the closure and the argument (owned), returning an
+ * owned result. */
+lean_obj_res lrs_apply_1(lean_obj_arg f, lean_obj_arg a1) {
+  return lean_apply_1(f, a1);
+}
+
 lean_obj_res lrs_void_mk(lean_obj_arg a) { return lean_void_mk(a); }
 
 bool lrs_io_result_is_ok(b_lean_obj_arg r) { return lean_io_result_is_ok(r); }

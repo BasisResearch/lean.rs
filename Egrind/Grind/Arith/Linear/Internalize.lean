@@ -97,4 +97,13 @@ def internalize (e : Expr) (parent? : Option Expr) : GoalM Unit := do
     pure ()
     linearExt.markTerm e
 
+/-- Internalize an equality endpoint even when it is an atomic NatModule term. The core grind
+traversal marks such endpoints before invoking the solver; the standalone driver must do so
+explicitly. -/
+def internalizeNatModuleTerm (e : Expr) : GoalM Unit := do
+  let type ← inferType e
+  let some natStructId ← getNatStructId? type | return ()
+  OfNatModuleM.run natStructId do
+    discard <| ofNatModule e
+
 end Egrind.Grind.Arith.Linear

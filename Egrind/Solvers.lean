@@ -6,6 +6,7 @@ import Egrind.Grind.Arith.CommRing.Internalize
 import Egrind.Grind.Arith.Linear.Search
 import Egrind.Grind.Arith.Linear.IneqCnstr
 import Egrind.Grind.Arith.Linear.Internalize
+import Egrind.Grind.Arith.Linear.PropagateEq
 import Egrind.Grind.Arith.Cutsat.Search
 import Egrind.Grind.Arith.Cutsat.EqCnstr
 import Egrind.Grind.Arith.Cutsat.LeCnstr
@@ -73,22 +74,29 @@ structure OrderHyp where
   e    : Expr          -- the hypothesis type `a ⋈ b`
   pf   : Expr          -- proof of `e`
 
-/-- Collect the order hypotheses from the local context, and their common carrier type (all must
-share it — a single `Struct`). Returns `none` if there are no order hypotheses. -/
-def collectOrderHyps : MetaM (Option (Expr × Array OrderHyp)) := do
+/-- Collect positive and negated order hypotheses from the local context, and their common carrier
+type (all must share it — a single `Struct`). -/
+def collectOrderHyps : MetaM (Option (Expr × Array OrderHyp × Array OrderHyp)) := do
   let mut type? : Option Expr := none
-  let mut hyps : Array OrderHyp := #[]
+  let mut trueHyps : Array OrderHyp := #[]
+  let mut falseHyps : Array OrderHyp := #[]
   for ldecl in ← getLCtx do
     if ldecl.isImplementationDetail then continue
     let ty ← instantiateMVars ldecl.type
-    let some (kind, a, b) := parseOrderCnstr? ty | continue
+    let (eqTrue, e, kind, a, b) ← match parseOrderCnstr? ty with
+      | some (kind, a, b) => pure (true, ty, kind, a, b)
+      | none =>
+        let some inner := ty.not? | continue
+        let some (kind, a, b) := parseOrderCnstr? inner | continue
+        pure (false, inner, kind, a, b)
     let aty ← inferType a
     match type? with
     | some t => unless ← isDefEq t aty do continue
     | none   => type? := some aty
-    hyps := hyps.push { kind, a, b, e := ty, pf := ldecl.toExpr }
+    let hyp : OrderHyp := { kind, a, b, e, pf := ldecl.toExpr }
+    if eqTrue then trueHyps := trueHyps.push hyp else falseHyps := falseHyps.push hyp
   match type? with
-  | some t => return some (t, hyps)
+  | some t => return some (t, trueHyps, falseHyps)
   | none   => return none
 
 /-- Collect the equality hypotheses `a = b` from the local context, as `(a, b, proof)`. These
@@ -191,12 +199,16 @@ def buildStruct (type : Expr) (atoms : Array Expr) : GoalM (Nat × Std.HashMap E
 **egg↔solver equality exchange** — feed every atom pair egg merges (given the equality hypotheses
 `eqHyps`) to the solver as equality edges — and return the solver's `False` proof if it closed. -/
 def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp)
-    (eqHyps : Array (Expr × Expr × Expr)) : GoalM (Option Expr) := do
+    (eqHyps : Array (Expr × Expr × Expr)) (provePath? : Option (Expr × Expr) := none) :
+    GoalM (Option Expr × Option Expr) := do
   -- Distinct atoms (structural), in first-seen order, over both constraint sets.
   let mut atoms : Array Expr := #[]
   let mut seen : Std.HashSet Expr := {}
   for h in trueHyps ++ falseHyps do
     for e in #[h.a, h.b] do
+      unless seen.contains e do seen := seen.insert e; atoms := atoms.push e
+  if let some (a, b) := provePath? then
+    for e in #[a, b] do
       unless seen.contains e do seen := seen.insert e; atoms := atoms.push e
   let (structId, idOf) ← buildStruct type atoms
   for h in trueHyps do
@@ -214,7 +226,15 @@ def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp)
   -- Equality exchange: egg's congruence merges become order equality edges (indices are NodeIds).
   for (i, j, a, b, proof) in ← eggEqualAtomPairs atoms eqHyps do
     OrderM.run structId (assertEqEdges i j a b proof)
-  return (← getThe Goal).falseProof?
+  let pathProof? ← match provePath? with
+    | some (a, b) =>
+      let some u := idOf[a]? | pure none
+      let some v := idOf[b]? | pure none
+      OrderM.run structId do
+        if (← getProof? u v).isSome then pure (some (← mkProofForPath u v))
+        else pure none
+    | none => pure none
+  return ((← getThe Goal).falseProof?, pathProof?)
 
 /-- Try to close `goal` with grind's vendored Order solver on the shim. Two shapes:
 - the goal is `False` (or unrelated): assert the hypotheses and refute directly;
@@ -223,15 +243,15 @@ def runOrderSolver (type : Expr) (trueHyps falseHyps : Array OrderHyp)
   derive `False`, and close via `Classical.byContradiction`.
 Returns `true` (and assigns the goal) on success; `false` if the solver derived no contradiction. -/
 def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
-  let some (type, hyps) ← collectOrderHyps | return false
-  if hyps.isEmpty then return false
+  let some (type, trueHyps, falseHyps) ← collectOrderHyps | return false
+  if trueHyps.isEmpty && falseHyps.isEmpty then return false
   let eqHyps ← collectEqHyps
   let target ← instantiateMVars (← goal.getType)
   -- Goal is an equality `a = b` of the carrier: the solver may *derive* it (antisymmetry,
   -- `a ≤ b, b ≤ a ⊢ a = b`) and hand it back via `pushEq` — the reverse exchange direction.
   if let some (_, a, b) := target.eq? then
     if ← isDefEq (← inferType a) type then
-      let (_, gst) ← (runOrderSolver type hyps #[] eqHyps).run
+      let ((_, _), gst) ← (runOrderSolver type trueHyps falseHyps eqHyps).run
       for (x, y, pf) in gst.pushedEqs do
         if (← isDefEq x a) && (← isDefEq y b) then
           goal.assign (← mkExpectedTypeHint pf target); return true
@@ -241,10 +261,17 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
   -- Goal is an order constraint of the same carrier: prove by refuting its negation.
   if let some (kind, a, b) := parseOrderCnstr? target then
     if ← isDefEq (← inferType a) type then
+      let ((_, pathProof?), _) ←
+        (runOrderSolver type trueHyps falseHyps eqHyps (some (a, b))).run
+      if let some pf := pathProof? then
+        if ← isDefEq (← inferType pf) target then
+          goal.assign (← mkExpectedTypeHint pf target)
+          return true
       let notP := mkNot target
       let lam? ← withLocalDeclD `hneg notP fun hfv => do
         let falseHyp : OrderHyp := { kind, a, b, e := target, pf := hfv }
-        let (fp?, _) ← (runOrderSolver type hyps #[falseHyp] eqHyps).run
+        let ((fp?, _), _) ←
+          (runOrderSolver type trueHyps (falseHyps.push falseHyp) eqHyps).run
         match fp? with
         | some fp => return some (← mkLambdaFVars #[hfv] fp)   -- `: ¬P → False`
         | none    => return none
@@ -252,7 +279,7 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
       goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
       return true
   -- Otherwise: refute directly (goal is `False`, or closed via `False.elim`).
-  let (fp?, _) ← (runOrderSolver type hyps #[] eqHyps).run
+  let ((fp?, _), _) ← (runOrderSolver type trueHyps falseHyps eqHyps).run
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then
     goal.assign (← mkExpectedTypeHint falseProof target)
@@ -265,10 +292,10 @@ def trySolveOrder (goal : MVarId) : MetaM Bool := goal.withContext do
 asserts them as hypotheses, so egg's congruence closure (and every other solver) builds on them:
 `x ≤ y, y ≤ x ⊢ f x = f y` closes by deriving `x = y` here and congruence in egg. -/
 def orderDerivedEqs (goal : MVarId) : MetaM (Array (Expr × Expr × Expr)) := goal.withContext do
-  let some (type, hyps) ← collectOrderHyps | return #[]
-  if hyps.isEmpty then return #[]
+  let some (type, trueHyps, falseHyps) ← collectOrderHyps | return #[]
+  if trueHyps.isEmpty && falseHyps.isEmpty then return #[]
   let eqHyps ← collectEqHyps
-  let (_, gst) ← (runOrderSolver type hyps #[] eqHyps).run
+  let ((_, _), gst) ← (runOrderSolver type trueHyps falseHyps eqHyps).run
   return gst.pushedEqs
 
 /-- Spike tactic: close a goal with grind's vendored Order theory solver on the egg-backed shim. -/
@@ -337,6 +364,9 @@ open Egrind.Grind (registerEqProof registerDiseqProof registerFactTrue registerF
 disequality (registering each proof), then run `check` to fixpoint. Returns the solver's `False`
 proof if a disequality collapsed (the goal is closed by refutation). -/
 def runACSolver (eqs diseqs : Array ACHyp) : GoalM (Option Expr) := do
+  -- Persistent hash-consing so `mkVar` unifies structurally-equal terms across sources (the
+  -- neutral element `0` from the `LawfulIdentity` instance vs. the goal's `0`).
+  Egrind.Grind.enableHashCons
   -- Pass 1: internalize every side of every fact first, so each AC operator is detected and every
   -- operand — including an atomic side like `c` in `a + b = c`, which becomes an AC variable only
   -- because it also appears as an operand of `+` in another fact — is a known variable before any
@@ -506,12 +536,58 @@ def collectOrdFacts : MetaM (Array OrdFact) := do
   return out
 
 open Egrind.Grind.Arith.Linear (propagateIneq) in
-/-- Run grind's vendored linarith search in `GoalM`: register each fed fact's proof, assert it via
-`propagateIneq`, then run `check`. Returns the search's `False` proof if the set was unsatisfiable. -/
-def runLinarithSolver (facts : Array OrdFact) : GoalM (Option Expr) := do
+/-- Run grind's vendored linarith search in `GoalM`: feed ordering and module equality facts, then
+run `check`. Returns the search's `False` proof if the set was unsatisfiable. -/
+def runLinarithSolver (facts : Array OrdFact) (eqs diseqs : Array ACHyp := #[]) :
+    GoalM (Option Expr) := do
+  Egrind.Grind.enableHashCons
+  -- grind hash-conses the complete goal before the pointer-keyed solver sees it. Recreate that
+  -- invariant in one persistent pass over the feed; per-variable structural scans are quadratic.
+  let facts ← facts.mapM fun f =>
+    return { f with e := (← Egrind.Grind.shareCommon f.e) }
+  let eqs ← eqs.mapM fun c => do
+    let a ← Egrind.Grind.shareCommon c.a
+    let b ← Egrind.Grind.shareCommon c.b
+    return { c with a, b }
+  let diseqs ← diseqs.mapM fun c => do
+    let a ← Egrind.Grind.shareCommon c.a
+    let b ← Egrind.Grind.shareCommon c.b
+    return { c with a, b }
   for f in facts do
     if f.eqTrue then registerFactTrue f.e f.h else registerFactFalse f.e f.h
     propagateIneq f.e f.eqTrue
+  for c in eqs ++ diseqs do
+    -- Linear internalization ignores arithmetic terms with no enclosing proposition. Supply
+    -- their actual equality as the non-arithmetic parent, as grind's core traversal does.
+    let parent ← mkEq c.a c.b
+    Egrind.Grind.Arith.Linear.internalize c.a (some parent)
+    Egrind.Grind.Arith.Linear.internalize c.b (some parent)
+  let hasNatModule ← (eqs ++ diseqs).anyM fun c => do
+    return (← Egrind.Grind.Arith.Linear.getTermNatStructId? c.a).isSome ||
+      (← Egrind.Grind.Arith.Linear.getTermNatStructId? c.b).isSome
+  if hasNatModule then
+    for c in eqs ++ diseqs do
+      Egrind.Grind.Arith.Linear.internalizeNatModuleTerm c.a
+      Egrind.Grind.Arith.Linear.internalizeNatModuleTerm c.b
+    for d in diseqs do
+      for e in eqs do
+        if ← Egrind.Grind.isInconsistent then break
+        if let some h₁ ← Egrind.Grind.Arith.Linear.proveNatModuleEq? d.a e.a then
+          if let some h₂ ← Egrind.Grind.Arith.Linear.proveNatModuleEq? e.b d.b then
+            Egrind.Grind.closeGoal <| mkApp d.h (← mkEqTrans h₁ (← mkEqTrans e.h h₂))
+            break
+        if let some h₁ ← Egrind.Grind.Arith.Linear.proveNatModuleEq? d.a e.b then
+          if let some h₂ ← Egrind.Grind.Arith.Linear.proveNatModuleEq? e.a d.b then
+            Egrind.Grind.closeGoal <| mkApp d.h
+              (← mkEqTrans h₁ (← mkEqTrans (← mkEqSymm e.h) h₂))
+            break
+  if ← Egrind.Grind.isInconsistent then return (← get).falseProof?
+  for e in eqs do
+    registerEqProof e.a e.b e.h
+    Egrind.Grind.Arith.Linear.processNewEq e.a e.b
+  for d in diseqs do
+    registerDiseqProof d.a d.b d.h
+    Egrind.Grind.Arith.Linear.processNewDiseq d.a d.b
   discard <| Egrind.Grind.Arith.Linear.check
   return (← get).falseProof?
 
@@ -520,26 +596,46 @@ is proved by refuting its negation (fed as a false fact); otherwise the context'
 refuted directly. -/
 def trySolveLinarith (goal : MVarId) : MetaM Bool := goal.withContext do
   let facts ← collectOrdFacts
+  let (eqs, diseqs) ← collectACHyps
   let target ← instantiateMVars (← goal.getType)
   if (parseOrderCnstr? target).isSome then
     let notP := mkNot target
     let lam? ← withLocalDeclD `hneg notP fun hfv => do
       let facts' := facts.push { e := target, eqTrue := false, h := hfv }
-      let (fp?, _) ← (runLinarithSolver facts').run
+      let (fp?, _) ← (runLinarithSolver facts' eqs diseqs).run
       match fp? with
       | some fp => return some (← mkLambdaFVars #[hfv] fp)
       | none    => return none
     let some lam := lam? | return false
     goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
     return true
-  if facts.isEmpty then return false
-  let (fp?, _) ← (runLinarithSolver facts).run
+  if let some (_, a, b) := target.eq? then
+    let notP := mkNot target
+    let lam? ← withLocalDeclD `hneg notP fun hfv => do
+      let (fp?, _) ← (runLinarithSolver facts eqs (diseqs.push { a, b, h := hfv })).run
+      match fp? with
+      | some fp => return some (← mkLambdaFVars #[hfv] fp)
+      | none => return none
+    let some lam := lam? | return false
+    goal.assign (← mkAppOptM ``Classical.byContradiction #[some target, some lam])
+    return true
+  if facts.isEmpty && eqs.isEmpty && diseqs.isEmpty then return false
+  let (fp?, _) ← (runLinarithSolver facts eqs diseqs).run
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then
     goal.assign (← mkExpectedTypeHint falseProof target)
   else
     goal.assign (← mkAppOptM ``False.elim #[target, falseProof])
   return true
+
+/-- Equalities derived by linarith without closing the goal. These are fed back to egg and the
+other solvers by `egrindCore`. -/
+def linarithDerivedEqs (goal : MVarId) : MetaM (Array (Expr × Expr × Expr)) := goal.withContext do
+  let facts ← collectOrdFacts
+  let (eqs, diseqs) ← collectACHyps
+  if facts.isEmpty && eqs.isEmpty && diseqs.isEmpty then return #[]
+  let (_, gst) ← (runLinarithSolver facts eqs diseqs).run
+  return gst.pushedEqs
 
 /-- Spike tactic: close a goal with grind's vendored linarith theory solver on the egg-backed shim. -/
 elab "egrind_linarith" : tactic => do
@@ -628,12 +724,27 @@ equalities/disequalities (`processNewEq`/`processNewDiseq`), each with its regis
 run `check`. Returns the search's `False` proof if the integer constraint set was unsatisfiable. -/
 def runCutsatSolver (ords1 : Array OrdFact) (eqs1 diseqs1 : Array ACHyp)
     (dvds : Array OrdFact := #[]) : GoalM (Option Expr × Array Expr) := do
+  Egrind.Grind.enableHashCons
   -- Convert `Int` strict `<` facts to `≤` (cutsat's `<` path needs `ToInt`; the `≤` path closes on
   -- the shim), then hash-cons fed terms so a variable shared across hypotheses is one canonical
   -- pointer (cutsat's ptr-keyed `varMap`). No ineq pre-normalization is needed: `propagateIntLe`
   -- reifies raw `a ≤ b` via `toLinearExpr` + the `.coreExpr` (`le_norm_expr`) reflection bridge.
   let ords2 ← ords1.mapM fun o => cutsatConvertLt o
-  let (ords, eqs, diseqs, dvds) := canonCutsatFacts ords2 eqs1 diseqs1 dvds
+  let (ords0, eqs0, diseqs0, dvds0) := canonCutsatFacts ords2 eqs1 diseqs1 dvds
+  -- Seed the persistent sharing state with the complete feed. Cutsat constructs more terms
+  -- while normalizing nonlinear polynomials; those must share pointers with these inputs too.
+  let ords : Array OrdFact ← ords0.mapM fun (o : OrdFact) =>
+    return { o with e := (← Egrind.Grind.shareCommon o.e) }
+  let eqs : Array ACHyp ← eqs0.mapM fun (c : ACHyp) => do
+    let a ← Egrind.Grind.shareCommon c.a
+    let b ← Egrind.Grind.shareCommon c.b
+    return { c with a, b }
+  let diseqs : Array ACHyp ← diseqs0.mapM fun (c : ACHyp) => do
+    let a ← Egrind.Grind.shareCommon c.a
+    let b ← Egrind.Grind.shareCommon c.b
+    return { c with a, b }
+  let dvds : Array OrdFact ← dvds0.mapM fun (o : OrdFact) =>
+    return { o with e := (← Egrind.Grind.shareCommon o.e) }
   for o in ords do
     if o.eqTrue then registerFactTrue o.e o.h else registerFactFalse o.e o.h
     if (parseOrderCnstr? o.e).any (·.1 matches .lt) then
@@ -833,7 +944,9 @@ def trySolveCutsat (goal : MVarId)
   if ords.isEmpty && eqs.isEmpty && diseqs.isEmpty && dvds.isEmpty then return false
   let ((fp?, exports), _) ← (runCutsatSolver ords eqs diseqs dvds).run
   trace[Egrind.debug] "cutsat search: {fp?.isSome}"
-  if fp?.isNone then
+  -- Only divisibility propagation creates genuinely new facts here. Other pushes repeat
+  -- already-fed normalized equalities and bounds with fresh instance syntax.
+  if fp?.isNone && !dvds.isEmpty then
     if let some ref := pushedOut? then ref.set exports
   let some falseProof := fp? | return false
   if ← isDefEq target (mkConst ``False) then

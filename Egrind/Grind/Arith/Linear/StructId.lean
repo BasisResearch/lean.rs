@@ -175,16 +175,9 @@ where
     let isPreorderInst? ← mkIsPreorderInst? u type leInst?
     let isPartialInst? ← mkIsPartialOrderInst? u type leInst?
     let isLinearInst? ← mkIsLinearOrderInst? u type leInst?
-    if (← getConfig).ring && ringId?.isSome && isPreorderInst?.isNone then
-      /-
-      If the type is a `Ring` **and** is not even a preorder **and** `grind ring` is enabled,
-      we let `grind ring` process the equalities and disequalities. There is no
-      point in using `linarith` in this case.
-      **IMPORTANT** We mark the type as a "forbiddenNatModule". It would be pointless to recheck everything in
-      in `getNatStructId?`
-      -/
-      modify' fun s => { s with forbiddenNatModules := s.forbiddenNatModules.insert { expr := type } }
-      return none
+    -- The standalone egrind driver invokes CommRing before linarith. Do not permanently defer
+    -- unordered rings here: CommRing may be disabled, and the linear module supports their
+    -- additive/scalar fragment directly.
     let commRingInst? ← getCommRingInst? ringId?
     let ringInst? ← mkRingInst? u type commRingInst?
     let some intModuleInst ← mkIntModuleInst? u type ringInst? | return none
@@ -195,11 +188,6 @@ where
         synthInstance? <| mkApp4 (mkConst ``Grind.OrderedAdd [u]) type addInst leInst isPreorderInst
       | _, _ => pure none
     let isPreorderInst? := if orderedAddInst?.isNone then none else isPreorderInst?
-    -- preorderInst? may have been reset, check again whether this module is needed.
-    if (← getConfig).ring && ringId?.isSome && isPreorderInst?.isNone then
-      -- See comment above
-      modify' fun s => { s with forbiddenNatModules := s.forbiddenNatModules.insert { expr := type } }
-      return none
     let isPartialInst? ← checkToFieldDefEq? leInst? isPreorderInst? isPartialInst? ``Std.IsPartialOrder.toIsPreorder u type
     let isLinearInst? ← checkToFieldDefEq? leInst? isPartialInst? isLinearInst? ``Std.IsLinearOrder.toIsPartialOrder u type
     let addCommGroupInst := mkApp2 (mkConst ``Grind.IntModule.toAddCommGroup [u]) type intModuleInst

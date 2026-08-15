@@ -158,13 +158,26 @@ theorem toNat_cases (a : Int) : ((a.toNat : Int) = a) ∨ a.toNat = 0 := by
   · exact .inl (Int.toNat_of_nonneg h)
   · exact .inr (Int.toNat_eq_zero.mpr h)
 
+/-- Materialized recurrence for sums of ranges. The list equations otherwise create the useful
+arithmetic RHS only inside egg, where cutsat cannot consume it. -/
+theorem sum_range_succ (n : Nat) :
+    (List.range (n + 1)).sum = (List.range n).sum + n := by
+  simp [List.range_succ]
+
+/-- A singleton append adds exactly one valid index, so dropping at any valid index preserves
+the singleton tail. This packages the arithmetic side condition for Lean E-matching. -/
+theorem drop_append_singleton_of_lt_length {xs : List α} {x : α} {i : Nat}
+    (h : i < (xs ++ [x]).length) : (xs ++ [x]).drop i = xs.drop i ++ [x] := by
+  apply List.drop_append_of_le_length
+  exact Nat.le_of_lt_succ (by simpa using h)
+
 /-- A small built-in set of unconditional `Nat` identities, so the common arithmetic goals close
 even before any `@[grind]` lemma is consulted. These are ordinary theorems, reified exactly like
 any DB-sourced one — no hardcoded egg rules. -/
 def builtinLemmas : List Name :=
-  [``Nat.mul_comm, ``Nat.add_comm, ``Nat.mul_one, ``Nat.one_mul,
+  [``Nat.mul_comm, ``Nat.add_comm, ``Nat.add_one, ``Nat.mul_one, ``Nat.one_mul,
    ``Nat.add_zero, ``Nat.zero_add, ``Nat.mul_zero, ``Nat.zero_mul,
-   ``Nat.add_assoc, ``Nat.mul_assoc,
+   ``Nat.add_assoc, ``Nat.mul_assoc, ``Nat.pow_add,
    -- M8 truth propagation: `True`/`False` collapse through the propositional connectives.
    -- With every propositional fact seeded as `P = True` (`¬P` as `P = False`), these rules +
    -- egg's congruence do grind's upward/downward propagation (`Propagate.lean`) in-graph.
@@ -189,11 +202,13 @@ def builtinLemmas : List Name :=
    ``Bool.not_eq_true, ``Bool.not_eq_false, ``Bool.or_eq_false_iff,
    ``Egrind.bne_unfold, ``beq_self_eq_true,
    -- Bool + Prop idempotence (nonlinear egg patterns — egg supports repeated vars).
-   ``Bool.and_self, ``Bool.or_self, ``Bool.not_not,
+   ``Bool.and_self, ``Bool.or_self, ``Bool.not_not, ``BEq.comm,
    ``and_self, ``or_self, ``Classical.not_not,
    -- List append units — `only` mode suppresses the DB, but grind's AC handles identity
    -- elements instance-wise, so the units must hold as builtins.
    ``List.append_nil, ``List.nil_append, ``List.append_assoc,
+   ``List.sum_append, ``List.sum_cons, ``List.sum_nil, ``List.take_length,
+   ``Egrind.sum_range_succ,
    -- Grind algebra-class axioms as egg rules — instance wildcards make the patterns
    -- spelling-blind, so the class-generic `0`/`1` literals match any defeq instance path.
    ``Lean.Grind.Semiring.zero_mul, ``Lean.Grind.Semiring.mul_zero,
@@ -208,56 +223,83 @@ def builtinLemmas : List Name :=
    -- equality (Iff rules, via the propext path).
    ``beq_iff_eq, ``beq_eq_false_iff_ne]
 
-/-- Per-head DB frequency (M15): how many E-match theorems mention each application head in
-their patterns. Ubiquitous heads (`LE.le` in a mathlib env: thousands) activate rule floods;
-the rarity-prioritized cap below uses this to keep the specific rules. Computed once per
-process from the memoized pattern-head sets. -/
-initialize headFreqCache : IO.Ref (Option (Std.HashMap Name Nat)) ← IO.mkRef none
+/-- Versioned inverted index for the grind DB (M15). Each goal queries only theorem postings
+for heads it contains instead of rescanning all ~10K theorems. `version` follows declarations
+and `attribute [grind]` changes, so local annotations invalidate the index. -/
+private structure EMatchDbIndex where
+  version : Nat × Nat × Nat
+  thms    : Array (Lean.Meta.Grind.Origin × Lean.Meta.Grind.EMatchTheorem)
+  byHead  : Std.HashMap Name (Array Nat)
+  freq    : Std.HashMap Name Nat
 
-def headFreqs : MetaM (Std.HashMap Name Nat) := do
-  if let some m := (← headFreqCache.get) then return m
+initialize ematchDbIndexCache : IO.Ref (Option EMatchDbIndex) ← IO.mkRef none
+
+private def ematchDbIndex : MetaM EMatchDbIndex := do
+  let version ← ematchDbKey
+  if let some idx := ← ematchDbIndexCache.get then
+    if idx.version == version then return idx
   let thms ← allEMatchTheorems
-  let mut m : Std.HashMap Name Nat := {}
-  for (_, thm) in thms do
+  let mut byHead : Std.HashMap Name (Array Nat) := {}
+  let mut freq : Std.HashMap Name Nat := {}
+  for i in [0:thms.size] do
+    let (_, thm) := thms[i]!
     for h in (← patSymsOf thm).toList do
-      m := m.insert h ((m.getD h 0) + 1)
-  headFreqCache.set (some m)
-  return m
+      byHead := byHead.insert h ((byHead.getD h #[]).push i)
+      freq := freq.insert h ((freq.getD h 0) + 1)
+  let idx := { version, thms, byHead, freq }
+  ematchDbIndexCache.set (some idx)
+  return idx
+
+/-- DB theorem indices sharing a head with the goal, scheduled fairly across matching heads.
+
+Heads are ordered rarest-first, but each head contributes at most one unseen theorem before
+any head contributes its next theorem. This keeps the specificity bias while preventing one
+moderately rare, high-volume head from consuming the global gather cap. The second component
+is the frequency of the head that scheduled the theorem. -/
+private def relevantCandidateIndices (knownHeads : NameSet) :
+    MetaM (EMatchDbIndex × Array (Nat × Nat)) := do
+  let idx ← ematchDbIndex
+  let mut heads : Array (Name × Nat) := #[]
+  for h in knownHeads.toList do
+    unless (idx.byHead.getD h #[]).isEmpty do
+      heads := heads.push (h, idx.freq.getD h 1)
+  heads := heads.qsort fun a b =>
+    a.2 < b.2 || (a.2 == b.2 && a.1.toString < b.1.toString)
+  let maxDepth := heads.foldl (fun n (h, _) => max n (idx.byHead.getD h #[]).size) 0
+  let mut seen : Std.HashSet Nat := {}
+  let mut scheduled : Array (Nat × Nat) := #[]
+  for depth in [0:maxDepth] do
+    for (h, score) in heads do
+      let postings := idx.byHead.getD h #[]
+      if depth < postings.size then
+        let theoremIdx := postings[depth]!
+        unless seen.contains theoremIdx do
+          seen := seen.insert theoremIdx
+          scheduled := scheduled.push (theoremIdx, score)
+  return (idx, scheduled)
 
 /-- One-pass gathering (M15): the goal-relevant equational lemma names, conditional/forward
 lemma names, and stored-pattern theorems, from a **single** scan of the ~10K-entry DB (three
 separate scans per goal were a measured per-goal cost). -/
 def gatherAllRelevant (knownHeads : NameSet) :
     MetaM (List Name × List Name × Array Lean.Meta.Grind.EMatchTheorem) := do
-  let thms ← allEMatchTheorems
-  -- Rarity-prioritized candidate order + processing cap (M15): a ubiquitous head (`LE.le`
+  -- Head-fair, rarity-prioritized candidate order + processing cap (M15): a ubiquitous head (`LE.le`
   -- at mathlib scale) can activate thousands of candidates, and classification (reify) per
   -- candidate is the measured first-gather whnf burn. Score by the rarest goal-shared
-  -- pattern head, process the most specific 512, log the truncation (no silent caps).
-  let freqs ← headFreqs
-  let mut cands : Array ((Lean.Meta.Grind.Origin × Lean.Meta.Grind.EMatchTheorem) × Nat) := #[]
-  for (origin, thm) in thms do
-    let patSyms ← patSymsOf thm
-    -- A head absent from the (per-process, possibly stale) frequency map is a NEWLY tagged
-    -- lemma — treat it as rarest (priority 1), never drop it (the frozen-map drop bug).
-    let mut score : Nat := 1000000
-    let mut shared := false
-    for h in patSyms.toList do
-      if knownHeads.contains h then
-        shared := true
-        score := min score (freqs.getD h 1)
-    if shared then
-      cands := cands.push ((origin, thm), score)
-  let sorted := cands.qsort (fun a b => a.2 < b.2)
-  if sorted.size > 512 then
-    trace[Egrind] "DB gather capped: processing 512 of {sorted.size} candidates (rarity-ordered)"
+  -- pattern head, but take one candidate per active head before taking a second. Process 384
+  -- candidates and log truncation (no silent caps).
+  let (idx, sorted) ← relevantCandidateIndices knownHeads
+  if sorted.size > 384 then
+    trace[Egrind]
+      "DB gather capped: processing 384 of {sorted.size} candidates (head-fair, rarity-ordered)"
   let mut eqs : Array Name := #[]
   let mut conds : Array Name := #[]
   let mut stored : Array Lean.Meta.Grind.EMatchTheorem := #[]
   let mut seenEq : NameSet := {}
   let mut seenCond : NameSet := {}
   let mut seenStored : Std.HashSet Name := {}
-  for ((origin, thm), _) in sorted.toSubarray 0 (min sorted.size 512) do
+  for (i, _) in sorted.toSubarray 0 (min sorted.size 384) do
+    let (origin, thm) := idx.thms[i]!
     let .decl d := origin | continue
     let isEqKind := match thm.kind with
       | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
@@ -266,7 +308,7 @@ def gatherAllRelevant (knownHeads : NameSet) :
       | .fwd | .default _ | .user => true
       | _ => false)
     let reified? ← if relevantKind then reifyLemma d else pure none
-    if isEqKind && reified?.isSome then
+    if reified?.isSome && isEqKind then
       unless seenEq.contains d do
         eqs := eqs.push d; seenEq := seenEq.insert d
     if relevantKind && reified?.isNone then
@@ -281,60 +323,6 @@ def gatherAllRelevant (knownHeads : NameSet) :
         seenStored := seenStored.insert d
         stored := stored.push thm
   return (eqs.toList, conds.toList, stored)
-
-/-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
-declaration shares an application head with the goal — **rarity-ordered** (M15): a theorem's
-score is the DB frequency of its rarest goal-shared pattern head, ascending, so callers can
-cap the flood a ubiquitous head activates while keeping the specific rules. -/
-def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
-  let thms ← allEMatchTheorems
-  let freqs ← headFreqs
-  let mut out : Array (Name × Nat) := #[]
-  let mut seen : NameSet := {}
-  for (origin, thm) in thms do
-    let isEq := match thm.kind with
-      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
-      | _ => false
-    if isEq then
-      if let .decl d := origin then
-        unless seen.contains d do
-          let patSyms ← patSymsOf thm
-          let mut score : Nat := 1000000
-          let mut shared := false
-          for h in patSyms.toList do
-            if goalSyms.contains h then
-              shared := true
-              score := min score (freqs.getD h 1)
-          if shared then
-            out := out.push (d, score)
-            seen := seen.insert d
-  return ((out.qsort (fun a b => a.2 < b.2)).map (·.1)).toList
-
-/-- Goal-relevant `@[grind]` theorems the **egg-rewrite** path *can't* take — i.e. conditional
-equations (`H → l = r`) and forward rules (`→`) — to be E-matched in Lean by the saturation loop
-(`Egrind.Saturate`). A theorem qualifies when its kind is equational or forward, it shares an
-application head with the goal, and it does **not** reify to a plain unconditional rewrite
-(`reifyLemma = none`, i.e. it has a premise or a non-equational conclusion). -/
-def gatherGrindMatchLemmas (goalSyms : NameSet) : MetaM (List Name) := do
-  let thms ← allEMatchTheorems
-  let mut out : Array Name := #[]
-  let mut seen : NameSet := {}
-  for (origin, thm) in thms do
-    -- Equational, forward, or grind's `default`/`user` pattern kinds — the `reifyLemma = none`
-    -- gate below keeps only those the egg-rewrite path can't take (a premise or non-eq
-    -- conclusion). `default` is what a bare `@[grind]` on an implication registers as.
-    let relevantKind := match thm.kind with
-      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd | .fwd | .default _ | .user => true
-      | _ => false
-    if relevantKind then
-      if let .decl d := origin then
-        unless seen.contains d do
-          let patSyms ← patSymsOf thm
-          if patSyms.any (goalSyms.contains ·) then
-            if (← reifyLemma d).isNone then
-              out := out.push d
-              seen := seen.insert d
-  return out.toList
 
 /-- Is the rendered rule a *structural rearrangement* — both sides apps whose pattern-variable
 sets coincide (`append_assoc`, `mul_comm`)? Those install **bidirectionally**: grind's ematch
@@ -364,6 +352,62 @@ def isRearrangement (l r : String) : Bool := Id.run do
   let lHas := li + 1 < l.length
   let rHas := ri + 1 < r.length
   return (lHas || rHas) && (li != ri)
+
+/-- Goal-relevant `@[grind]` **equational** theorems: those whose kind is equational and whose
+declaration shares an application head with the goal — **rarity-ordered** (M15): a theorem's
+score is the DB frequency of its rarest goal-shared pattern head, ascending, so callers can
+cap the flood a ubiquitous head activates while keeping the specific rules. -/
+def gatherGrindEqLemmas (goalSyms : NameSet) : MetaM (List Name) := do
+  let (idx, cands) ← relevantCandidateIndices goalSyms
+  let mut out : Array Name := #[]
+  let mut seen : NameSet := {}
+  for (i, _) in cands do
+    let (origin, thm) := idx.thms[i]!
+    let baseEq := match thm.kind with
+      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd => true
+      | _ => false
+    if let .decl d := origin then
+      unless seen.contains d do
+        -- `.user` = a `grind_pattern`-declared equation. Reify it into the egg-rule path *only when
+        -- it is a rearrangement* (`grind_shelf`'s `self_distrib`), so it installs bidirectionally
+        -- and egg fires the direction the goal needs. Gated to rearrangements: adding *every* ambient
+        -- `.user` theorem as an egg rule regressed a large-number cutsat perf file (`grind_proof_perf_issue`).
+        let include? ← if baseEq then pure true
+          else if thm.kind matches .user then
+            match ← reifyLemma d with
+            | some (_, l, r) => pure (isRearrangement l r)
+            | none => pure false
+          else pure false
+        if include? then
+          out := out.push d
+          seen := seen.insert d
+  return out.toList
+
+/-- Goal-relevant `@[grind]` theorems the **egg-rewrite** path *can't* take — i.e. conditional
+equations (`H → l = r`) and forward rules (`→`) — to be E-matched in Lean by the saturation loop
+(`Egrind.Saturate`). A theorem qualifies when its kind is equational or forward, it shares an
+application head with the goal, and it does **not** reify to a plain unconditional rewrite
+(`reifyLemma = none`, i.e. it has a premise or a non-equational conclusion). -/
+def gatherGrindMatchLemmas (goalSyms : NameSet) : MetaM (List Name) := do
+  let thms ← allEMatchTheorems
+  let mut out : Array Name := #[]
+  let mut seen : NameSet := {}
+  for (origin, thm) in thms do
+    -- Equational, forward, or grind's `default`/`user` pattern kinds — the `reifyLemma = none`
+    -- gate below keeps only those the egg-rewrite path can't take (a premise or non-eq
+    -- conclusion). `default` is what a bare `@[grind]` on an implication registers as.
+    let relevantKind := match thm.kind with
+      | .eqLhs _ | .eqRhs _ | .eqBoth _ | .eqBwd | .fwd | .default _ | .user => true
+      | _ => false
+    if relevantKind then
+      if let .decl d := origin then
+        unless seen.contains d do
+          let patSyms ← patSymsOf thm
+          if patSyms.any (goalSyms.contains ·) then
+            if (← reifyLemma d).isNone then
+              out := out.push d
+              seen := seen.insert d
+  return out.toList
 
 /-- Build an egg `RuleSet` by reifying each lemma, skipping those that don't fit egg's
 static-rewrite model. -/
@@ -477,6 +521,88 @@ def ctorDistinctNeqs (space : Array Expr) : MetaM (Array (Expr × Expr × Expr))
         catch _ => pure none
         if let some pf := pf? then
           out := out.push (t1, t2, pf)
+  return out
+
+/-- The terms (not just fvars) that `es` **project** — a `.proj` node's structure argument or a
+projection-function application's structure argument. Generalizes `Split.projectedFVars` to
+arbitrary structure-headed terms (e.g. `f a` in `(f a).1`), for structure-eta over non-variables. -/
+partial def projectedTerms (es : Array Expr) : MetaM (Array Expr) := do
+  let env ← getEnv
+  let mut acc : Array Expr := #[]
+  let mut seen : Std.HashSet Expr := {}
+  for e in es do
+    (acc, seen) ← go env e acc seen
+  return acc
+where
+  push (t : Expr) (acc : Array Expr) (seen : Std.HashSet Expr) : Array Expr × Std.HashSet Expr :=
+    if seen.contains t then (acc, seen) else (acc.push t, seen.insert t)
+  go (env : Environment) (e : Expr) (acc : Array Expr) (seen : Std.HashSet Expr) :
+      MetaM (Array Expr × Std.HashSet Expr) := do
+    match e with
+    | .proj _ _ b =>
+      let (acc, seen) := push b acc seen
+      go env b acc seen
+    | .app .. =>
+      let mut acc := acc; let mut seen := seen
+      if let .const n _ := e.getAppFn then
+        if let some info := env.getProjectionFnInfo? n then
+          let args := e.getAppArgs
+          if h : info.numParams < args.size then
+            (acc, seen) := push args[info.numParams] acc seen
+      (acc, seen) ← go env e.getAppFn acc seen
+      for a in e.getAppArgs do
+        (acc, seen) ← go env a acc seen
+      return (acc, seen)
+    | .mdata _ b => go env b acc seen
+    | .lam _ t b _ | .forallE _ t b _ =>
+      let (acc, seen) ← go env t acc seen
+      go env b acc seen
+    | .letE _ t v b _ =>
+      let (acc, seen) ← go env t acc seen
+      let (acc, seen) ← go env v acc seen
+      go env b acc seen
+    | _ => return (acc, seen)
+
+/-- **Structure eta** (M9): for every projected term `t` of an eligible structure type
+(single-constructor, non-recursive, non-class, all fields *data* — never `Fin`/`Subtype`, whose
+proof fields must stay packed), the eta identity `t = ⟨t.1, …, t.n⟩`, proved by `rfl` (structures
+have definitional eta). Feeding this to egg lets congruence conclude `f a = f b` from the
+component equalities `(f a).i = (f b).i` — grind's structure-eta closure. -/
+def structEtaFacts (space : Array Expr) : MetaM (Array (String × Expr × Expr × Expr)) := do
+  let env ← getEnv
+  let heads ← projectedTerms space
+  let mut out : Array (String × Expr × Expr × Expr) := #[]
+  let mut i := 0
+  for t in heads do
+    let ty ← try instantiateMVars (← inferType t) catch _ => continue
+    let .const sname us := ty.getAppFn | continue
+    unless isStructure env sname && !Lean.isClass env sname do continue
+    let some (.inductInfo info) := env.find? sname | continue
+    unless info.ctors.length == 1 && !info.isRec do continue
+    let ctorName := info.ctors.head!
+    -- Skip terms already in constructor form (`⟨a, b⟩`): eta is a no-op and would loop.
+    if t.getAppFn.isConstOf ctorName then continue
+    let some (.ctorInfo cval) := env.find? ctorName | continue
+    if cval.numFields == 0 then continue
+    let params := ty.getAppArgs
+    if params.size != cval.numParams then continue
+    let pf? ← try
+      -- Build `⟨t.1, …, t.n⟩` and require every field to be *data* (non-proof): a proof field
+      -- (Fin/Subtype) must not be split into an opaque atom.
+      let fields := (List.range cval.numFields).map (fun j => Expr.proj sname j t)
+      let mut allData := true
+      for f in fields do
+        if ← Meta.isProof f then allData := false
+      unless allData do pure ()
+      if !allData then pure none else
+        let c := mkAppN (mkConst ctorName us) (params ++ fields.toArray)
+        let eqTy ← mkEq t c
+        let pf ← mkExpectedTypeHint (← mkEqRefl t) eqTy
+        Meta.check pf
+        pure (some (c, pf))
+    catch _ => pure none
+    if let some (c, pf) := pf? then
+      out := out.push (s!"eta{i}", t, c, pf); i := i + 1
   return out
 
 /-- Collect equality and disequality hypotheses from the local context. -/

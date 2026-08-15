@@ -112,6 +112,11 @@ def addTermOpId (e : Expr) : ACM Unit := do
   modify' fun s => { s with exprToOpIds := insertOpId s.exprToOpIds e opId }
 
 def mkVar (e : Expr) : ACM AC.Var := do
+  -- Canonicalize through the shim's persistent hash-cons so structurally-equal terms from
+  -- different sources share a pointer — in particular the neutral element `0` synthesized from
+  -- the `LawfulIdentity` instance and the goal's own `0` (`max b 0`), which the pointer-keyed
+  -- `varMap` would otherwise split into distinct variables, defeating neutral-element elimination.
+  let e ← Egrind.Grind.canon e
   let s ← getStruct
   if let some var := s.varMap.find? { expr := e } then
     return var

@@ -109,6 +109,11 @@ unsafe extern "C" {
     /// `Inhabited MetavarContext` instance. `Inhabited` is a 1-field class (a trivial
     /// wrapper), so this global *is* the empty `MetavarContext` value.
     static l_Lean_instInhabitedMetavarContext: Obj;
+    /// `Lean.Options.setBool (opts : Options) (n : Name) (v : Bool) : Options` —
+    /// consumes `opts` and `n`, returns the updated options. Used to set
+    /// `debug.skipKernelTC` when the nanoda backend replaces the Lean kernel's
+    /// checking during elaboration.
+    fn l_Lean_Options_setBool(opts: Obj, name: Obj, val: u8) -> Obj;
     /// `@[export] Options.getEmpty (_ : Unit) : Options` — Lean's own constructor for
     /// `Options.empty`. We call it rather than rebuild the nested
     /// `Options{map : NameMap, hasTrace}` → `TreeMap → DTreeMap → Impl.leaf` chain by
@@ -137,14 +142,14 @@ unsafe extern "C" {
 }
 
 /// Build a Lean `String` from a Rust `&str`.
-unsafe fn mk_string(s: &str) -> Obj {
+pub(crate) unsafe fn mk_string(s: &str) -> Obj {
     raw::lrs_mk_string_from_bytes(s.as_ptr() as *const _, s.len())
 }
 
 /// Copy a Lean `String` object's UTF-8 bytes into an owned Rust `String` (borrows
 /// `s`; does not change its refcount). Lossy on invalid UTF-8 (Lean strings are
 /// UTF-8, so this is a safety net, not an expected path).
-unsafe fn read_string(s: Obj) -> String {
+pub(crate) unsafe fn read_string(s: Obj) -> String {
     let len = raw::lrs_string_size(s) - 1; // size counts the trailing NUL
     let bytes = core::slice::from_raw_parts(raw::lrs_string_cstr(s) as *const u8, len);
     String::from_utf8_lossy(bytes).into_owned()
@@ -192,7 +197,7 @@ unsafe fn empty_namemap() -> Obj {
 }
 
 /// Build a Lean `Name` from a dotted string, e.g. `"Lean.Elab"`.
-unsafe fn mk_name(dotted: &str) -> Obj {
+pub(crate) unsafe fn mk_name(dotted: &str) -> Obj {
     let mut name = raw::lrs_box(0); // Name.anonymous
     for comp in dotted.split('.') {
         name = lean_name_mk_string(name, mk_string(comp)); // consumes both, returns extended Name
@@ -230,10 +235,39 @@ fn init_lean() {
     });
 }
 
+/// Which type checker guards additions to the environment.
+///
+/// * [`Lean`](KernelBackend::Lean) — the built-in C++ kernel, invoked by
+///   `addDecl` / the elaborator as usual.
+/// * [`Nanoda`](KernelBackend::Nanoda) — the pure-Rust
+///   [nanoda](https://github.com/ammkrn/nanoda_lib) kernel, swapped in on the
+///   same gate Lean's own kernel calls go through: the C++ check is turned off
+///   (`doCheck := false` on the add path, `debug.skipKernelTC := true` under
+///   elaboration — the switch `Kernel.Environment.addDecl` itself consults),
+///   and the declarations are marshalled directly from the Lean heap into
+///   nanoda's structures and certified there — rolling back if nanoda rejects.
+///   Elaboration is driven one command at a time (via the `LeanRs.Nanoda`
+///   frontend stepper), so each command's declarations are certified before
+///   the next and a rejection surfaces at the offending command. No export
+///   files, no interchange format, no external comparator run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KernelBackend {
+    #[default]
+    Lean,
+    Nanoda,
+}
+
 /// A Lean elaborator `Environment`, owned as a linear resource — exactly one
 /// `Kernel` owns the environment, and dropping it releases the reference.
 pub struct Kernel {
     env: Obj,
+    backend: KernelBackend,
+    /// A stable environment (with `LeanRs` + `Lean` imported) against which the
+    /// nanoda frontend steppers are interpreted. Captured lazily from `env` on
+    /// the first per-command elaboration, because `env` itself is replaced by
+    /// the (minimal, user-source) elaborated environment and can no longer
+    /// resolve the steppers. Null until captured. See [`Kernel::run_certified`].
+    stepper_env: std::cell::Cell<Obj>,
 }
 
 /// Configures how the (once-per-process) Lean runtime is brought up — chiefly the
@@ -280,7 +314,11 @@ impl KernelBuilder {
             let res = lean_mk_empty_environment(0, raw::lrs_io_mk_world());
             assert!(raw::lrs_io_result_is_ok(res), "mkEmptyEnvironment failed");
             let env = io_take_value(res);
-            Kernel { env }
+            Kernel {
+                env,
+                backend: KernelBackend::default(),
+                stepper_env: std::cell::Cell::new(std::ptr::null_mut()),
+            }
         }
     }
 }
@@ -386,6 +424,58 @@ impl Kernel {
         }
     }
 
+    /// Choose which kernel checks declarations added through this `Kernel` —
+    /// Lean's built-in C++ kernel (the default) or the pure-Rust nanoda kernel
+    /// (see [`KernelBackend`]). Affects [`add_axiom`](Self::add_axiom) and
+    /// [`Elaborate::run`]; already-present declarations are untouched (re-check
+    /// those explicitly with [`nanoda_certify`](Self::nanoda_certify)).
+    pub fn set_kernel_backend(&mut self, backend: KernelBackend) {
+        self.backend = backend;
+    }
+
+    /// The kernel backend currently guarding additions.
+    pub fn kernel_backend(&self) -> KernelBackend {
+        self.backend
+    }
+
+    /// The raw `Environment` object, borrowed (crate-internal escape hatch).
+    pub(crate) fn env_raw(&self) -> Obj {
+        self.env
+    }
+
+    /// Re-check named constants — and their full transitive dependency closure —
+    /// with the nanoda kernel, in-process. Returns the number of declarations
+    /// nanoda checked. The constants are marshalled straight off the live
+    /// environment's heap into nanoda's own structures; there is no export
+    /// file, no interchange format, and no external checker process.
+    pub fn nanoda_certify(&self, roots: &[&str]) -> Result<usize, String> {
+        let ef = unsafe { crate::nanoda::closure_of_roots(self.env, roots)? };
+        crate::nanoda::check_with_nanoda(ef)
+    }
+
+    /// Re-check every module-local constant of the current environment (all
+    /// declarations the elaborator handed the kernel since the imports were
+    /// loaded), plus their dependency closures, with the nanoda kernel. This is
+    /// the certification [`Elaborate::run`] applies automatically under
+    /// [`KernelBackend::Nanoda`].
+    pub fn nanoda_certify_module(&self) -> Result<usize, String> {
+        let (ef, _locals) = unsafe { crate::nanoda::closure_of_module_locals(self.env)? };
+        crate::nanoda::check_with_nanoda(ef)
+    }
+
+    /// Certify the **entire** environment — every constant (imports included)
+    /// and its dependency closure — with the nanoda kernel, checking with
+    /// `num_threads` in parallel (`0`/`1` = serial). Returns `(constants
+    /// enumerated, declarations checked)`. After importing a large library this
+    /// checks all of it; the marshalling walk holds the whole environment in
+    /// memory, so this is a heavy, long-running operation for something the size
+    /// of Mathlib.
+    pub fn nanoda_certify_all(&self, num_threads: usize) -> Result<(usize, usize), String> {
+        let (ef, total) = unsafe { crate::nanoda::closure_of_entire_env(self.env, num_threads)? };
+        let checked = crate::nanoda::check_with_nanoda(ef)?;
+        Ok((total, checked))
+    }
+
     /// Is a declaration with this name present in the environment?
     pub fn contains(&self, name: &str) -> bool {
         unsafe {
@@ -413,6 +503,106 @@ impl Kernel {
             let ty = l_Lean_ConstantInfo_type(ci); // consumes ci, returns owned Expr
             Some(self.pretty_expr(ty)) // consumes ty
         }
+    }
+
+    /// The environment the steppers are interpreted against: the captured stable
+    /// one if present, else the current environment.
+    fn stepper_env(&self) -> Obj {
+        let e = self.stepper_env.get();
+        if e.is_null() {
+            self.env
+        } else {
+            e
+        }
+    }
+
+    /// Invoke a `LeanRs.Nanoda` stepper (`stepStart`/`stepNext`/`stepReport`)
+    /// through the IR interpreter: fetch the function constant, apply the given
+    /// argument objects, then run the resulting `IO` action. `args` are consumed.
+    /// Returns the owned `IO` result value.
+    unsafe fn call_stepper(&self, func: &str, args: &[Obj]) -> Result<Obj, String> {
+        let mut f = self.eval_raw_in(self.stepper_env(), func).map_err(|e| {
+            format!("could not resolve `{func}` (is `LeanRs` imported?): {e}")
+        })?;
+        for &a in args {
+            f = raw::lrs_apply_1(f, a); // partial application, arg by arg
+        }
+        let res = raw::lrs_apply_1(f, raw::lrs_io_mk_world()); // run the IO action
+        if !raw::lrs_io_result_is_ok(res) {
+            lean_io_result_show_error(res);
+            raw::lrs_dec(res);
+            return Err(format!("`{func}` raised an IO error"));
+        }
+        Ok(io_take_value(res))
+    }
+
+    /// Drive elaboration one command at a time through the `LeanRs.Nanoda`
+    /// frontend stepper, certifying each command's declarations with nanoda
+    /// before the next command (see [`crate::nanoda`]). The steppers are
+    /// interpreted from this environment's `LeanRs` module (so it must be
+    /// imported); `debug.skipKernelTC` is set so the built-in kernel checks
+    /// nothing and nanoda is the sole checker. Returns the new environment
+    /// (owned) on full success, or `Err` if any command errored or nanoda
+    /// rejected a declaration — reporting the failing command's diagnostics and
+    /// leaving the caller's environment untouched.
+    unsafe fn run_certified(&self, source: &str, file_name: &str, main_module: &str) -> Result<Obj, String> {
+        // Capture a stable environment (with the steppers reachable) on first use,
+        // before `env` is replaced by the elaborated user module.
+        if self.stepper_env.get().is_null() {
+            raw::lrs_inc(self.env);
+            self.stepper_env.set(self.env);
+        }
+        crate::nanoda::certify_reset();
+        // opts := Options.empty with `debug.skipKernelTC := true` (the built-in
+        // kernel checks nothing) and `Elab.async := false` (each command's
+        // environment is fully realized before we marshal it — marshalling a
+        // live, mid-elaboration async environment yields declarations nanoda
+        // rejects). `runFrontend` finalizes async at the end; the stepper cannot.
+        let opts = l_Lean_Options_setBool(empty_options(), mk_name("debug.skipKernelTC"), 1);
+        let opts = l_Lean_Options_setBool(opts, mk_name("Elab.async"), 0);
+        // state ← stepStart input opts fileName mainModule
+        let mut state = self.call_stepper(
+            "LeanRs.Nanoda.stepStart",
+            &[mk_string(source), opts, mk_string(file_name), mk_name(main_module)],
+        )?;
+        // StepState layout: object fields inputCtx(0) parserState(1) cmdState(2),
+        // then `done`(byte 24) and `hasErrors`(byte 25) as Bool scalars. The
+        // environment is field 0 of `cmdState` (a `Lean.Elab.Command.State`).
+        loop {
+            let report_and = |kernel: &Kernel, msg: String| -> String {
+                raw::lrs_inc(state);
+                if let Ok(u) = kernel.call_stepper("LeanRs.Nanoda.stepReport", &[state]) {
+                    raw::lrs_dec(u);
+                }
+                msg
+            };
+            if raw::lrs_ctor_get_uint8(state, 25) != 0 {
+                let e = report_and(self, "elaboration failed (see stderr)".to_string());
+                raw::lrs_dec(state);
+                return Err(e);
+            }
+            // Certify the declarations this command added (incrementally).
+            let cmd_state = raw::lrs_ctor_get(state, 2);
+            let env = raw::lrs_ctor_get(cmd_state, 0); // Command.State.env
+            raw::lrs_inc(env);
+            if let Err(err) = crate::nanoda::certify_delta(env) {
+                raw::lrs_dec(env);
+                let e = report_and(self, err);
+                raw::lrs_dec(state);
+                return Err(e);
+            }
+            raw::lrs_dec(env);
+            if raw::lrs_ctor_get_uint8(state, 24) != 0 {
+                break; // terminal command reached
+            }
+            // state ← stepNext state   (consumes the old state)
+            state = self.call_stepper("LeanRs.Nanoda.stepNext", &[state])?;
+        }
+        // Adopt the final environment (field 0 of the final cmdState).
+        let env = raw::lrs_ctor_get(raw::lrs_ctor_get(state, 2), 0);
+        raw::lrs_inc(env);
+        raw::lrs_dec(state);
+        Ok(env)
     }
 
     /// Pretty-print an `Expr` (consumed) to surface syntax via `ppExprLegacy`, falling
@@ -455,27 +645,33 @@ impl Kernel {
     /// Constants elaborated through [`elaborate`](Self::elaborate) are compiled by the
     /// frontend, so `def`s are evaluable; `noncomputable` ones are not.
     pub fn eval_raw(&self, name: &str) -> Result<Obj, String> {
-        unsafe {
-            let opts = empty_options();
-            let n = mk_name(name);
-            // env/opts/name are all borrowed (`@&`): the callee keeps none of them, so
-            // we free the two we own (env is the kernel's) after the call.
-            let res = lean_eval_const(self.env, opts, n);
-            raw::lrs_dec(opts);
-            raw::lrs_dec(n);
-            // res : Except String α — error(tag 0) = String, ok(tag 1) = value.
-            match raw::lrs_obj_tag(res) {
-                0 => {
-                    let msg = read_string(raw::lrs_ctor_get(res, 0));
-                    raw::lrs_dec(res);
-                    Err(msg)
-                }
-                _ => {
-                    let val = raw::lrs_ctor_get(res, 0); // borrowed field
-                    raw::lrs_inc(val);
-                    raw::lrs_dec(res);
-                    Ok(val)
-                }
+        unsafe { self.eval_raw_in(self.env, name) }
+    }
+
+    /// [`eval_raw`](Self::eval_raw), but resolving the constant against the given
+    /// (borrowed) environment rather than this kernel's current one. Used to
+    /// interpret the frontend steppers against a stable `LeanRs`-bearing
+    /// environment while the working environment is the elaborated user module.
+    unsafe fn eval_raw_in(&self, env: Obj, name: &str) -> Result<Obj, String> {
+        let opts = empty_options();
+        let n = mk_name(name);
+        // env/opts/name are all borrowed (`@&`): the callee keeps none of them, so
+        // we free the two we own after the call.
+        let res = lean_eval_const(env, opts, n);
+        raw::lrs_dec(opts);
+        raw::lrs_dec(n);
+        // res : Except String α — error(tag 0) = String, ok(tag 1) = value.
+        match raw::lrs_obj_tag(res) {
+            0 => {
+                let msg = read_string(raw::lrs_ctor_get(res, 0));
+                raw::lrs_dec(res);
+                Err(msg)
+            }
+            _ => {
+                let val = raw::lrs_ctor_get(res, 0); // borrowed field
+                raw::lrs_inc(val);
+                raw::lrs_dec(res);
+                Ok(val)
             }
         }
     }
@@ -516,6 +712,10 @@ impl Kernel {
     /// axiom's type (e.g. `"Nat"`). On success the environment is replaced with one
     /// containing the new axiom. This is the minimal `addDecl` path; constructing
     /// `Declaration`s with arbitrary `Expr` types/values needs a fuller `Expr` builder.
+    ///
+    /// Under [`KernelBackend::Nanoda`] the Lean kernel's check is skipped
+    /// (`doCheck := false`) and the declaration is certified by nanoda instead;
+    /// if nanoda rejects it, the environment is left unchanged.
     pub fn add_axiom(&mut self, name: &str, type_const: &str) -> Result<(), String> {
         unsafe {
             // ConstantVal { name, levelParams := [], type := .const typeConst [] }
@@ -532,13 +732,14 @@ impl Kernel {
             let decl = raw::lrs_alloc_ctor(0, 1, 0);
             raw::lrs_ctor_set(decl, 0, av);
 
+            let nanoda = self.backend == KernelBackend::Nanoda;
             raw::lrs_inc(self.env); // addDeclCore consumes its env argument
             let res = l_Lean_Environment_addDeclCore(
                 self.env,
                 0,    // unlimited heartbeats
                 decl, // consumed by addDeclCore — must NOT dec it again below (was a double-free)
                 raw::lrs_box(0), // cancelTk? = none
-                1,                 // doCheck = true
+                if nanoda { 0 } else { 1 }, // doCheck: nanoda certifies instead
             );
             // Except Kernel.Exception Environment — error(0) / ok(1).
             match raw::lrs_obj_tag(res) {
@@ -546,8 +747,18 @@ impl Kernel {
                     let env = raw::lrs_ctor_get(res, 0); // ok env (borrowed)
                     raw::lrs_inc(env);
                     raw::lrs_dec(res);
-                    raw::lrs_dec(self.env);
+                    let saved = self.env; // keep the old env for rollback
                     self.env = env;
+                    if nanoda {
+                        if let Err(e) = self.nanoda_certify(&[name]) {
+                            raw::lrs_dec(self.env);
+                            self.env = saved; // roll back: the axiom never happened
+                            return Err(format!(
+                                "addDecl of axiom {name:?} : {type_const} rejected by nanoda: {e}"
+                            ));
+                        }
+                    }
+                    raw::lrs_dec(saved);
                     Ok(())
                 }
                 _ => {
@@ -590,6 +801,7 @@ impl Kernel {
             error_on_kinds: Vec::new(),
             olean_out: None,
             ilean_out: None,
+            certify: Vec::new(),
         }
     }
 }
@@ -609,6 +821,7 @@ pub struct Elaborate<'k> {
     error_on_kinds: Vec<String>,
     olean_out: Option<String>,
     ilean_out: Option<String>,
+    certify: Vec<String>,
 }
 
 impl<'k> Elaborate<'k> {
@@ -666,20 +879,47 @@ impl<'k> Elaborate<'k> {
         self
     }
 
+    /// Narrow the nanoda certification to these constants (and their dependency
+    /// closures) instead of the default — every module-local declaration.
+    ///
+    /// Under [`KernelBackend::Nanoda`] elaboration always certifies: with no
+    /// explicit roots, everything the elaborator handed the kernel is checked
+    /// (the transparent swap); naming roots here restricts certification to
+    /// their closures. Under [`KernelBackend::Lean`] naming roots adds a nanoda
+    /// second opinion on top of the Lean kernel's own check. Either way, a
+    /// nanoda rejection rolls the environment back.
+    pub fn certify(mut self, roots: &[&str]) -> Self {
+        self.certify = roots.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
     /// Run the elaboration. On success the kernel's environment is replaced with the
     /// elaborated one and `Ok(())` is returned; on any command error (already reported
     /// to stderr in the configured format) `Err` is returned and the environment is
     /// left unchanged.
+    ///
+    /// Under [`KernelBackend::Nanoda`] this drives the frontend one command at a
+    /// time through `LeanRs.Nanoda.runCertified`, certifying each command's
+    /// declarations with nanoda before the next command — so a rejection is
+    /// reported at the offending command rather than after the whole module. The
+    /// per-command driver honours `main_module`/`olean_out`; the diagnostic-format
+    /// knobs (`json_output`, `error_on_kinds`, `print_stats`, `ilean_out`) apply
+    /// only to the Lean-backend `runFrontend` path.
     pub fn run(self) -> Result<(), String> {
+        if self.kernel.backend == KernelBackend::Nanoda {
+            return self.run_nanoda_stepwise();
+        }
+        let nanoda = false;
         unsafe {
             // errorOnKinds : Array Name
             let mut error_on_kinds = raw::lrs_mk_empty_array();
             for kind in &self.error_on_kinds {
                 error_on_kinds = raw::lrs_array_push(error_on_kinds, mk_name(kind));
             }
+            let opts = empty_options();
             let res = l_Lean_Elab_runFrontend(
                 mk_string(&self.source),
-                empty_options(),
+                opts,
                 mk_string(&self.file_name),
                 mk_name(&self.main_module),
                 self.trust_level,
@@ -703,15 +943,53 @@ impl<'k> Elaborate<'k> {
             let env = raw::lrs_ctor_get(opt_env, 0); // some env (borrowed field)
             raw::lrs_inc(env);
             raw::lrs_dec(opt_env);
-            raw::lrs_dec(self.kernel.env);
+            let saved = self.kernel.env; // keep for rollback while certifying
             self.kernel.env = env;
+            let _ = nanoda; // (nanoda backend takes the stepwise path above)
+            // Explicit roots add a nanoda second opinion on top of the Lean
+            // kernel's own check, rolling back if nanoda disagrees.
+            if !self.certify.is_empty() {
+                let roots: Vec<&str> = self.certify.iter().map(|s| s.as_str()).collect();
+                match self.kernel.nanoda_certify(&roots) {
+                    Ok(n) => eprintln!("nanoda certified {n} declarations"),
+                    Err(e) => {
+                        raw::lrs_dec(self.kernel.env);
+                        self.kernel.env = saved; // the elaboration never happened
+                        return Err(format!("nanoda certification failed: {e}"));
+                    }
+                }
+            }
+            raw::lrs_dec(saved);
             Ok(())
         }
+    }
+
+    /// The [`KernelBackend::Nanoda`] path for [`run`](Self::run): drive the
+    /// frontend one command at a time, certifying each command's declarations
+    /// with nanoda before proceeding (see [`Kernel::run_certified`]).
+    fn run_nanoda_stepwise(self) -> Result<(), String> {
+        let env = unsafe {
+            self.kernel.run_certified(&self.source, &self.file_name, &self.main_module)?
+        };
+        unsafe {
+            raw::lrs_dec(self.kernel.env);
+            self.kernel.env = env;
+        }
+        if let Some(path) = &self.olean_out {
+            self.kernel.write_olean(path)?;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        unsafe { raw::lrs_dec(self.env) };
+        unsafe {
+            raw::lrs_dec(self.env);
+            let se = self.stepper_env.get();
+            if !se.is_null() {
+                raw::lrs_dec(se);
+            }
+        }
     }
 }

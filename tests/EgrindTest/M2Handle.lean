@@ -22,11 +22,18 @@ non-empty (the raw material for reconstruction).
   let fb := Sexp.app1 "f" b
   eg.add fa
   eg.add fb
+  let firstReprs ← eg.class_reprs_delta
+  let stableReprs ← eg.class_reprs_delta
+  unless !firstReprs.isEmpty && stableReprs.isEmpty do
+    throw (IO.userError "EGraph handle: representative delta did not stabilise")
   eg.assert "h" a b          -- a = b, named `h`
   eg.saturate               -- no static rules here; congruence closes on rebuild
+  let mergedReprs ← eg.class_reprs_delta
   let eq ← eg.are_equal fa fb
   let expl ← eg.explain fa fb
   IO.println s!"f a = f b: {eq}; explained: proven={expl.proven} steps={expl.num_steps}"
   unless eq do throw (IO.userError "EGraph handle: congruence failed to merge f a and f b")
+  unless !mergedReprs.isEmpty do
+    throw (IO.userError "EGraph handle: representative delta missed a merge")
   unless expl.proven && expl.num_steps > 0 do
     throw (IO.userError "EGraph handle: no explanation for the merge")

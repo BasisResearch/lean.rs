@@ -42,6 +42,7 @@ def ruleProof? (rule : String) (hyps : Std.HashMap String Expr) : MetaM (Option 
 *every* argument), so navigation and positional replacement are uniform over `getAppArgs` —
 except `ite`/`dite`, reified without their type/`Decidable` children (`[cond, then, else]`). -/
 def childAt? (e : Expr) (i : Nat) : Option Expr :=
+  let e := e.consumeMData
   if e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5 then
     match i with
     | 0 => e.getAppArgs[1]?
@@ -52,6 +53,7 @@ def childAt? (e : Expr) (i : Nat) : Option Expr :=
 
 /-- Replace the `i`-th argument of an application (the `ite`/`dite` mapping as `childAt?`). -/
 def setChild (e : Expr) (i : Nat) (c : Expr) : Expr :=
+  let e := e.consumeMData
   if e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5 then
     match i with
     | 0 => mkAppN e.getAppFn (e.getAppArgs.set! 1 c)

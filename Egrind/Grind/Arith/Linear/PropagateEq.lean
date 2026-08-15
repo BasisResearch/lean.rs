@@ -314,6 +314,10 @@ private def processNewIntModuleDiseq (a b : Expr) : LinearM Unit := do
   c.assert
 
 private def processNewNatModuleDiseq (a b : Expr) : OfNatModuleM Unit := do
+  -- The direct normalizer closes polynomial identities without quotient conversion. Try it even
+  -- when cancellation is available; the converted linear path remains for non-identities.
+  normNatModuleDiseq a b
+  if ← isInconsistent then return
   let ns ← getNatStruct
   if ns.addRightCancelInst?.isSome then
     let (a', _) ← ofNatModule a
@@ -325,8 +329,7 @@ private def processNewNatModuleDiseq (a b : Expr) : OfNatModuleM Unit := do
       let c : DiseqCnstr := { p, h := .coreOfNat a b ns.id lhs rhs }
       c.assert
   else
-    -- If `AddRightCancel` is not available, we just normalize, and try to detect contradiction
-    normNatModuleDiseq a b
+    return
 
 def processNewDiseq (a b : Expr) : GoalM Unit := do
   if let some structId ← inSameStruct? a b then LinearM.run structId do

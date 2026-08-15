@@ -66,9 +66,28 @@ where
         registerNonlinearOcc e x
     | _ => registerNonlinearOcc e x
 
+/-- Structural sharing cannot merge applications whose synthesized class arguments use distinct
+but definitionally equal terms. Treat only those argument differences as pointer-equivalent. -/
+private def sameModuloInstances (a b : Expr) : GoalM Bool := do
+  if a == b then return true
+  unless a.getAppFn == b.getAppFn do return false
+  let as := a.getAppArgs
+  let bs := b.getAppArgs
+  unless as.size == bs.size do return false
+  for h : i in [:as.size] do
+    if as[i] == bs[i]! then continue
+    let ty ← inferType as[i]
+    unless (← isProp ty) || (← isClass? ty).isSome do return false
+    unless ← isDefEq as[i] bs[i]! do return false
+  return true
+
 def mkVarImpl (expr : Expr) : GoalM Var := do
   if let some var := (← get').varMap.find? { expr } then
     return var
+  let vars := (← get').vars
+  for h : i in [:vars.size] do
+    if ← sameModuloInstances vars[i] expr then
+      return i
   let var : Var := (← get').vars.size
   trace[grind.debug.lia.internalize] "{expr} ↦ #{var}"
   modify' fun s => { s with

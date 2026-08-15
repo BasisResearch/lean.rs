@@ -64,6 +64,14 @@ theorem ac_comm_egrind (a b : Nat) : a + b = b + a := by
 theorem ac_rewrite_egrind (a b c d : Nat) (h : a + b = c) : d + (b + a) = d + c := by
   egrind
 
+/-! ## Neutral element on a concrete operator: `max`'s identity `0` (from `LawfulIdentity max 0`)
+must unify with the goal's own `0` through the shim's hash-cons — the `grind_ac_1`/`grind_ac_3`
+neutral-element closures. -/
+
+theorem ac_max_neutral (a b c : Nat) :
+    max a (max b c) = max (max b 0) (max a c) := by
+  egrind only
+
 #print axioms ac_comm_egrind
 
 /-! ## Soundness: satisfiable / underivable goals fail cleanly (the solver refutes only real

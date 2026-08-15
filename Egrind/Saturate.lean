@@ -91,6 +91,12 @@ def proveMatchCond? (ty : Expr) : MetaM (Option Expr) := do
           return some (← mkLambdaFVars xs fls)
     return none
 
+/-- The M11 arithmetic-premise oracle: `evalEgrindCore` wires `trySolveLinarith`/`trySolveCutsat`
+in here so `dischargePrem` (which `Saturate` cannot call directly without a cycle) can discharge a
+ground order premise (`a ≤ b`/`a < b`/…) from the context's bounds when no hypothesis matches
+syntactically and `decide` cannot close it. -/
+initialize ordProverRef : IO.Ref (Option (Expr → MetaM (Option Expr))) ← IO.mkRef none
+
 /-- Discharge a premise `ty` (which may still carry pattern metavariables — unification binds
 them): a matching local hypothesis, a matching **derived** fact from an earlier round, a
 reflexivity-provable equation (`a = b` with the sides unifiable — how a `match` congruence
@@ -157,6 +163,19 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr))
       Meta.check pf
       return some pf
     catch _ => pure ()
+  -- **Arithmetic premise oracle** (M11), last resort: a ground order premise (`a ≤ 9` from a
+  -- normalized `< 10`, or an indexed-access bound) that follows from the context's bounds but no
+  -- hypothesis matches syntactically and `decide` can't close (a variable bound) is proved by
+  -- linarith/cutsat. After `decide` so the cheap paths keep their axiom set.
+  if !(← instantiateMVars ty).hasExprMVar then
+    let isOrd := match ty.getAppFnArgs with
+      | (``LE.le, _) | (``LT.lt, _) | (``GE.ge, _) | (``GT.gt, _) => true
+      | _ => false
+    if isOrd then
+      if let some prover ← ordProverRef.get then
+        if let some pf ← tryCatchRuntimeEx (prover (← instantiateMVars ty)) (fun _ => pure none) then
+          if ← (do try Meta.check pf; isDefEq (← inferType pf) (← instantiateMVars ty) catch _ => pure false) then
+            return some pf
   return none
 
 /-- Discharge every `Prop` premise among `mvars` (binding pattern variables by unification), then
@@ -835,6 +854,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     (maxRounds : Nat) (caps : EggCaps) (st : Loop) (round : Nat)
     (graphConds? : Option (IO.Ref (Array Expr)) := none)
     (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
+    (derivedFacts? : Option (IO.Ref (Array (Expr × Expr))) := none)
     (goalAliases? : Option (IO.Ref (Array Expr)) := none)
     (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none) : MetaM Bool := do
   -- On a non-closing exit, expose the graph-derived ite conditions using the *current* atom
@@ -893,6 +913,11 @@ partial def satLoop (goal : MVarId) (target : Expr)
           catch _ => pure none
           if let some pf := pf? then out := out.push (a, b, pf)
       ref.set out
+    -- M8 **equality-instance export**: the E-match-derived equality instances accumulated in
+    -- `st.derived` (a symmetry `PP … = PP …` an `ih` produced, etc.) are handed to the caller so
+    -- `egrindCore` re-asserts them as hypotheses the theory solvers (ring/module) can use.
+    if let some ref := derivedFacts? then
+      ref.set st.derived
     return false
   st.eg.saturate_with caps.iters caps.nodes caps.seconds
   if let some (lhs, rhs, sl, sr) := goalEq? then
@@ -1636,6 +1661,21 @@ partial def satLoop (goal : MVarId) (target : Expr)
         let (sfb, st2) ← st.reify fb; st := st2
         st.eg.add sfa; st.eg.add sfb; st.eg.assert nmf sfa sfb
         st := { st with hypProofs := st.hypProofs.insert nmf fact.2 }
+    else if derivedFacts?.isSome then
+      -- M8 **equality-instance export**: a plain equality instance (no propositional `fact?`) is
+      -- also handed to the theory solvers via `st.derived` — a derived symmetry `PP … = PP …` an
+      -- `ih` produced feeds the ring/module solver as a hypothesis (`grind_issue_9125`, `grind_9477`,
+      -- `grind_ite_parent`, `grind_list_issue`). Only in **export mode** (`derivedFacts?` set, i.e.
+      -- refutation) — populating `st.derived` unconditionally would flood the E-match triggers and
+      -- perturb equality-goal saturation. Gated off arithmetic carriers (the integer solvers get
+      -- those through their own channels) and mvar-carrying proofs (an unassigned proof poisons the
+      -- later `assert`).
+      let arithSide ← do
+        let ty ← try inferType inst.lhs catch _ => pure (mkConst ``Unit)
+        pure (ty.isConstOf ``Nat || ty.isConstOf ``Int)
+      unless arithSide || inst.eqProof.hasExprMVar do
+        let eqTy ← mkEq inst.lhs inst.rhs
+        st := { st with derived := st.derived.push (eqTy, inst.eqProof) }
   -- A cheap (round-0) miss engages the deep machinery before giving up; a deep-round miss
   -- is the real fixpoint.
   if !newAny && deep then return (← exitOpen st)
@@ -1643,7 +1683,7 @@ partial def satLoop (goal : MVarId) (target : Expr)
     decideFailed := decideFailedExtra.foldl (fun s e => s.insert e) st.decideFailed }
   let stNext ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps stNext (round + 1)
-    graphConds? derivedEqs? goalAliases? acProver?
+    graphConds? derivedEqs? derivedFacts? goalAliases? acProver?
 
 /-- Close `goal` directly (equality or refutation) by saturating the incremental e-graph with
 grind's equational rules and in-loop conditional/forward E-matching. Assigns the goal and returns
@@ -1652,6 +1692,7 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     (onlyLocal : Bool := false) (extras : List Name := []) (erased : NameSet := {})
     (maxInstances : Nat := 1000) (graphConds? : Option (IO.Ref (Array Expr)) := none)
     (derivedEqs? : Option (IO.Ref (Array (Expr × Expr × Expr))) := none)
+    (derivedFacts? : Option (IO.Ref (Array (Expr × Expr))) := none)
     (goalAliases? : Option (IO.Ref (Array Expr)) := none)
     (acProver? : Option (Expr → Expr → MetaM (Option Expr)) := none)
     (decideCache : Option (IO.Ref (Std.HashMap Expr (Option (Bool × Expr)))) := none) :
@@ -1692,7 +1733,12 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
         pure (some pf)
       catch _ => pure none
       if let some pf := pfTF? then notNeqs := notNeqs.push (bt, bf, pf)
-    pure { facts with neqs := facts.neqs ++ extra ++ notNeqs }
+    -- **Structure eta** (M9): assert `t = ⟨t.1, …, t.n⟩` for projected single-ctor all-data
+    -- structure terms, so egg's congruence concludes `f a = f b` from `(f a).i = (f b).i`
+    -- (`grind_etaStruct`'s `Prod` case). Seeded as ordinary ground equality facts (`facts.eqs`)
+    -- so both sides reify through the shared atom table exactly like any equality hypothesis.
+    let etaFacts ← structEtaFacts space
+    pure { facts with eqs := facts.eqs ++ etaFacts, neqs := facts.neqs ++ extra ++ notNeqs }
   let eg ← EGraph.new
   -- Reify the goal, hypotheses, and disequalities on one shared atom table. A non-equational
   -- goal is also reified as a bare proposition, for forward-to-`True` closure.
@@ -1917,6 +1963,6 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     hypRules, decideCache }
   let st ← st.refreshRules
   satLoop goal target goalEq? goalProp? sTrue sFalse neqs maxRounds caps st 0 graphConds?
-    derivedEqs? goalAliases? acProver?
+    derivedEqs? derivedFacts? goalAliases? acProver?
 
 end Egrind

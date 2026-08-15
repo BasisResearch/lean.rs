@@ -48,3 +48,24 @@ jobs:
       - name: Test (cargo)
         working-directory: rust
         run: cargo test
+
+  # The root README is generated from the crate's doc comment (rust/src/lib.rs)
+  # plus rust/README.tpl via cargo-readme, so the docs.rs front page and the
+  # README never drift. This job regenerates and fails if the checked-in README
+  # is stale. Rust-only, so it runs without the Lean toolchain.
+  readme:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-readme
+        run: cargo install cargo-readme
+      - name: Check README is up to date
+        run: |
+          cargo readme --project-root rust --template README.tpl --output /tmp/README.generated
+          if ! diff -u README.md /tmp/README.generated; then
+            echo "::error::README.md is out of date. Regenerate it with:"
+            echo "  cargo readme --project-root rust --template README.tpl --output README.md"
+            exit 1
+          fi

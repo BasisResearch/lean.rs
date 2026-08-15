@@ -105,6 +105,9 @@ unsafe extern "C" {
     pub fn lrs_nat_add(a: Obj, b: Obj) -> Obj;
     pub fn lrs_nat_sub(a: Obj, b: Obj) -> Obj;
     pub fn lrs_nat_mul(a: Obj, b: Obj) -> Obj;
+    /// `Nat` division / modulus (Lean semantics: `x / 0 = 0`, `x % 0 = x`).
+    pub fn lrs_nat_div(a: Obj, b: Obj) -> Obj;
+    pub fn lrs_nat_mod(a: Obj, b: Obj) -> Obj;
     /// `Nat` decidable equality / less-than (1 = true). Borrowed args.
     pub fn lrs_nat_dec_eq(a: Obj, b: Obj) -> u8;
     pub fn lrs_nat_dec_lt(a: Obj, b: Obj) -> u8;
@@ -148,6 +151,13 @@ unsafe extern "C" {
     /// `Float` fields (8 bytes), addressed by byte offset like the other scalars.
     pub fn lrs_ctor_get_float(o: Obj, offset: c_uint) -> f64;
     pub fn lrs_ctor_set_float(o: Obj, offset: c_uint, v: f64);
+
+    // --- closure application ----------------------------------------------------
+    /// Apply a closure to one argument (consumes both, owned result). Partial
+    /// application when the closure's arity exceeds 1; used to invoke a constant
+    /// fetched from the IR interpreter one argument at a time, then run the
+    /// resulting `IO` action by applying the world token.
+    pub fn lrs_apply_1(f: Obj, a1: Obj) -> Obj;
 
     // --- IO ---------------------------------------------------------------------
     pub fn lrs_io_mk_world() -> Obj;

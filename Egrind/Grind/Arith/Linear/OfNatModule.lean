@@ -176,20 +176,28 @@ private partial def reify (e : Expr) : ReifyM Grind.Linarith.Expr := do
       reifyVar e
   | _ => reifyVar e
 
-def normNatModuleDiseq (a b : Expr) : OfNatModuleM Unit := ReifyM.run do
+private def proveNatModuleEqCore? (a b : Expr) : ReifyM (Option Expr) := do
   let ea ← reify a
   let eb ← reify b
   let pa := ea.toPolyN
   let pb := eb.toPolyN
-  if pa == pb then
-    let ns ← getNatStruct
-    -- contradiction detected
-    let vars := (← get).vars
-    let ctx ← if h : 0 < vars.size then
-      RArray.toExpr ns.type id (RArray.ofFn (vars[·]) h)
-    else
-      RArray.toExpr ns.type id (RArray.leaf ns.zero)
-    let heq := mkApp6 (mkConst ``Grind.Linarith.eq_normN [ns.u]) ns.type ns.natModuleInst ctx (toExpr ea) (toExpr eb) eagerReflBoolTrue
-    closeGoal <| mkApp (← mkDiseqProof a b) heq
+  unless pa == pb do return none
+  let ns ← getNatStruct
+  let vars := (← get).vars
+  let ctx ← if h : 0 < vars.size then
+    RArray.toExpr ns.type id (RArray.ofFn (vars[·]) h)
+  else
+    RArray.toExpr ns.type id (RArray.leaf ns.zero)
+  return some <| mkApp6 (mkConst ``Grind.Linarith.eq_normN [ns.u]) ns.type
+    ns.natModuleInst ctx (toExpr ea) (toExpr eb) eagerReflBoolTrue
+
+def proveNatModuleEq? (a b : Expr) : GoalM (Option Expr) := do
+  if ← isDefEq a b then return some (← mkEqRefl a)
+  let some natStructId ← inSameNatStruct? a b | return none
+  OfNatModuleM.run natStructId <| ReifyM.run <| proveNatModuleEqCore? a b
+
+def normNatModuleDiseq (a b : Expr) : OfNatModuleM Unit := do
+  let some heq ← ReifyM.run (proveNatModuleEqCore? a b) | return ()
+  closeGoal <| mkApp (← mkDiseqProof a b) heq
 
 end Egrind.Grind.Arith.Linear

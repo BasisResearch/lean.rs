@@ -112,17 +112,11 @@ def greeting : String := \"hi from lean\"
         k.type_of("myAxiom").expect("myAxiom has a type"));
 
     // ---- nanoda: the pure-Rust kernel, swapped in ---------------------------------
-    // The dependency closure of live constants in lean4export NDJSON, read straight
-    // off the environment's heap — the in-memory replacement for the export-file +
-    // external-comparator pipeline.
-    let export = k.export_lean4export(&["myAxiom"]).expect("export closure of myAxiom");
-    assert!(export.contains("\"axiom\"") && export.contains("\"inductive\""),
-        "closure has the axiom line and the Nat inductive block");
-    eprintln!("ok: export_lean4export(myAxiom) = {} NDJSON lines", export.lines().count());
-
-    // Certify existing constants with nanoda, in-process: the fresh axiom (pulls in
-    // the Nat block) and an elaborated value of a user inductive (Tree block, UInt
-    // literals → the Nat kernel extension, structure projections).
+    // Certify existing constants with nanoda, in-process: constants are marshalled
+    // straight off the live environment's heap into nanoda's structures (no export
+    // file, no interchange format, no external comparator). The fresh axiom pulls
+    // in the Nat block; the elaborated value covers a user inductive (Tree block,
+    // UInt literals → the Nat kernel extension, structure projections).
     let n = k.nanoda_certify(&["myAxiom"]).expect("nanoda certifies myAxiom's closure");
     eprintln!("ok: nanoda_certify(myAxiom) checked {n} declarations");
     let n = k.nanoda_certify(&["treeVal"]).expect("nanoda certifies treeVal's closure");
@@ -150,8 +144,14 @@ def greeting : String := \"hi from lean\"
     eprintln!("ok: nanoda rejected an ill-typed declaration; environment rolled back");
 
     // Elaborate under the nanoda backend: the Lean kernel is off for the whole
-    // module; the named roots and their closures are certified by nanoda — a def,
-    // a proof by rfl, and a *nested* inductive (auxiliary recursors included).
+    // module (the same `debug.skipKernelTC` gate `Kernel.Environment.addDecl`
+    // consults), and *everything* the elaborator handed the kernel — including
+    // auxiliary declarations we never name — is enumerated from the module-local
+    // constant map and certified by nanoda: a def, a proof by rfl, and a *nested*
+    // inductive (auxiliary recursors included). The driver steps command by
+    // command, certifying each command's declarations before the next, with the
+    // trusted-declaration set carried across commands so shared closures are
+    // checked once.
     k.elaborate_with(
         "def double (n : Nat) : Nat := n + n\n\
          theorem double_eq (n : Nat) : double n = n + n := rfl\n\
@@ -159,17 +159,32 @@ def greeting : String := \"hi from lean\"
          def aRose : Rose := .node []\n",
     )
     .main_module("NanodaDemo")
-    .certify(&["double", "double_eq", "aRose"])
     .run()
-    .expect("nanoda-certified elaboration");
+    .expect("per-command nanoda-certified elaboration");
     assert!(k.contains("double_eq") && k.contains("Rose"), "nanoda-certified decls present");
-    eprintln!("ok: elaborate under KernelBackend::Nanoda — checked by the Rust kernel");
+    eprintln!("ok: elaborate under KernelBackend::Nanoda — each command certified in turn");
 
-    // With the Lean kernel off, elaboration must name what nanoda should certify.
-    assert!(k.elaborate_with("def unchecked : Nat := 3").run().is_err(),
-        "nanoda backend refuses elaboration with nothing to certify");
+    // Per-command locality: when a *later* command fails to elaborate, the driver
+    // stops at that command and the whole elaboration is rejected — the earlier,
+    // already-certified commands are not adopted (the env is unchanged).
+    eprintln!("--- expected diagnostics: second command fails mid-stream ---");
+    let midfail = k.elaborate_with(
+        "def ok_first (n : Nat) : Nat := n + 1\n\
+         def bad_second : Nat := \"not a nat\"\n",
+    )
+    .main_module("NanodaMidFail")
+    .run();
+    assert!(midfail.is_err(), "a mid-module failure rejects the elaboration");
+    assert!(!k.contains("ok_first"), "a rejected stepwise elaboration adopts nothing");
+    eprintln!("ok: per-command driver stops at the failing command, env unchanged");
+
+    // The driver is reusable; elaborate a fresh module, then restore the Lean backend.
+    k.elaborate_with("def treble (n : Nat) : Nat := 3 * n")
+        .main_module("NanodaDemo2")
+        .run()
+        .expect("second per-command certified elaboration");
     k.set_kernel_backend(lean_rs::kernel::KernelBackend::Lean);
-    eprintln!("ok: nanoda backend refuses an uncertified elaboration");
+    eprintln!("ok: per-command driver is reusable across elaborations");
 
     // ---- error / edge paths -------------------------------------------------------
     // type_of / eval on an absent constant report cleanly (no crash).
@@ -183,13 +198,13 @@ def greeting : String := \"hi from lean\"
 
     // Elaboration of ill-typed source returns Err (errors reported as JSON here, which
     // also exercises the builder's `json_output` option) and leaves the env intact —
-    // still the NanodaDemo environment elaborated above.
+    // still the NanodaDemo2 environment elaborated above.
     eprintln!("--- expected elaboration diagnostics (ill-typed source) follow ---");
     let bad = k.elaborate_with("import LeanRs\ndef oops : Nat := \"not a Nat\"")
         .json_output(true)
         .run();
     assert!(bad.is_err(), "elaborate of ill-typed source should Err");
-    assert!(k.contains("double"), "a failed elaborate leaves the previous env intact");
+    assert!(k.contains("treble"), "a failed elaborate leaves the previous env intact");
     eprintln!("ok: error paths (absent const, bad axiom, failed elaborate) handled");
 
     // Builder `olean_out`: emit a module to a temp `.olean` (verifies the FilePath

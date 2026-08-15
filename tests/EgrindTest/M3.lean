@@ -32,9 +32,12 @@ theorem m3_neg_cycle (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) (h3 : c < a) : 
 
 #print axioms m3_neg_cycle
 
--- Transitive positive goal: `a ≤ b`, `b ≤ c ⊢ a ≤ c`. Proved by refuting `¬(a ≤ c)` through the
--- vendored `assertIneqFalse` (linear-order path) and `Classical.byContradiction`.
+-- Transitive positive goal: the driver extracts the stored shortest-path proof directly.
 theorem m3_trans_le (a b c : Int) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by
+  egrind_order
+
+theorem m3_preorder_trans {A : Type} [LE A] [Std.IsPreorder A]
+    (a b c : A) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by
   egrind_order
 
 -- Transitive strict goal.
@@ -86,5 +89,8 @@ theorem m3_antisymm (a b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b := by
 
 theorem m3_antisymm_egrind (a b : Int) (h1 : a ≤ b) (h2 : b ≤ a) : a = b := by
   egrind
+
+theorem m3_done_suffix {a b : Nat} (ha : 1 ≤ a) : (a - 1 + 1) * b = a * b := by
+  egrind => done
 
 #print axioms m3_antisymm

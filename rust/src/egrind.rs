@@ -11,8 +11,12 @@
 //! `Eq.trans` — the soundness path FINDINGS/E3 anticipated.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
-use egg::{CostFunction, EGraph as EggEGraph, Explanation, Extractor, Id, Language, Pattern, Rewrite, Runner, SymbolLang};
+use egg::{
+    CostFunction, EGraph as EggEGraph, Explanation, Extractor, Id, Language, Pattern, Rewrite,
+    Runner, SymbolLang,
+};
 
 /// Extraction cost preferring **ground** terms: goal atoms (`a<n>`, opaque leaves standing for
 /// free variables) cost more than literals/constants, so a class holding both `a &&& b` and
@@ -251,6 +255,10 @@ struct EGraphInner {
     /// `union_trusted`, so their explanation steps reconstruct on the proven M1 rule path (a
     /// `union_trusted` jump has no single rewrite site for reconstruction to replay).
     facts: Vec<Rewrite<SymbolLang, ()>>,
+    /// Last representative returned by `class_reprs_delta`, keyed by canonical e-class id.
+    /// A representative is emitted again when extraction chooses a different term for the
+    /// class. The cache is observational only; it never affects e-graph saturation.
+    last_class_reprs: HashMap<Id, String>,
 }
 
 impl EGraphInner {
@@ -272,6 +280,7 @@ impl EGraph {
                 egraph: EGraphInner::fresh_egraph(),
                 rules: Vec::new(),
                 facts: Vec::new(),
+                last_class_reprs: HashMap::new(),
             }),
         }
     }
@@ -333,6 +342,33 @@ impl EGraph {
         out
     }
 
+    /// Representatives that are new or changed since the preceding call. This preserves
+    /// `class_reprs`' extraction semantics while avoiding repeated Lean-side parsing, type
+    /// checking, and ground evaluation of stable classes on every saturation round.
+    #[lean_io]
+    pub fn class_reprs_delta(&self) -> String {
+        let mut inner = self.inner.borrow_mut();
+        let EGraphInner {
+            egraph,
+            last_class_reprs,
+            ..
+        } = &mut *inner;
+        let extractor = Extractor::new(egraph, GroundPreferring);
+        let mut current = HashMap::with_capacity(egraph.number_of_classes());
+        let mut out = String::new();
+        for class in egraph.classes() {
+            let (_, best) = extractor.find_best(class.id);
+            let rendered = best.to_string();
+            if last_class_reprs.get(&class.id) != Some(&rendered) {
+                out.push_str(&rendered);
+                out.push('\n');
+            }
+            current.insert(class.id, rendered);
+        }
+        *last_class_reprs = current;
+        out
+    }
+
     /// **E-class E-matching** (M7c): search an egg pattern against the live e-graph with egg's
     /// own `Pattern::search` — matching *inside* e-classes, where a trigger like `f (g ?n)`
     /// exists only as an e-node spanning two classes and no term-level subterm scan can see it.
@@ -373,7 +409,12 @@ impl EGraph {
     #[lean_io]
     pub fn saturate_with(&self, iters: i64, nodes: i64, seconds: i64) {
         let mut inner = self.inner.borrow_mut();
-        let EGraphInner { egraph, rules, facts } = &mut *inner;
+        let EGraphInner {
+            egraph,
+            rules,
+            facts,
+            last_class_reprs,
+        } = &mut *inner;
         let taken = std::mem::replace(egraph, EGraphInner::fresh_egraph());
         // M4 elab-time panic-safety: `Runner::run` bounds work by the iteration/node/time caps
         // (egg's defaults, or the overrides below — the runaway guard), but egg internals could
@@ -398,6 +439,10 @@ impl EGraph {
         }));
         if let Ok(eg) = result {
             *egraph = eg;
+        } else {
+            // A later successful run may reuse e-class ids in the fresh graph. Do not let
+            // representatives from the discarded graph suppress their first delta.
+            last_class_reprs.clear();
         }
     }
 

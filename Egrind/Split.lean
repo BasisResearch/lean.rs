@@ -175,6 +175,25 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
           unless (← isDecidedCond d) || seenEm.contains d do
             seenEm := seenEm.insert d
             out := out.push { kind := .em d, numCases := 2, idx }; idx := idx + 1
+    -- `casesMatch` introduces overlap conditions such as
+    -- `x = 0 → y = 0 → False`. Grind recognizes this shape with
+    -- `isMatchCondCandidate` and propagates it specially. At tactic level, split the first
+    -- equality premise; modus ponens exposes the next one on recursion. This is independent
+    -- of the user-facing `splitImp` flag and remains bounded by the ordinary split budget.
+    let matchCondTy ← whnfD ty
+    let normalizedMatchCond :=
+      match matchCondTy with
+      | .forallE _ d b _ =>
+        let firstEq := d.eq?.isSome || d.heq?.isSome
+        let lastEq := b.not?.any fun e => e.eq?.isSome || e.heq?.isSome
+        firstEq && lastEq
+      | _ => false
+    if Lean.Meta.Grind.isMatchCondCandidate matchCondTy || normalizedMatchCond then
+      if let .forallE _ d _ _ := matchCondTy then
+        if ← isProp d then
+          unless (← isDecidedCond d) || seenEm.contains d do
+            seenEm := seenEm.insert d
+            out := out.push { kind := .em d, numCases := 2, idx }; idx := idx + 1
   -- Subterm candidates: `ite`/`dite` conditions and `match` applications.
   let mut space : Array Expr := #[← instantiateMVars (← goal.getType)]
   for ldecl in ← getLCtx do
@@ -200,7 +219,11 @@ def collectSplitCandidates (goal : MVarId) (resolved : Array Expr)
             idx := idx + 1
   for sub in collectSubterms space do
     if sub.hasLooseBVars then continue
-    if sub.isAppOfArity ``ite 5 || sub.isAppOfArity ``dite 5 then
+    -- Applications are flattened, so a function-valued conditional may have arguments
+    -- beyond `ite`/`dite`'s own five. Its condition is still argument one.
+    let isIte := sub.getAppFn.isConstOf ``ite && sub.getAppNumArgs >= 5
+    let isDIte := sub.getAppFn.isConstOf ``dite && sub.getAppNumArgs >= 5
+    if isIte || isDIte then
       if splitIte then
         let c := sub.getAppArgs[1]!
         if !c.hasLooseBVars && !(← isDecidedCond c) && !seenEm.contains c then

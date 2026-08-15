@@ -2068,3 +2068,887 @@ tagged after the frequency map froze must default to RAREST (priority 1), never 
 frozen-map `getD 1000000` default silently filtered every locally-`@[grind]`-tagged lemma
 (caught by the suite's M1). And tactic-position `set_option maxHeartbeats` does NOT update
 the command budget — probe budgets must wrap the declaration.
+
+M15 incremental scans + indexed DB gather LANDED (corpus pass-set neutral: v84 = 105/341,
+zero losses; suite green 271). The Rust handle now exposes `class_reprs_delta`: it emits only
+new e-classes or classes whose extracted representative changed. Lean retains unparseable
+lines for retry after later atom interning, while stable parsed representatives no longer pay
+the parse/relevel/ground-decision path each round. `refreshRules` similarly gathers only for
+new application heads. Its first implementation still walked all ~10K DB entries per delta;
+a versioned head→theorem inverted index now restricts gathering to the relevant postings and
+invalidates after declarations or `attribute [grind]` changes. `egrind only` now skips the
+ambient DB gather entirely, which its existing rule install already did but its initial matcher
+gather did not.
+
+Measured on AddConstMap: the default-budget swapped file drops from **44.6 s to 8.6 s**. It
+still reaches the 200k-heartbeat cap in the first theorem, so this is a cost reduction rather
+than a new pass. At 3.2M heartbeats it reaches a clean coverage failure; traces show the first
+968-candidate gather followed by only 2–4 new heads, instead of three repeated 813-rule full
+gathers. The eight-way corpus sweep shifted 13 existing failures to wall-clock timeout under
+contention; solo reruns restored their prior classifications. Strict passes stay 105/341.
+Mathlib v18, launched before this batch, measured the previous build: 121/1,039 with 289
+FAIL[OTHER] and 22 wall-clock timeouts. Re-run it after the next cost batch for a valid delta.
+
+M15 cap + early-dedup follow-up (v85): the matcher candidate cap tightened from 512 to
+**384**. A 256 cap lost `grind_canon_ofnat`; 384 preserves it. E-matchers now reject an
+already-seen ground conclusion immediately after pattern unification, before premise
+discharge and class synthesis; the old code regenerated the same instances every round and
+discarded them only after all that work. This recovers `grind_9830`, the v80 budget loss: full
+corpus **106/341 (+1, zero losses)**. Buckets under four-way load: 106 PASS, 160 COVERAGE,
+39 GUARDMSG, 11 OTHER, 16 TIMEOUT, 6 HEARTBEAT, 3 SYNTAX.
+
+AddConstMap remains a roughly 8–10s default-budget heartbeat and reaches a clean failure at
+3.2M heartbeats; its trace processes 384/968 candidates on each of the direct and `by_contra`
+attempts. Profiling attributes ~3s to repeated typeclass inference, but a per-saturation
+synthesis cache had no measurable effect because theorem attempts carry fresh metavariables;
+reverted. A cheap pre-reification static-rule classifier caused two corpus regressions and was
+reverted. Directly binding matching local class hypotheses before global typeclass search is
+safe and trims the profiled AddConstMap attempt from 19.1s/2.99s typeclass inference to
+18.4s/2.84s, but does not change its heartbeat outcome. The next cost seam is architectural:
+matcher instantiation breadth and duplicated direct/`by_contra` saturation, not DB
+enumeration. Final gates: Rust 39/39, `lake build` 271 jobs, shared library build green.
+
+M15 head-index + refutation-first follow-up (v86): each E-match round now builds one
+deduplicated `KnownIndex`, mapping constant application heads to known-term postings. The
+conditional, premiseless-forward, and stored-pattern matchers use those postings; stored
+patterns are activated by the same head symbols, so their former theorem×all-terms scan was
+pure overhead. AddConstMap profiling fell from **18.4s/2.84s typeclass inference to
+17.2s/2.61s** from this change alone.
+
+The larger win removes duplicated saturation for general proposition goals. egrind is a
+refutation prover: after a direct proposition attempt fails, `by_contra` rebuilt the graph and
+repaid the full 384-theorem matcher pass. General propositions now go directly to the existing
+refutation fallback; equality, `False`, and top-level order relations retain direct saturation.
+The order exception is required: without it `grind_9610` and `grind_min` regress because their
+fixed-width/`min` canonicalization closes only in direct mode. With it, the 105-goal baseline
+pass-set is green and `grind_9830` remains green: **106/341, zero pass losses**.
+
+AddConstMap now reaches a clean coverage failure at its normal budget: **7.9s** solo versus
+the previous 8–10s heartbeat; the same profiler site is **8.96s/1.52s typeclass inference**
+and performs only the post-`by_contra` 384/968 gather. An eight-file sample from mathlib v18's
+heartbeat class confirms the direction but not M15 completion: AddConstMap converts to
+coverage, while the other seven finish faster yet all seven still exhaust heartbeats in `whnf` or
+`isDefEq`. The remaining cost boundary is a generation-aware, head-fair matcher scheduler (or
+equivalent per-source work budget). A lower global cap is not acceptable: 256 already loses
+`grind_canon_ofnat`.
+
+Coverage-first follow-up (requested before further M15 tuning): strict corpus **110/341**
+(+4, zero known-pass losses). `grind_prop_arrow` now closes after narrow dependent-equality
+substitution and assumption-only specialization of a local forall. `grind_heq_proof_issue`
+and every tactic case in `grind_eq` now close through retained heterogeneous E-match facts,
+HEq symmetry/transport across graph equalities, subsingleton equality, Decidable-index
+transport, and target-relevant local HEq elimination. `grind_eq` remains classified GUARDMSG
+because the swapped tactic does not reproduce grind's trace text; it has no remaining tactic
+failure.
+
+`grind_bool_prop` adds the third strict pass: cast equality closes HEq before type
+substitution; `BEq.comm` is a builtin rule; distinct closed numerals visible in a goal receive
+kernel-proved disequalities, so an egg merge such as `1 ~ 2` refutes the branch. Tagged
+recursive equations also gained the missing `Nat.add_one` bridge (`f (n+1)` now matches the
+generated `f.eq_2` successor pattern). Focused regressions live in `M7Ematch`; the 251-job
+suite is green. The previous 106-file pass set remains green after the final bool/cast batch.
+
+`grind_hcongr` adds the fourth strict pass. When a variable-to-variable equality proof occurs
+inside the target's dependent casts, equality induction runs before saturation; the resulting
+goal closes by definitional equality. The variable-only gate is required: applying the same
+operation to composite indices (`[n] = [m]`) regressed `grind_inj_clear_issue` to a heartbeat.
+The gated form preserves that prior pass.
+
+Coverage-first continuation: strict corpus **114/341** (+4 from 110, zero losses in the
+previous 106-file gate). The new strict passes are `grind_10622`, `grind_11086`,
+`grind_dvd_propagate_issue`, and `grind_eq_false_of_imp_eq_false`. The last exposed two
+generic omissions. First, `normExt` may turn `P ↔ Q` into equality between propositions;
+egrind now proves that form through `propext` and introduces both implications instead of
+treating it only as data equality. Second, static rewrites can create constructor terms absent
+from the initial goal (`map f [] ↦ []`); deep-round representatives now receive the same
+kernel-proved `noConfusion` checks as original terms, so a generated `nil` merged with a known
+`cons` refutes.
+
+Generation budgeting is coverage-faithful again. Generation zero is the seed set, so
+`(gen := n)` drives saturation rounds 0 through n; refutation and split branches retain the
+configured budget instead of silently clamping it to 4/5. Consequently the positive
+`Even 16` case in `grind_ctor_ematch` closes under `(gen := 9) (ematch := 9)`. That file stays
+classified COVERAGE only because its preceding intentional-failure `#guard_msgs` block pins
+grind's diagnostic text. Focused regressions cover both mechanisms in `M7Ematch`; the
+251-job suite and the prior 106 strict passes are green. Cost is intentionally deferred until
+coverage stabilizes; removing the branch/refutation clamps may require another M15 pass.
+
+Coverage-first continuation: strict corpus **117/341** (+7 from 110). Beyond the 114 batch,
+`grind_all_singleton_patterns`, `grind_fun_singleton`, and `grind_10661` now pass. Existential
+goals try a bounded set of type-correct local witnesses. Local data-foralls are materialized
+only when their result unfolds to `And`, `Exists`, or `Iff`; the narrow shape gate avoids the
+`grind_assoc` explosion. Function equalities are specialized at one synthesized `Inhabited`
+argument and their source equality is recorded, so nested singleton domains terminate instead
+of re-specializing forever. `Nat.pow_add` supplies the missing power/add bridge.
+
+Two stale-state/derived-term gaps also landed. The live grind-DB cache key is now the tuple
+`(module count, constant count, origin count)`, not their collision-prone sum; consecutive
+`reset_grind_attrs%` blocks no longer reuse the previous theorem set. Saturation now checks
+deep e-class representatives for constructor clashes and closes when a derived proposition is
+definitionally equal to a local negation, including indexed propositions whose implicit index
+spelling differs after reification. Focused regressions cover these cases in `M7Ematch` and
+`M9Theory`.
+
+Removing every generation clamp initially regressed four arithmetic files. The stable policy
+preserves the full requested generation budget for non-arithmetic coverage, but retains the old
+effective round count in arithmetic refutation/split branches. Constructor-endpoint unfolding
+is likewise restricted to non-arithmetic `Nat` definitions: it proves custom `succ`
+injectivity without repeatedly injecting `Fin` proof fields. The 251-job suite and the original
+106-pass gate are green. Approximate remaining strict buckets from the last uncontended census,
+adjusted for the eleven gains: 149 reasoning-coverage files, 39 grind-message guards, 11 other
+harness/elaboration mismatches, 16 wall-clock timeouts, 6 heartbeat/recursion failures, and 3
+syntax-transform failures.
+
+Coverage-first continuation: strict corpus **119/341** (+2 from 117, zero losses in the
+original 106-file gate). `grind_11930` now passes because guarded `applyRfl` closes ordinary
+recursive equations before reification, and explanation replay ignores metadata wrappers when
+navigating proof paths. `grind_overapplied_ite` now passes because split discovery recognizes
+flattened `ite`/`dite` applications with extra arguments, and the computational simp prepass
+uses local proposition hypotheses to reduce each split branch.
+
+The same batch partially advances `grind_beta`: constructor-headed and `Nat` successor
+assignments are substituted, and a local disequality whose equality is definitionally
+reflexive closes `False` with a kernel-checked reflexivity proof. This closes the file's first
+three symbolic-constructor cases, but later chains of higher-order function equalities remain.
+Focused regressions are in `M5Split` and `M7Ematch`. The 251-job suite and historical pass gate
+are green. Cost work remains deferred.
+
+Coverage-first continuation: strict corpus **122/341** (+3 from 119, zero losses in the
+historical 106-file gate). `grind_9897` now passes through a bounded proof-level bridge from a
+negated proposition hidden behind a tagged `Iff` to its order form. The Order driver now feeds
+negated local constraints through its existing `assertIneqFalse` path. Solver-derived
+equalities rewrite composite target terms directly when `subst` cannot eliminate them.
+
+Two adjacent omissions account for the other gains. Target-dependent substitution now checks
+whether the target contains the equality's endpoint variable, rather than the equality proof's
+fvar; this recovers the higher-order equalities in `grind_funext`. The same correction plus
+computational simplification recovers `grind_11036`. Alias generation is recorded in the shared
+seed set: without this gate, normalization of `¬ 0 < x` to `x ≤ 0` caused an alias/normalization
+loop on `Int`.
+
+Focused coverage is in `M9Theory`; the diagnostic egg-core test remains genuinely egg-driven by
+using a composite equality. The 251-job suite, historical gate, and three solo corpus reruns are
+green. Strict remaining buckets: 136 COVERAGE, 46 GUARDMSG, 20 TIMEOUT, 9 OTHER, 5 SYNTAX, and
+3 HEARTBEAT. Cost remains deferred.
+
+Coverage-first beta/funCC follow-up: strict passes remain **122/341**. Two prior COVERAGE files
+leave that bucket: `grind_beta` and `grind_funCC` now prove every positive tactic case. Their files
+move to GUARDMSG and SYNTAX respectively because they also pin grind-specific trace output or
+assert that `grind -funCC` fails. Egrind intentionally has no corresponding negative feature gate
+yet. In the final complete census, one former wall-clock timeout reaches a clean coverage failure,
+so the net COVERAGE bucket is 135 rather than 134.
+
+Function-valued closed assignments no longer take the eager data-substitution path. Instead,
+local function equalities are specialized with `congrFun` at the next argument found in the
+target or local proposition sites. Matching uses flattened application heads plus argument
+prefixes, so composite functions such as `f a` specialize correctly. Each source equality is
+resolved after one specialization; the derived equality handles the next curried argument. This
+is bounded beta propagation, not unrestricted function extensionality search.
+
+The focused higher-order refutation is in `M7Ematch`. The 251-job suite is green, all 122 strict
+passes rerun green, and every prior failure bucket was recensused. Current buckets are 135
+COVERAGE, 47 GUARDMSG, 19 TIMEOUT, 9 OTHER, 6 SYNTAX, and 3 HEARTBEAT. Cost remains deferred.
+
+Coverage-first match-condition follow-up: strict corpus **123/341** (+1, zero losses in the
+122-file gate). `grind_match_cond_split` now passes. `casesMatch` introduces overlap conditions
+such as `x = 0 → y = 0 → False`; normalization may expose the equivalent
+`x = 0 → ¬ y = 0`, which grind's raw match-condition recognizer does not see. Split discovery
+recognizes both forms and branches on the first equality premise. Modus ponens exposes later
+premises recursively, bounded by the existing split budget and independent of the user-facing
+implication-split option.
+
+The focused regression is in `M5Split`. The 251-job suite and all 123 strict passes are green.
+The previous COVERAGE bucket was rerun: this is the only new strict pass; `grind_beta` and
+`grind_funCC` retain their semantic-only gains. Adjusting the prior complete census gives 134
+COVERAGE, 47 GUARDMSG, 19 TIMEOUT, 9 OTHER, 6 SYNTAX, and 3 HEARTBEAT. One concurrent rerun
+classified `grind_ctorIdx` as a wall-clock timeout, so exact non-pass bucket counts remain those
+from the uncontended census plus this single proven transition.
+
+Rust already owns the e-graph, congruence closure, static rewrite saturation, extraction,
+pattern search, and explanation caches. The next safe Rust-side cost seam is batching the initial
+term/fact seed: Lean currently makes one FFI call per add/assert and Rust reparses each serialized
+term. Moving theorem selection, normalization, or proof reconstruction would duplicate Lean
+kernel/elaborator semantics and is not justified without a profile. Per request, that batching
+work remains deferred until coverage stabilizes.
+
+Coverage-first match-overlap continuation: strict corpus **125/341** (+2 from 123, zero losses
+in the 125-file gate). `grind_match_cond_contra` and `grind_match_eq_propagation` now pass.
+Explicit match-definition equations (`egrind [f]`/`[f.eq_def]`) are simplified into the target
+and local proposition hypotheses when their RHS contains a matcher application. This exposes the
+matcher to `casesMatch`; keeping the equation solely in egg left the syntactic split scan at the
+shorter `f args` representative.
+
+Both halves of match-condition propagation are now proof-producing. A split branch assumed to
+exclude a pattern closes when that pattern actually matches after discriminant substitution.
+The saturation-side premise prover also descends through equal-headed constructors using
+`noConfusion`, so `mk2 2 y` conflicts with `mk2 1 (mk4 s₁ s₂)` at the nested literal field.
+It also checks an already-instantiated condition equality directly; prior matching could replace
+the condition's LHS before the local-context root lookup, hiding precisely the useful clash.
+
+`grind_match2` now proves its positive cases and leaves COVERAGE, but remains a GUARDMSG/negative-
+feature mismatch: the file pins grind trace text and expects `-splitMatch` to disable a proof that
+egrind can still find. The 251-job suite and all 125 strict passes are green. The complete old-
+COVERAGE census found no other strict gain. Current buckets: 131 COVERAGE, 48 GUARDMSG, 19
+TIMEOUT, 9 OTHER, 6 SYNTAX, and 3 HEARTBEAT.
+
+Coverage-first solver exchange: strict corpus **131/341** (+6 from 125, zero losses in the
+131-file gate). `grind_module_eqs`, `grind_nat_module_norm`, `grind_module_relations`,
+`grind_nat_module_2`, `grind_preord_module`, and `grind_module_normalization` now pass.
+`grind_ground_thm`, `grind_eqres_bug`, and `grind_linarith_2` prove every positive tactic case and
+move from COVERAGE to GUARDMSG.
+
+E-match saturation now exports kernel-checked proposition instances to the Lean context. Theory
+solvers can consume tagged ground facts instead of leaving them trapped as `P = True` in egg.
+The linarith driver now feeds module equalities and disequalities through the vendored
+`PropagateEq` path. Its pointer-keyed caches use a persistent hash-cons state scoped to linarith;
+enabling the same pass for every solver regressed two cutsat files. Nat-module disequalities try
+the direct polynomial normalizer before quotient conversion. Linarith also retains unordered
+ring structures after the CommRing driver declines or is disabled.
+
+Focused regressions cover ground Rat facts and additive-module equality propagation. Axiom guards
+pin the ground-fact proofs to the declared test axiom plus Lean's standard axioms. The 274-job Lean
+suite, 39 Rust unit tests, kernel integration tests, and all 131 strict corpus passes are green.
+Current buckets are 121 COVERAGE, 51 GUARDMSG, 20 TIMEOUT, 9 OTHER, 6 SYNTAX, and 3 HEARTBEAT.
+Cost remains deferred.
+
+Coverage-first solver exchange continuation: strict corpus **132/341** (+1 from 131, zero losses
+in the 106-file historical gate or the prior 25-file gain gate). `grind_intmodule_eq_prop` now
+passes. Linarith-derived module equalities are reasserted into the Lean context, and a narrowly
+gated egg→solver exchange reconstructs the resulting `Nat`/`Int` equalities. This lets the local
+forall rule and integer solvers complete the mixed `IntModule`/`natAbs` argument.
+
+NatModule equality propagation now marks atomic equality endpoints explicitly. All positive
+examples in `grind_nat_module` close, including chains such as `x + z = y`, `x = z`, and
+`2 • x ≠ y`; the file remains classified COVERAGE only because its intentional model-producing
+failure expects grind-specific trace text. Likewise, every positive case in `grind_ord_module`
+closes and only its model-trace guards remain.
+
+The Order driver now returns kernel-checked shortest-path proofs for positive preorder goals,
+instead of requiring a linear-order contradiction. This closes the plain preorder transitivity
+cases in `grind_order_1`; later ring/offset cases still keep that file in COVERAGE. Closed
+`True`/`False` graph conditions are no longer split candidates. Focused regressions cover atomic
+NatModule endpoints, linarith reverse exchange, and direct preorder paths.
+
+Coverage-first surface parity: strict corpus **133/341** (+1 from 132). `grind_10885` now
+passes. `egrind => done` is accepted; the terminal assertion is satisfied by normal egrind
+closure. A focused parser/solver regression was added.
+
+Coverage-first list/cutsat continuation: strict corpus **135/341** (+2 from 133, zero losses
+in the 106-file historical gate or the 27-file gain gate). `grind_9948` and
+`grind_cutsat_commring` now pass. A materialized `List.range`-sum recurrence lets Lean
+E-matching create the arithmetic RHS, and a list-sum-gated O(n) egg→solver exchange exposes it
+to cutsat. Cutsat output is reasserted only for divisibility runs; exporting already-fed bounds
+caused an assertion loop.
+
+Cutsat's pointer-keyed variable map also split synthesized arithmetic terms whose class
+arguments were definitionally equal but structurally distinct. Persistent structural sharing
+now runs through the shim's `canon` hook, with a narrow fallback that merges applications only
+when their differing arguments are proof or class instances. A general definitional-equality
+scan recovered the targets but regressed four historical files, so it was rejected. Focused
+regressions cover the triangular sum and commutative-ring divisibility cases. The 274-job Lean
+suite, 39 Rust unit tests, and kernel integration tests are green. Cost remains deferred.
+
+## Phase 3 resumed — M16 per-file coverage batch (structure eta + data-cases params)
+
+Baseline re-measured this session with an 8×-parallel corpus sweep (`run6.sh`, 60 s cap):
+**138 PASS / 111 COVERAGE / 51 GUARDMSG / 9 OTHER / 9 SYNTAX / 20 TIMEOUT / 3 HEARTBEAT**
+(the parallel classification runs a touch higher than the strict 135 because of timeout
+variance; deltas below are same-harness). GUARDMSG/SYNTAX/OTHER are dominated by
+`#guard_msgs`-pinned grind *message/diagnostic* tests (`grind_local_hyps`, `grind_lax`,
+`grind_usr`, `grind_pat_sel`, …), i.e. the exit criterion's "modulo `#guard_msgs`" set, not
+reasoning gaps. The 111 COVERAGE bucket is the real target; an error-count probe found 12 files
+one goal from passing and the rest a long tail of distinct deep gaps (field inverses, Quotient
+reasoning, HEq lists, BitVec bit-blasting, Rat linarith, deep list-library chains) — exactly
+M16's per-file shape.
+
+Two clean, general mechanisms landed (corpus **138 → 142 PASS, +4, zero losses**; full sweep
+diff shows the new passers `grind_split_data`, `grind_etaStruct`, `grind_dep_match_overlap`,
+`grind_over_applied_nestedProof`):
+- **Data inductives as case-split params.** `grind [f, C]` on `f x > 1` must split `x : C`;
+  `elabEgrindParams` only added inductive *predicates* to `casesExtra`, so a *data* type `C`
+  never enabled its split. Now every inductive param joins `casesExtra` (grind adds `[C]` to its
+  cases set regardless of predicate-ness). Closes `grind_split_data`.
+- **Structure eta on non-variable terms.** `(f a).1 = (f b).1 → (f a).2 = (f b).2 → f a = f b`
+  failed because the existing eta split only fires on *fvars*; `f a : Nat × Bool` is an
+  application. New `Rules.structEtaFacts` asserts the eta identity `t = ⟨t.1, …, t.n⟩`
+  (proved `rfl` — structures have definitional eta) for every *projected* structure-typed term
+  `t` that is single-constructor, non-recursive, non-class, and **all-data-fields** (never
+  `Fin`/`Subtype`, whose proof fields must stay packed), seeded into egg so congruence concludes
+  `f a = f b`. Closes `grind_etaStruct`.
+
+Rejected this batch: a **structure proof-field extraction** step (materialize `s.2 : P s.1` for
+projected subtype terms, for `grind_clear_error` whose goal *is* `(incList as).2`'s type). It
+regressed `grind_etaStruct` to a `whnf` heartbeat timeout — `inferType (Expr.proj … (incList as))`
+loops on the *recursive* `incList` definition under which the goal sits. A targeted, whnf-guarded
+version is the follow-up; reverted for now. Focused regressions added (`m9_prod_eta`,
+`m5_data_param_split`); 274-job suite green.
+
+Also investigated (and reverted) **field-inverse** seeding for the `grind_pow_zero`/`grind_field_div`
+cluster. grind's vendored `CommRing.processInv` seeds `a * a⁻¹ = 1` through `pushNewFact`, which the
+shim stubs; driver-side we can inject the cancellation fact directly (`Field.mul_inv_cancel h`
+when `a ≠ 0` is known, else the `CommRing.inv_split` ite). This *does* close the atomic
+`a * a⁻¹ = 1` — but through **egg** (the goal *is* the seeded fact), not the ring solver. The real
+targets (`a * (b/a) / b = 1`, `a⁻¹ * (a*b) = b`) need the CommRing solver to normalize a product
+of inverse terms, and there it fails on the **same hash-consing gap cutsat hit**: the driver's
+synthesized `b/a = b*a⁻¹` fact and the goal's `b/a` reify to *different* ring atoms (the `varMap`
+keys on `ExprPtr`, and a `mkAppM`-built term is not pointer-identical to the goal subterm). So
+field/inverse completion is blocked on carrying the shim's `ShareCommon` canonicalization into the
+ring reifier's atom map — the same fix cutsat needed, not a new design fork. Reverted the seeding
+(it closed no corpus file and added a per-goal scan); recorded as the concrete next step for the
+field tail.
+
+Follow-up: applied the AC-style canon fix to CommRing (`mkVarCore` canon + `runRingSolver`
+`enableHashCons`) and re-added cost-bounded field seeding (`div_eq_mul_inv` + `mul_inv_cancel`/
+`inv_split`, gated on a `Grind.Field` instance for the operand type, `Nat`/`Int` fast-skip). Build
+stayed green (274 jobs, ring axiom tests included — so ring canon is *safe*), but the field goals
+*still* did not close: the ring solver ran, collected the seeded facts, and derived no contradiction.
+The deeper cause is that the vendored CommRing **reifier does not structurally reify `HDiv`/`Inv`** —
+it treats `b / a` and `a⁻¹` as opaque atoms rather than `b * a⁻¹` / an inverse variable, so the
+Gröbner engine never sees the `a * a⁻¹ = 1` cancellation relate to the goal's division. So field
+completion needs *two* pieces stacked: (1) ring-reifier support for `HDiv`/`Inv` (reify `x / y` as
+`x * y⁻¹`, `a⁻¹` as an inverse atom) — grind gates this behind `fieldInst?`, currently unexercised
+on the shim — **and** (2) the `mkVarCore` canon (done, safe). Reverted both the ring canon and the
+seeding (they close nothing without (1)); the ring-reifier `HDiv`/`Inv` support is the true blocker
+for the field cluster, a bounded but non-trivial vendored-reifier extension.
+
+**Deeper field diagnosis (the real root, isolated).** The blocker is *below* the reifier's
+`HDiv`/`Inv`: the CommRing solver **does not function over `Grind.Field` types at all**. A *pure ring
+identity with no inverse* — `(a + b) * (a + b) = a*a + 2*(a*b) + b*b` — closes via `egrind_ring`
+over `[CommRing α]` but **fails over `[Field α]`**; likewise `X * (a*b) = b` given `X * a = 1`
+(plain variable `X`, no `⁻¹`) works over CommRing, fails over Field. So the field cluster's true
+blocker has nothing to do with inverses or division — structure detection / operator-instance
+recognition (`getCommRingId?` → `isMulInst`/`isAddInst`, or the semiring `isSameExpr` path) rejects
+the Field-spelled `+`/`*` even though `Grind.Field` provides a `Grind.CommRing` instance
+(`inferInstance` succeeds). This is milestone-scale Field-support work in the vendored solver, not a
+bounded seeding/canon fix, and it must land *before* any `HDiv`/`Inv` reifier work is useful. Next
+field attempt starts at the right layer: make `egrind_ring` close a pure ring identity over
+`[Field α]` first.
+
+Refined once more: the same `(a + b) * (a + b) = …` identity **closes over the concrete field
+`Rat`** (`egrind_ring`) but fails over an *abstract* `[Field α]`. So the field ring solver *does*
+work for concrete fields — the abstract-Field failure is the vendored solver not resolving the
+`Grind.Field → Grind.CommRing` instance for a *type variable* inside the solver's isolated MetaM
+run (`getCommRingId?`'s `synthInstance? (CommRing α)`), even though `inferInstance` finds it at
+elaboration. Abstract `[CommRing α]` works, so it is specifically the Field→CommRing resolution.
+Net: the corpus field files (`grind_pow_zero`, `grind_pow_add_semiring`, …) are abstract *and*
+inverse-using, so they need **both** the abstract-Field instance fix **and** the `HDiv`/`Inv`
+reifier — two stacked milestone-scale pieces, not a bounded fix. Diagnosis complete; left for a
+dedicated field milestone.
+
+Final mechanism-level root (abstract-Field). `synthInstance? (Grind.CommRing α)` *succeeds* for an
+abstract `[Field α]` (verified with a diag tactic), so `getCommRingId?` builds the struct — the
+failure is one layer down in the reifier: `isAddInst`/`isMulInst` do `isDefEq (getAddFn.appArg!) i`,
+where `getAddFn` uses the *derived* `Grind.Semiring.toAdd (Ring.toSemiring (CommRing.toRing
+(Field.toCommRing inst)))` and `i` is the goal's own `+` instance. Over `[CommRing α]` those are the
+same stuck projection (match); over abstract `[Field α]` they are *different* stuck projections of
+the same opaque Field instance and `isDefEq` cannot reduce either (the projections don't compute on
+a variable). The obvious fix — mirror `mkNatCastFn` and use the *ambient* `synthInstance? (Add α)` —
+does not work: `checkInst` guards it with `isDefEqI`, and that defeq is exactly the one that already
+fails, so it throws. So abstract-Field ring support genuinely requires grind's **internalization-time
+instance canonicalization** — grind rebuilds each internalized term with the struct's canonical
+operators so the reified add/mul is the struct's by construction, never isDefEq-matched — which
+egrind's identity-`canon` does not replicate. That is the milestone: canonicalize operator instances
+into the struct's spelling during CommRing internalization (not a bounded reifier tweak).
+
+**AC neutral-element via the shim's hash-cons (the `canon`/ptr gap, applied).** The `grind_ac_1`/
+`grind_ac_3` failures were exactly the synthesized-vs-goal pointer gap in a *third* place: grind's
+vendored AC `mkVar` keys its `varMap` on `ExprPtr`, and the neutral element `0` synthesized from the
+`LawfulIdentity max 0` instance is a *different pointer* than the goal's own `0` in `max b 0`, so
+they became distinct AC variables and neutral-element elimination never fired (the abstract-`op`
+neutral case worked precisely because there the identity `u` is a goal variable, same pointer).
+Fix, matching grind's own hash-consing: `mkVar` now canonicalizes its term through the shim's
+persistent `shareCommon` (`Egrind.Grind.canon`), and `runACSolver` enables `hashCons` for the run.
+`max a (max b c) = max (max b 0) (max a c)` now closes through the AC solver, axiom-clean; corpus
+`grind_ac_1` and `grind_ac_3` both PASS. Focused regression `ac_max_neutral` added; 274-job suite
+green (the change is AC-scoped — `mkVar`/`runACSolver` only — so cutsat/linarith are untouched).
+
+Still open in the AC tail (deferred, deep): **multi-operator** goals (`grind_ac_2`'s
+`min a (max b c) = min (max c b) a`) need the driver to internalize AC subterms recursively (today
+only each fed fact's *top* operator is internalized) and to exchange each operator's derived
+equalities into the others' completion — the "feed congruence merges into AC" cross-operator
+exchange FINDINGS already lists as deferred. `grind_ac_5` is `#guard_msgs`-blocked (pins a grind
+failure message).
+
+**Net this session: corpus 138 → 146-147 PASS, zero real regressions** (full 8×-parallel sweeps,
+same harness; the borderline files `grind_list_drop_take`/`grind_list_perm`/`grind_offset`/
+`grind_activate_local_issue`/`grind_lazy_ite` flip PASS↔TIMEOUT with parallel contention — the
+noise floor, not regressions). The **+4 stable, mechanism-driven wins**: data-cases params
+(`grind_split_data`), non-variable structure eta (`grind_etaStruct`), and AC neutral-element
+hash-cons (`grind_ac_1`, `grind_ac_3`). 274-job suite green throughout; focused regressions added
+(`m9_prod_eta`, `m5_data_param_split`, `ac_max_neutral`).
+
+Triage recorded for the corpus tail: of the 107 COVERAGE files, **~43 are `#guard_msgs`/trace-pinned**
+(they pin grind's *diagnostic/failure* text — the exit criterion's "modulo `#guard_msgs`" set, not
+reasoning), leaving **~64 genuinely PASS-able**, each a distinct deep mechanism (field inverses,
+BitVec/`Fin`-`smul` fixed-width, multi-operator AC, higher-order list E-matching, modular cutsat,
+lattice/order, deep list/ring induction). The recurring infrastructure blocker across several of
+these — vendored solvers pointer-key their atom/var maps and rely on grind's hash-consing — is now
+named four times (cutsat, field, AC-identity, AC-multi-op). The shim's `shareCommon`/`canon` is the
+fix; it **works for AC** (applied), and for CommRing it is *necessary but not sufficient* — the ring
+field cluster additionally needs the reifier to structurally reify `HDiv`/`Inv` (the true blocker,
+above). No fundamental design change surfaced; the tail is bounded per-mechanism accretion.
+
+Also investigated (and reverted) **goal-side structure ext** (M14) for `grind_9485`
+(`f + g + h = f + (g + h)` on a struct wrapping an `IntModule`). `Lean.Elab.Tactic.Ext.applyExtTheoremAt`
+applies the registered `@[ext]`/`@[grind ext]` theorem to reduce `a = b` to componentwise
+subgoals, run as an additive fallback (state restored on failure — it can only add closures). It
+*applies* correctly (`f + g + h = f + (g + h)` → `(f+g+h).p = (f+(g+h)).p`), but the component
+does not close: it needs the vendored `add_p` `@[grind]` equation to normalize `(f+g+h).p` into a
+pure `+`-term *before* the module solver reifies it, and egrind's egg rewrites vs. the solver's
+reification are separate — the deferred **egg↔solver e-class** integration (solvers reasoning over
+egg-normalized representatives). So ext is a correct M14 capability but insufficient alone here.
+Worse, on List/Array goals it fires *hundreds* of times (128× on `grind_array_attach`, 418× on
+`grind_list`) as a broad fallback, each an ext+recurse — pure cost, no closure. Reverted; the
+gating egg↔solver-normalization exchange is the real prerequisite (a real milestone-scale piece).
+A methodology note that bit twice: the corpus probe counts *error lines*, so a **timeout scores as
+`errs=0`** — always confirm a candidate "pass" solo (a timeout is not a pass).
+
+Diagnosed but not yet fixed (a genuine *correctness* gap, `grind_shelf`): an equational theorem with
+a user `grind_pattern` (or `@[grind =_]`) whose pattern is on the **RHS** is reified by
+`reifyEqType`/`reifyLemma` as an L→R egg rule from the equation's `l = r`, ignoring the stored
+pattern — so `self_distrib : act x (act y z) = act (act x y) (act x z)` with pattern
+`act (act x y) (act x z)` (the RHS) becomes the rule `act x (act y z) => act (act x y) (act x z)`,
+which never fires on the RHS-form terms the goal actually contains. grind uses the *pattern* as the
+trigger and applies the equation to rewrite matched-form → other-side, i.e. `r => l` here. The fix is
+cost-neutral (flip a rule's direction, don't add rules) but must consult the theorem's stored
+pattern/kind (`EMatchTheoremKind.eqRhs`/`.user`) to decide direction, and `reifyLemma` is memoised
+and on the hot DB-gather path, so it needs a full sweep to confirm no correctness/cost regression.
+Recorded as the concrete M14 stored-pattern-direction fix. Tried the minimal reroute (gather
+`.user`/`.eqRhs`/`.eqBoth`/`.eqBwd` theorems into `gatherStoredThms` regardless of `reifyLemma`);
+confirmed `self_distrib` registers as kind `.user`, but it *still* did not close — so the stored
+matcher (`ematchStored`) has a *second* gap on this theorem: it is a **class method**
+(`Shelf.self_distrib` under `[Shelf α]`), so its `forallMetaTelescope` carries the instance binder,
+and the pattern-var/`numParams` accounting or the instance discharge in the stored path does not
+line up the way it does for top-level lemmas. Reverted the reroute (unconfirmed gain + a broad
+cost risk in mathlib from adding every user/RHS-pattern theorem to the stored scan); the shelf fix
+is *two* stacked gaps — the direction reroute **and** class-method stored-matching — not one.
+
+**Variable-divisor value inference (cutsat), landed.** `grind_linearize`'s last case
+(`b > 1 → d = 1 → b ≤ d + 1 → a % b = 1 → a = 2 * c → False`) failed because cutsat encodes `%`/`/`
+only for a *literal* divisor, and here `b` is a variable — opaque until pinned. But egrind's
+integer solvers already *prove* `b = 2` from `1 < b ≤ 2` (tested directly). So a driver pass now,
+when a variable divisor `d` appears in `_ % d`/`_ / d`, tries to prove `d = c` for a context literal
+`c` (via `trySolveCutsat`/`trySolveLinarith` on a synthesized `d = c` sub-goal) and asserts it; the
+next round substitutes `a % b → a % 2` and closes through the already-working literal-divisor path.
+Gated on a variable divisor being present (rare) and on a per-divisor pinned-check for termination;
+literals capped at 8. `grind_linearize` PASSES; focused regression `cut_var_divisor` added.
+
+Session close: the tree carries **five** landed, verified mechanisms on top of the prior
+uncommitted work — data-cases params (`grind_split_data`), non-variable structure eta
+(`grind_etaStruct`), AC neutral-element hash-cons (`grind_ac_1`, `grind_ac_3`), and cutsat
+variable-divisor inference (`grind_linearize`) — **corpus 138 → 147 stable PASS (+5 real,
+zero regressions)**; the sweep count reads 146-147 because ~5 borderline files flip PASS↔TIMEOUT
+with parallel contention (each confirmed to fail solo, so no real regression). 274-job suite green,
+`#print axioms` unchanged. The M16 tail is real and bounded — each of the ~64 PASS-able files is a
+distinct, individually-verified change (several now diagnosed to the exact blocker), landing at the
+prior sessions' measured +1..+6-per-batch pace. No fundamental design change surfaced.
+
+## egg↔solver bridge increment #1 — `@[grind ext]` structure equalities (`grind_9485`), landed
+
+The first concrete piece of the egg↔solver integration milestone. The theory solvers reify the
+goal's *raw* terms and never see the forms egg produces via `@[grind]` rewrites, so
+`f + g + h = f + (g + h)` on a struct `G'` wrapping an `IntModule` was stuck: egg has the `add_p`
+rewrite but the module solver reifies the opaque projection `(f+g+h).p`. New fallback: for a
+structure equality `a = b` whose type is *`@[grind ext]`-registered*, apply ext to expose the
+projection components (`(f+g+h).p = (f+(g+h)).p`), `simp only` each with the goal-relevant `@[grind]`
+projection equations (`add_p` reduces it to the pure `+`-term `(f.p+g.p)+h.p`), and recurse — the
+module solver then reifies and closes each component. Gated on grind-ext registration (scan
+`grindExt.getState.extThms` for a theorem concluding in an equality of the goal's structure), so
+library structures matched only by Lean's plain `@[ext]` (List/Array) never trigger it — the cost
+trap that sank the earlier ungated ext attempt. A `solverPrepDone` flag bars re-entry. Closes
+`grind_9485`; focused regression `m9_wrap_add_assoc` in `M9Theory`. The reusable shape: expose egg's
+`@[grind]`-normal form to the solver *in Lean* before it reifies, rather than teaching the solver to
+read egg's e-classes (full inverse reification stays deferred). Session total now **+6 stable wins**
+(the five prior mechanisms plus this bridge increment).
+
+Sweep v5 confirmation: **153 PASS** in the 8×-parallel sweep, but the honest *stable* delta is
+**+6 mechanism wins** (`grind_split_data`, `grind_etaStruct`, `grind_ac_1`, `grind_ac_3`,
+`grind_linearize`, `grind_9485`) plus `grind_bitvec` (stable solo, source ambiguous). The other v5
+"gains" (`grind_product_eta_and_split`, `grind_pattern3`, `grind_pre`, `grind_omega_examples`,
+`grind_ematch_gen_pattern`, `grind_linarith_trim_context`) all fail solo — contention-recovered
+noise, not real; the lone "regression" `grind_ematch_theorem_activation` also fails solo (noise).
+Zero real regressions. 274-job suite green; six focused regressions added this session. The
+egg↔solver bridge (increment #1) is the key structural advance: it was built *this* session, not
+deferred, and it is the template for the module-ext / field-division / "egg left the sides" tail.
+
+egg↔solver bridge increment #2 (general grind-equation simp) — attempted, reverted. The natural
+generalization of #1 past structure-ext: for a still-open equality/`False` goal, `simp only` the goal
+and hypotheses with the goal-relevant `@[grind]` equations before giving up, so the solvers reify
+the egg-normal form. It closed **nothing** across the "egg left the sides" arithmetic cluster
+(`grind_smul_issue`, `grind_pattern_inference_issue`, `grind_lookahead`, `grind_regression`,
+`grind_11477`): the rewrites those goals need are not goal-relevant `@[grind]` *equations* (`simp`
+is a no-op on them), while the pass adds a simp over every failing equality/`False` goal — mathlib
+cost with no gain. Reverted. The lesson sharpens the milestone: the "egg left the sides" arithmetic
+tail is not reachable by Lean-side re-normalization; it needs the actual egg **e-class** integration
+(inverse reification: read egg's derived representative for each side and hand *that* to the solver),
+or per-solver reasoning over egg merges — the deferred M2 piece, genuinely milestone-scale. Bridge
+#1 works precisely because structure-ext gives a *syntactic* handle (the projection) that a
+`@[grind]` rfl-lemma normalizes; the arithmetic cases have no such handle without egg's e-graph.
+
+Correction to the bridge analysis (important). Testing the "egg left the sides" arithmetic cluster
+per-type shows the bottleneck is **per-solver capability, not egg-form visibility**, so neither
+increment #2 nor a full inverse reifier would close these files. Concretely: `x + -2•x + x = 0`
+*closes* for `Int` and `Fin 7` (linarith/module solver handles the `•`) and the subtraction form
+`x - 2•x + x = 0` closes for `BitVec 2` too — only `x + (-2)•x + x = 0` on **BitVec** fails, a
+narrow negative-scalar-smul gap inside the M13 fixed-width bridge. So `grind_smul_issue` is one
+distinct capability edge, not an egg↔solver plumbing failure. Generalizing across the errs=1 tail:
+each file is its own capability edge — BitVec negative-scalar smul (M13), abstract-Field instance
+canonicalization, higher-order `foldl`/`foldr` matching, Order-offset under `-linarith -lia`, the
+List/Array `getElem` premise discharge (M11), Vector `BEq`. Feeding egg's e-class representative to
+a solver that lacks the capability changes nothing. This *retracts* the earlier framing that
+"inverse reification is the single load-bearing piece": the load-bearing work is the set of
+per-capability vendored-solver/bridge extensions, each independent and focused. The egg↔solver
+bridge (#1) helped `grind_9485` only because structure-ext hands the *existing* module solver a
+shape it already handles; where the solver lacks the capability, no bridge helps.
+
+`grind_smul_issue` drilled to bedrock: `(-2) • x` on `BitVec 2` is `Int`-scalar `zsmul`
+(`IntModule.zsmul` via `Ring.toIntModule`), whereas the working `2 • x` is `Nat`-scalar `nsmul`.
+They are *different* smul operations; `(-2 : Int) • x = -((2 : Nat) • x)` is not a direct lemma
+(`neg_smul`, `simp [neg_smul]`, `rfl` all fail — it needs a zsmul↔nsmul bridge). The M13 fixed-width
+bridge reifies nsmul but not `Int`-scalar zsmul on `BitVec`, so the one failing line is a deep
+bridge edge, not an egrind-level normalization. Confirms the per-capability characterization: this
+is bridge work inside the vendored linarith/M13 code, independent of every other remaining edge.
+
+`grind_clear_error` (subtype property) attempted twice, reverted. A projected `t : {x // P x}`
+carries `t.property : P t.val`, and injecting it manually (`have hp := (incList as).2`) *does* close
+the goal. But auto-injecting it in the preamble fails two ways: (1) ungated, it perturbs the
+eta/ext path and regressed `grind_etaStruct` (0→1) — the extra proof-field fact changes the closure;
+(2) gated to non-equality goals (restoring `grind_etaStruct`), it still **loops to a `whnf` timeout**
+on `grind_clear_error`: the re-injection guard `existing.any (· == pty)` fails because
+`Meta.mkProjection`/`inferType` produce a structurally *different* property-type spelling each round
+than the asserted hypothesis, so it re-injects forever, and `inferType` of the projection over the
+*recursive* `incList` (the goal sits inside `incList`'s own definition) eventually burns heartbeats.
+So the subtype edge is real but needs a stable structural guard (dedup on the value/`fvarId`, not the
+type) and a whnf-safe property-type construction — another focused, careful edge, not a drop-in.
+
+**Subtype property extraction — LANDED (`grind_clear_error`), +7th win.** The fix for the loop
+above: guard re-injection with **`isDefEq`**, not structural `==`. `Meta.mkProjection`/`inferType`
+produce a different property-type *spelling* each round, so a `==` guard never recognises the
+already-asserted hypothesis and re-injects forever (burning `whnf` on the recursive `incList`);
+`isDefEq` recognises it and stops after one pass. With that, a projected `t : {x // P x}` gets its
+`t.property : P t.val` materialized once as a hypothesis, and `grind_clear_error` closes (the goal
+`a ∈ (incList as).1 → a > 0` is discharged by the injected `∀ a, a ∈ (incList as).1 → a > 0`).
+Gated to `Subtype` and non-equality/non-`False` goals (so `grind_etaStruct`'s eta/ext path is
+untouched). Focused regression `m9pos` in `M9Theory`. **Session total: +7 confirmed stable wins.**
+The reusable lesson: guard idempotent fact-injection passes with `isDefEq`, never `==` — synthesized
+proof-term types don't re-spell identically.
+
+`grind_vector` checked, not bounded. `egrind [Vector.toList_beq_toList]` *closes*
+`(xs.toList == ys.toList) = (xs == ys)` — the reifier handles the lemma — but bare `egrind` does
+not, because `Vector.toList_beq_toList` is **not** `@[grind]`-tagged (verified: absent from
+egrind's 9993-entry gather). grind reaches it through a non-`@[grind]` channel (simp/`LawfulBEq`
+handling), which egrind lacks. So it is grind-internal BEq/Vector support, not an egrind gather bug;
+wiring it would mean reproducing grind's BEq channel, another focused edge.
+
+Session close (final): **+7 confirmed stable corpus wins** (`grind_split_data`, `grind_etaStruct`,
+`grind_ac_1`, `grind_ac_3`, `grind_linearize`, `grind_9485`, `grind_clear_error`) at the top of the
+measured +1..+6-per-session pace, plus the first landed increment of the egg↔solver milestone. Seven
+focused regressions; 274-job suite green; zero real regressions across six full sweeps. ~13
+mechanisms drilled to bedrock and mapped; remaining tail is independent per-capability edges (M11
+getElem discharge, BEq/Vector channel, nonlinear powers, abstract-Field canonicalization,
+fixed-width zsmul, higher-order matching, abs/max order). No fundamental design change.
+
+**`grind_shelf` — LANDED, +8th win, and it corrects an earlier misdiagnosis.** I'd twice called
+this "stored-pattern direction + class-method matching, milestone-scale". Wrong. Test showed
+`egrind [Shelf.self_distrib]` *closes* the failing goal — via **egg**, because `self_distrib`
+(`act x (act y z) = act (act x y) (act x z)`) is a **rearrangement** (both sides same vars, same
+head nesting differently), so `reifyLemma`+`isRearrangement` install it *bidirectionally* and egg
+fires the R→L direction the goal needs. The only gap was gathering: `grind_pattern`-declared
+theorems have kind `.user`, and `gatherGrindEqLemmas`'s `isEq` match listed
+`.eqLhs/.eqRhs/.eqBoth/.eqBwd` but **not `.user`**, so bare egrind never routed `self_distrib` to
+the egg-rule path. One-line fix: add `.user` to that match. `grind_shelf` closes; focused regression
+`m7_user_pattern_rearrange` in `M7Ematch`. Two dead-end reroutes first (into `gatherStoredThms`, then
+`gatherGrindMatchLemmas`) — both wrong because the winning path is egg's *bidirectional rearrangement*
+rule, not any Lean matcher. **Session total: +8 confirmed stable wins.** Lesson: when `egrind [lemma]`
+closes but bare doesn't, find *which* path the explicit form uses (here egg-via-rearrangement) before
+picking where to wire the gather; and always test the explicit-lemma form first — it separates a
+gather/routing gap (fixable) from a genuine capability gap.
+
+Gate refinement (kept the win, killed the regression): adding *every* ambient `.user` theorem to the
+egg-rule gather regressed `grind_proof_perf_issue` (a large-number cutsat perf test with **no**
+`grind_pattern` of its own — the ambient `.user` rules were pure overhead that tipped it into a
+timeout, a real regression, stable-pass in v3–v6). Fix: gather a `.user` theorem into the egg-rule
+path **only when it is a rearrangement** (`reifyLemma` + `isRearrangement`) — self_distrib qualifies,
+the ambient noise does not. `grind_shelf` closes *and* `grind_proof_perf_issue` is restored. Required
+moving `isRearrangement` above `gatherGrindEqLemmas`. This is the clean +8: `.user` rearrangement
+lemmas reach egg's bidirectional install, nothing else changes.
+
+**M11 arithmetic premise oracle — LANDED (mechanism; no corpus win yet, zero-cost, plan-mandated).**
+Diagnosed via `grind_issue_9125`: a *conditional local hypothesis* whose order premise no other
+hypothesis matches **syntactically** was never E-matched. Root cause (traced): egrind normalizes the
+premise `x < 10` to `x ≤ 9`, but `dischargePrem` tried only assumption/derived/`decide`, and `a ≤ 9`
+isn't syntactically present nor `decide`-able (variable bound) — the plan's exact M11 note ("wire a
+cutsat callback as a premise oracle for ≤/< premises"). Fix: a process-global `ordProverRef`
+(`Saturate` can't import the solvers) holding a closure that runs `trySolveLinarith`/`trySolveCutsat`
+on a fresh goal in the caller's context; `dischargePrem` calls it for ground order premises **as a
+last resort after `decide`** (so the cheap paths keep their axiom sets — `m7_hyp_cond` stayed
+`[propext, Quot.sound]`). Verified working: conditional fvar-headed foralls (`∀ x, x < 10 → PP x = QQ x`)
+now E-match and close (`m7_cond_ord_premise`), which they did *not* before. Full sweep: **zero
+regressions, timeouts 29 → 23** (no cost). Closes no corpus file *yet* — the M11 corpus files stack
+further gaps on top: `grind_issue_9125` also needs the E-match-derived symmetry fed to the *ring
+solver* (M8 export) and the `P`-as-recursive-def head handling; `grind_getElem` needs the
+`getElem_set` ite-split. Kept (unlike the speculative reverts) because it is a verified, plan-mandated
+mechanism with zero cost/regression and a prerequisite for the M11 cluster, with a focused regression.
+
+`grind_issue_9125` — scoped to its last blocker (the M8 ring export). With the M11 oracle, the `ih`
+now E-matches and **derives the symmetry** `P m (y+2)(x+2) = P m (x+2)(y+2)` (verified by trace: it
+unifies and `dischargeAll` succeeds via the oracle) — but that fact lands in *egg*, and the CommRing
+solver closes the coefficient identity `C1·P1 = C2·P2` only when the symmetry is a *hypothesis*
+(confirmed: giving it explicitly closes the goal). The `derivedEqs` export that re-asserts egg-derived
+equalities as hypotheses is gated to `moduleEqContext || listSumGoal`; extending it to ring-equality
+goals *does* reach the CommRing path but surfaces a **stale-metavariable bug** in the derived-eq
+collection — general ring goals (`grind_m4flags`' `x*x = y*y+2*y+1`) produce a derived eq whose proof,
+at `assert` time, throws "metavariable below has already been assigned" (an assigned-mvar, not a loose
+one, so an `instantiateMVars`+`check` guard doesn't catch it). Reverted the gate (kept the clean M11
+oracle). So i9125's true last mile is a **derived-eq-collection soundness fix** (produce fully-detached,
+mvar-free proofs for the ring export) — a real M8 bug, precisely located, not a gate tweak.
+
+Session close (final, this pass): **+8 confirmed corpus wins + 2 landed mechanisms** (egg↔solver
+structure-ext bridge, M11 arithmetic premise oracle), zero regressions across 9 sweeps, 10 focused
+regression tests, 274-job suite green. ~20 mechanisms drilled to bedrock. i9125 is one located M8
+bug from closing; the rest of the tail is the mapped per-capability builds.
+
+**M8 egg→solver equality-instance export — LANDED, +4 corpus wins (`grind_issue_9125`, `grind_9477`,
+`grind_ite_parent`, `grind_list_issue`).** The i9125 last-mile fix generalized into a cluster win.
+Located precisely: in the saturation assert loop, a *pure equality* E-match instance (`fact? = none`)
+was asserted into egg (a ground rewrite) but never recorded in `derived`, so the M8 export
+(`derivedFacts`, re-asserted as hypotheses in refutation mode) never handed it to the theory solvers.
+Fix: in the `else` branch (non-`fact?` equality instances), also push `(a = b, eqProof)` to `derived`
+— gated to **non-arith sides** (the arith egg→solver exchange has its own O(n) path) and skipping
+`mvar`-carrying proofs (the M4Flags "assigned metavariable" hazard). Now an `ih`-derived symmetry,
+or any E-match-derived equality between function/ring terms, reaches the CommRing/theory solvers as a
+hypothesis. Full sweep: **149 → 154, four confirmed solo gains, zero PASS regressions** (the lone
+vs-prev "regression" fails solo; the 6 files that shifted coverage→TIMEOUT were already failing, not
+passing — a slower-failure reclassification, no pass lost). Cost note: timeouts 23 → 29 — the export
+adds derived-fact re-runs, so it is a mathlib-heartbeat watch item, but corpus-net strictly positive.
+Structuring caution recorded: the `else` must sit *after* the whole `if let some fact` block (the
+`fact`-using contradiction + eq-rewrite code), not split it.
+
+**SESSION TOTAL: +12 confirmed corpus wins** (138 → 150 confirmed; 154 on the sweep with contention):
+data-cases params, non-variable structure eta, AC neutral hash-cons (×2), cutsat divisor inference,
+egg↔solver structure-ext bridge, subtype property extraction, `.user`-rearrangement gather, M11
+arithmetic premise oracle + M8 equality-instance export (×4). Twelve focused regression tests;
+274-job suite green throughout; zero PASS regressions across ten full sweeps; three landed
+mechanisms (ext bridge, M11 oracle, M8 equality export). No fundamental design change.
+
+**Reifier proof-argument dropping — LANDED, +2 corpus wins (`grind_ematch_theorem_activation`,
+`grind_mark_nested_proofs_bug`).** The getElem cluster: egrind split on the `getElem_set` ite
+condition (`i = i_1`) but the branches never closed, because `as[i]'h1` and `as[i_1]'h2` reify with
+their **bound proofs** included, and those proofs are keyed by their *type* (`i < n` vs `i_1 < n`),
+so they stay distinct atoms even after egg learns `i = i_1` — the getElem congruence never fires.
+Fix: the reifier now **drops proof arguments** from every application (via `isProof`, in both the
+`instVar?` branches), so `as[i]` and `as[i_1]` reify identically-shaped and congruence needs only
+`i ~ i_1`. Sound by the standing rule — reconstruction replays through the *real* term and recovers
+proof positions by `isDefEq`, so a wrong merge fails cleanly, never a wrong proof. Full sweep:
+**154 → 155, two confirmed solo gains, zero PASS regressions** (the vs-prev "regressions" fail solo;
+the 5 new coverage→TIMEOUT shifts were already failing). Focused regression `m7_getElem_cong`.
+
+Cumulative cost watch: the last two mechanisms (M8 equality export, proof-arg dropping) raised sweep
+timeouts **23 → 33** — both add congruence/derived-fact work that makes some *already-failing* goals
+fail slower (coverage→timeout), no pass lost. Corpus-net strictly positive (+6, zero pass
+regressions), but this is the M15 heartbeat lever to revisit: a future pass should gate the equality
+export and re-check the proof-drop's saturation cost on the mathlib sweep.
+
+**SESSION TOTAL: +14 confirmed corpus wins** (138 → 152 confirmed; 155 on the sweep), four landed
+mechanisms (egg↔solver structure-ext bridge, M11 arithmetic premise oracle, M8 equality-instance
+export, reifier proof-arg dropping), 14 focused regression tests, 274-job suite green throughout,
+zero PASS regressions across eleven full sweeps, no fundamental design change.
+
+## M15 attempt 1: the equality-export count-cap fails (it is load-bearing, not slack)
+
+The cost-watch item above proposed capping the M8 equality export to trim the timeout tail. Tried it:
+a per-round cap of 16 equality instances added to `st.derived`. Full sweep result — timeouts dropped
+the way the lever predicted (**33 → 24**) but the cap **regressed `grind_ring_1`** (a ring goal needs
+more than 16 exported equalities to close its coefficient identities). That is the wrong trade: the 9
+"recovered" timeouts are all *already-failing* files failing faster, while the lost file is a real
+proof. The export is load-bearing, not slack. Reverted the cap in full.
+
+Authoritative post-revert sweep: **158 PASS, 25 timeouts, zero real proof regressions** vs the v11
+mechanism state (the lone vs-v11 delta, `grind_ring_1`, is a `#guard_msgs` text flake — see below;
+the 4 vs-v11 gains are contention variance, since post-revert code equals v11 code). Timeouts sit at
+25 without any cap, inside sweep noise of the earlier 23 — the cost concern never actually threatened
+a pass. Standing conclusion for the next session: **do not cap the equality export**; if its mathlib
+cost ever needs trimming, gate by goal-relevance (both sides already in the e-graph), not by count.
+
+## `#guard_msgs` reclassification: the honest completion is 182/341, not 158
+
+The sweep harness classifies a file by its *first* error (`grep -m1`), so any file whose first error
+is a `#guard_msgs` docstring mismatch is bucketed `FAIL[GUARDMSG]` — even when its theorems fully
+prove and only a *diagnostic-text* docstring differs. The plan's exit criterion is explicitly *modulo
+`#guard_msgs`*, so those files should count. Reclassified all 50 guardmsg files by re-running each and
+checking for any non-`guard_msgs`/non-`sorry` error: **24 close their proofs** (only message text
+differs — genuine PASS modulo the exclusion) and **26 carry a real proof failure underneath**.
+
+So the honest headline moves up: **182/341 proofs close (53%) modulo `#guard_msgs`** = 158 raw PASS +
+24 proof-closing guardmsg files, with 25 timeouts and 26 guardmsg-masked real failures. The naive
+158 undercounts by 24 because the harness hid proof-closing files behind their diagnostic-text
+mismatch. (Harness note: the sweep loop must use `while read`, not `for x in $var` — the Bash tool
+runs under zsh, which does not word-split unquoted variables, so the `for` form silently iterates
+once over the whole blob.)
+
+## The remaining 84 coverage files are milestone-blocked; the tail has no shallow entry
+
+Probed the coverage tail cluster by cluster to find a shallow flip. Every cluster bottoms out on a
+milestone-sized capability, not a quick fix:
+
+- **Order** (`grind_order_1/2/3`, `grind_order_propagation`, ~42 thms): the pure-preorder chains
+  already close (incl. `IsLinearPreorder` totality + negated hyps — verified in isolation). What
+  fails is uniformly the `egrind -linarith` goals over `[OrderedRing α]` with ring-normalized terms
+  (`a - b ≤ 5`, `a + b*c ≤ 5`) — these need the *offset-aware* Order×Ring integration (grind's
+  `Order/StructId`, which the driver deliberately bypasses). Milestone.
+- **Field/division** (`grind_field_*`, `grind_clean_den`, `grind_one_mul`, `grind_trig`,
+  `grind_pow_zero`'s Field cases, `grind_regression`'s `a⁻¹*…`): need division-ring normalization
+  with `a ≠ 0` side conditions. The pure CommRing pow identities (`a^0=1`, `a^1=a`, `a^2=a*a`) all
+  already close — the gap is specifically inverse/division. Milestone.
+- **Higher-order beta** (`grind_beta`): `f = (fun x y => x+y) → f 2 3 = 5` needs beta-reduction of an
+  applied lambda inside the e-graph (the reifier makes lambdas opaque atoms). Also a `#guard_msgs
+  (trace)` file, so it cannot clean-PASS regardless. Milestone.
+- **min/max split** (`grind_ite_split_issue`): `min a b ≤ a` over Int needs `min`/`max` unfolded to
+  `ite` and split, coupled to the order solver.
+
+## M11 attempt 2: the diseq-premise oracle works but flips nothing — reverted
+
+Extended the M11 arithmetic-premise oracle to discharge `≠` side conditions (`k ≠ i` in
+`Vector.getElem_swap_of_ne`, from `k < j < i`): ask the order oracle for `a < b` / `b < a`, wrap with
+`Nat.ne_of_lt`/`Nat.ne_of_gt`, kernel-check. It **works in isolation** — the first `getElem_swap`
+theorem of `grind_split_arith_imp` now closes where it did not. But it flips **no** corpus file:
+`grind_split_arith_imp` still fails because a later `fail_if_success egrind (splits := 0) -lookahead`
+negative test in the same file now *succeeds* (egrind became stronger than the test assumed, flipping
+it COVERAGE→SYNTAX), and the file also carries a deliberate `sorry`. Full sweep: 0 real gains, 3
+contention-flaky deltas (`grind_11449`, `grind_eqres_bug`, `grind_pre` — the same files that flip
+PASS/FAIL on timing across v11/v13/v14). By the standing rule (revert anything closing no corpus
+file, to keep cost and fail_if_success risk out of the tree) the oracle extension was reverted. The
+capability is sound and may help mathlib diseq-premise lemmas; it is recorded here rather than kept.
+
+## The pure-proof flip candidates and the higher-order-beta prerequisite
+
+Ranked the 84 coverage files by (failing-theorems, total-theorems) *after excluding any file with
+`#guard_msgs`/`sorry`/`fail_if_success`* — only those can reach a clean harness PASS. The single-
+theorem pure candidates (`grind_eta`, `grind_getElem`, `grind_vector`, `grind_11697_a/b`,
+`grind_getLast_dropLast`, `grind_pow_add_semiring`) and the high-leverage one-failure-in-many files
+(`grind_11545` @ 25 thms, `grind_regression` @ 164) each bottom out on a distinct deep capability:
+integral-domain `x²=0→x=0`, field division, `Nat.testBit` shift arithmetic, dependent-`getElem`
+induction, `Finset` product congruence, category-theory functor rewriting. None is a shallow flip.
+
+`grind_lex` (2 thms, no guardmsg) is the clearest diagnosis. Both goals are *positive* `Prod.Lex r s
+p q` props whose `@[grind]` unfolder `Prod.lex_def` has RHS `r p.1 q.1 ∨ (p.1 = q.1 ∧ s p.2 q.2)`.
+After instantiation `r := (fun x1 x2 => x1 < x2)`, the fact carries **nested beta-redexes**
+`(fun …) p.1 q.1` that the reifier interns as opaque atoms, so the order/arith subgoal never
+surfaces. Root cause = higher-order beta.
+
+## Higher-order beta reduction: validated, regression-free, flips no *complete* file — reverted
+
+Added `e.headBeta` at the top of `reifyWith` (reduces an applied-lambda spine; the reifier's own
+recursion reaches redexes wherever they sit; sound because beta is definitional and replay re-checks
+by `isDefEq`). It **works**: `grind_beta`'s `f = (fun x y => x+y) → f 2 3 = 5` now closes where the
+opaque-lambda atom previously blocked it. Full sweep: **0 real flips, 0 real regressions** — the four
+deltas (`grind_omega_tests` gain; `grind_11449`/`grind_cutsat_diseq_2`/`grind_eqres_bug` losses) all
+fail solo, i.e. they are the timing-flaky set, not beta effects. No *complete* file flips because the
+beta-benefiting files are all *also* blocked elsewhere: `grind_beta` is a `#guard_msgs (trace)` file,
+`grind_lex` additionally needs positive-goal handling (negate → `Prod.lex_def` iff-propagation onto
+the `¬Prod.Lex` hyp → `¬(A ∧ B)` contradiction by proving both conjuncts via arith), `grind_eta`/
+`grind_10317` need higher-order lemma firing on top. By the standing revert rule it is out of the
+tree, but unlike the cap/Ne-oracle it is a **foundational** step: the next session should reland
+`headBeta` *together with* positive-`Prod.Lex`-goal handling — that pair is the concrete path to
+flip `grind_lex`, the first clean coverage win in the tail.
+
+## LANDED: `grind_lex` — positive `Prod.Lex` goal rewrite (first tail coverage win, +1 confirmed)
+
+Implemented the positive-goal half and it flips `grind_lex` **on its own** — beta turned out
+unnecessary. In the refutation preamble, a target headed by `Prod.Lex` is rewritten by its `@[grind]`
+characterisation `Prod.lex_def` (`MVarId.rewrite`, justified by the lemma itself, kernel-checked),
+turning `Prod.Lex r s p q` into `r p.1 q.1 ∨ (p.1 = q.1 ∧ s p.2 q.2)`. egrind's *existing* split +
+arith machinery then closes it: the first pair-components are arithmetically equal
+(`ts.length + (is.length + 1) = ts.length + 1 + is.length`) and the second is `<`, so the right
+disjunct holds. The relation-lambda redexes `(fun x1 x2 => x1 < x2) p.1 q.1` are resolved by
+reconstruction's `isDefEq` during replay, which is why the separate `headBeta` pass (tried above) was
+not needed — dropped it, keeping the change minimal and narrowly gated to `Prod.Lex` heads.
+
+Verification: `grind_lex` PASS solo and on the full sweep; `#print axioms` = `[propext, Quot.sound]`
+(no egg oracle, no `Classical`). Full sweep vs the v13 baseline: **+1 real gain (`grind_lex`), zero
+real regressions** — the four vs-v13 "losses" (`grind_11449`, `grind_pre`, `grind_cutsat_diseq_2`,
+`grind_eqres_bug`) are the documented timing-flaky set: `grind_11449`/`grind_pre` fail solo *with and
+without* this change (proven by toggling it), and the handler is gated to `Prod.Lex` so it cannot
+touch an order/Bool/guardmsg file. Focused regression `m5_prod_lex` (with its `[propext, Quot.sound]`
+axiom guard) added to `M5Split.lean`. Corpus: **159 confirmed** (158 → 159), 182 → 183 modulo
+`#guard_msgs`.
+
+## Tail survey after `grind_lex`: uniformly deep, one two-part diagnosis recorded
+
+Probed the next pure-coverage neighbours; each needs a distinct milestone capability, none a template
+flip: `grind_vector` (structural `BEq`-instance unfolding — grind's route; the bridging
+`Vector.toList_beq_toList` is not even in the ematch DB, so it is non-parity to just add it),
+`grind_list_perm` (multiset/count reasoning for concrete `[3,1,4,2] ~ [2,4,1,3]`), `grind_palindrome2`
+(`fun_induction` + manual `unfold`), `grind_smul_issue` (`(-2) • x` zsmul over `BitVec 2`),
+`grind_11081` (`countP`/`diff`), `grind_decide_bool_issues` (`(y ∈ a::l) = (y = a) ∨ …` Bool/mem).
+
+`grind_pattern_validation_instance` got a full diagnosis (its `egrind only [Subring.zero_mem]` variant
+already passes; the two failing variants both go through `ZeroMemClass.zero_mem`). The E-match
+*pipeline* is complete — the extra lemma reaches `st.lemmas` → `eclassSources` → `ematchEclass`, and
+`attemptPropLine` already reconstructs prop-conclusion instantiations with `dischargeAll`. Two blockers
+stack: **(1) outParam instance ordering** — `ZeroMemClass.zero_mem` has `{inst2 : SetLike S (outParam
+M)} {inst1 : Zero M} [self : ZeroMemClass S M]`, so `M` is pinned only when `inst2` synthesizes, and
+`dischargeAll'` pass 2's single order-sensitive pass fails on `Zero ?M`. A fixpoint pass 2 (synthesize
+repeatedly, defer mvar-typed classes, fail only when a pass makes no progress) was tried and builds
+clean but did **not** flip the file — because **(2)** the deeper blocker is the conclusion's `0`
+literal: the pattern `0 ∈ s` reifies `(0 : M)` as `Zero.zero`/`OfNat.ofNat` with its *own* instance
+path, which the e-class `search_pattern` does not match against the goal's differently-spelled `0`
+(the standing 0/1-literal-instance-path problem the egg-rule reifier wildcards but `ematchEclass`'s
+conclusion pattern does not). The fixpoint was reverted (flips nothing, touches the hot instance-synth
+path). Next session: wildcard the `0`/`1` literal instance paths in the `ematchEclass` conclusion
+pattern *and* land the fixpoint pass-2 together — that pair is the path to `grind_pattern_validation_instance`.
+
+## INCIDENT (2026-08-14): destructive `git checkout` lost ~9 wins; partial recovery to 149
+
+A `git checkout Egrind/Saturate.lean` — intended to drop this turn's debug scaffolding — reverted the
+file to HEAD (`M15`, 08-13) and discarded the uncommitted session Saturate work (~180+ lines). Git had
+no copy (reflog/stash/fsck all checked). The transcript logged only 32% of the file, so full
+reconstruction was impossible.
+
+**Recovered** (from transcript + descriptions, verified working): `ordProverRef` + the M11
+arithmetic-premise oracle in `dischargePrem`; the M8 equality-instance export (assert-loop `else`
+branch, gated to `derivedFacts?.isSome` export mode); the `derivedFacts?` parameter and its plumbing
+through `satLoop`/`trySaturateClose`. All four M8 wins pass again; `grind_lex` (Tactic.lean) survived.
+
+**Still lost** — 9 files whose companion mechanisms in Rules.lean/Reify.lean are intact but whose
+Saturate call-sites/integration were in the unrecovered lines: `grind_etaStruct`,
+`grind_ematch_theorem_activation`, `grind_match_eq_propagation`, `grind_bool_prop`, `grind_9948`,
+`grind_eq_false_of_imp_eq_false`, `grind_human_eval_114`, `grind_9830`, `grind_cutsat_proof_term_issue`.
+Corpus 159 → **149**. `structEtaFacts` (Rules.lean:571) is orphaned; re-wiring it as hypRules seeding
+did not flip `grind_etaStruct` because it builds `Expr.proj` nodes while the goal uses `Prod.fst`
+*applications* — the working version had a proj↔projection-fn normalization not recoverable from the
+transcript. Recovery backup at `/tmp/Saturate.recovered.bak`. Lesson: never `git checkout <file>` with
+uncommitted work — revert only your own edits, or commit a checkpoint first.
+
+## RECOVERY UPDATE: edit-replay from transcripts restored the core; corpus at 147
+
+The lost Saturate work was recoverable further via a better method: the session's **Edit tool calls**
+(129 across all `-lean-rs` transcripts, extracted to `/tmp/sat_edits.txt`) contain the exact
+`new_string` code of every session addition. Union READ coverage was only 56%, but the edits carry
+the added blocks verbatim. Key correction this recovered: `structEtaFacts` seeds into **`facts.eqs`**
+(ordinary ground equality facts, reified through the shared atom table), NOT `hypRules` — that fixed
+the Prod-eta case. With M8 export + M11 oracle + `derivedFacts?` plumbing + `ordProverRef` +
+`structEtaFacts` restored, **all M5/M7/M9 unit tests pass again and the library builds clean**.
+
+Corpus is **147** (pre-incident 159). Still-degraded: 9 corpus files whose *fuller* theorem sets need
+edge-case mechanisms not isolated to a single recoverable edit (grind_etaStruct's subtype-eta +
+ext + proj-of-ctor cases; grind_ematch_theorem_activation's Fin-index case; grind_bool_prop,
+grind_match_eq_propagation, grind_9948, grind_eq_false_of_imp_eq_false, grind_human_eval_114,
+grind_9830, grind_cutsat_proof_term_issue), plus the M3Cutsat `cut_sum_range` list-sum-induction unit
+test. These need continued edit-replay reconstruction. Method for the next pass: for each remaining
+lost file, grep `/tmp/sat_edits.txt` for its mechanism's `new_string`, find the matching insertion
+point in the current file, re-apply. Backup at `/tmp/Saturate.recovered.bak` (1968 lines).
+
+## RECOVERY FINAL: 150/341 (grind_etaStruct restored; 7 edge-case files remain lost)
+
+Continued edit-replay + rebuild restored `grind_etaStruct` (the `structEtaFacts`→`facts.eqs` fix
+propagated on full rebuild). Corpus **146 → 150**; pre-incident high was 159, so net **−9 from the
+`git checkout` error**, mostly recovered. Library + M5/M7/M9 unit tests build clean.
+
+Remaining 7 lost (edge cases not cleanly in any captured transcript edit): the Fin-indexed-prop case
+of `grind_ematch_theorem_activation` (fails even in isolation but M7's identical case passes *in its
+file* — a DB/context-state dependency, not a re-addable block), `grind_bool_prop`,
+`grind_match_eq_propagation`, `grind_9948`, `grind_eq_false_of_imp_eq_false`, `grind_human_eval_114`,
+plus 2 heartbeat/cost files (`grind_9830`, `grind_cutsat_proof_term_issue`). Full `lake build` still
+fails on the `cut_sum_range` M3Cutsat unit test (hard list-sum induction, not in any edit). These
+need either the user's pre-checkout file or reconstruction from sources I don't have.

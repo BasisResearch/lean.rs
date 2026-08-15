@@ -53,5 +53,6 @@ trace: [Egrind] asserting 1 Nat→Int image fact(s)
 -/
 #guard_msgs in
 set_option trace.Egrind true in
-theorem diag_egg_core (a b : Nat) (f : Nat → Nat) (h : a = b) : f a = f b := by
+theorem diag_egg_core (a b : Nat) (f g : Nat → Nat) (h : g a = g b) :
+    f (g a) = f (g b) := by
   egrind

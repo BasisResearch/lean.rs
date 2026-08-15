@@ -56,7 +56,15 @@ private def kindStr : EMatchTheoremKind → String
 walks ~10K entries and runs per goal; within one module elaboration the key changes only when
 declarations land, exactly when the DB may have changed (M15). -/
 initialize ematchDbCache :
-    IO.Ref (Option (Nat × Array (Grind.Origin × EMatchTheorem))) ← IO.mkRef none
+    IO.Ref (Option ((Nat × Nat × Nat) × Array (Grind.Origin × EMatchTheorem))) ← IO.mkRef none
+
+/-- Version key for the live grind E-match database. It changes after declarations or
+`attribute [grind]` commands, including attribute changes that add no constants. -/
+def ematchDbKey : MetaM (Nat × Nat × Nat) := do
+  let env ← getEnv
+  let s0 := grindExt.getState env
+  return (env.header.moduleNames.size, env.constants.map₂.toList.length,
+    s0.ematch.getOrigins.length)
 
 /-- Enumerate every `@[grind]` E-match theorem, newest origin first, as `(origin, theorem)`. -/
 def allEMatchTheorems : MetaM (Array (Grind.Origin × EMatchTheorem)) := do
@@ -64,8 +72,7 @@ def allEMatchTheorems : MetaM (Array (Grind.Origin × EMatchTheorem)) := do
   -- WITHOUT adding constants, so a same-file egrind call before the attribute would
   -- otherwise pin a stale DB for every later call.
   let s0 := grindExt.getState (← getEnv)
-  let key := (← getEnv).header.moduleNames.size + (← getEnv).constants.map₂.toList.length
-    + s0.ematch.getOrigins.length
+  let key ← ematchDbKey
   if let some (k, cached) := ← ematchDbCache.get then
     if k == key then return cached
   let mut out := #[]

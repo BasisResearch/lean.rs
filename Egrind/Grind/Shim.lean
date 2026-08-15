@@ -55,6 +55,11 @@ structure Goal where
   /-- Falsehoods the solver propagated back: `(e, proof : e = False)`. -/
   pushedEqFalses : Array (Expr × Expr) := #[]
   pushedFacts : Array Expr := #[]
+  /-- Persistent expression hash-consing state. Vendored solvers use pointer-keyed maps and assume
+  grind has maximally shared every expression before internalization. -/
+  shareState : Lean.Meta.Sym.AlphaShareCommon.State := {}
+  /-- Enable persistent sharing for drivers that feed expressions not already hash-consed. -/
+  hashCons : Bool := false
   /-- Per-solver state, indexed by `SolverExtension.id`. Lives in the goal, so each `GoalM.run`
   starts fresh — no process-global leak between goals. -/
   sstates        : Array SolverExtensionState := #[]
@@ -69,7 +74,8 @@ structure Goal where
   factTrueReg    : Array (Expr × Expr) := #[]
   /-- Proofs of facts registered as false: `(e, h : ¬e)`. Read back by `mkEqFalseProof`. -/
   factFalseReg   : Array (Expr × Expr) := #[]
-  deriving Inhabited
+
+instance : Inhabited Goal := ⟨{}⟩
 
 /-- grind's `GoalM` is `StateRefT Goal GrindM`; the shim collapses `GrindM` to `MetaM` (the solver
 slice needs no more), so `GoalM` is a `StateRefT` over the shim `Goal`, itself in `MetaM`. -/
@@ -279,15 +285,22 @@ def addNewRawFact (_proof _prop : Expr) (_generation : Nat)
 def isDebugEnabled : GoalM Bool :=
   return false
 
-/-- grind's e-graph canonicalizer, as identity. grind canonicalizes to maximize structural sharing
-and hit e-graph lookups; egrind's solvers key terms structurally regardless, so identity is sound
-(the `MonadCanon` docstring confirms the `MetaM` instance is the identity). -/
-def canon (e : Expr) : GoalM Expr :=
+/-- Maximally share expressions through one state for the lifetime of the solver goal. -/
+def shareCommon (e : Expr) : GoalM Expr := do
+  unless (← get).hashCons do return e
+  let (e, shareState) :=
+    (Lean.Meta.Sym.shareCommonAlpha e).run (← get).shareState
+  modify fun g => { g with shareState }
   return e
 
-/-- grind's hash-consing (`shareCommon`), as identity. Only affects sharing, never soundness. -/
-def shareCommon (e : Expr) : GoalM Expr :=
-  return e
+/-- Grind canonicalizes every synthesized solver term before using pointer-keyed caches. The shim
+has no e-graph here, but persistent structural sharing restores the required pointer identity. -/
+def canon (e : Expr) : GoalM Expr :=
+  shareCommon e
+
+/-- Enable persistent hash-consing for the current solver run. -/
+def enableHashCons : GoalM Unit :=
+  modify fun g => { g with hashCons := true }
 
 /-- Register the proof of an equality `a = b` the driver is about to feed a solver. -/
 def registerEqProof (a b h : Expr) : GoalM Unit :=
@@ -349,5 +362,3 @@ def mkLetOfMap {_ : Hashable α} {_ : BEq α} (m : Std.HashMap α Expr) (e : Exp
     return e
 
 end Egrind.Grind
-
-

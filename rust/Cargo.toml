@@ -25,6 +25,13 @@ libloading = "0.8"
 # (its Datalog-flavoured successor).
 egg = "0.9"
 egglog = { path = "../references/egglog" }
+# The pure-Rust Lean 4 kernel (type checker), swappable in for Lean's built-in
+# C++ kernel. Vendored (with an additive `build` module exposing in-memory
+# environment construction) so declarations marshal from live Lean heap objects
+# straight into nanoda's structures — no export format anywhere.
+nanoda_lib = { path = "vendor/nanoda_lib" }
+# Nat literals cross the boundary as bignums (nanoda's representation).
+num-bigint = "0.4"
 
 # Kernel-embedding tests run on the main thread (Lean's init owns the main mimalloc
 # heap; a libtest worker thread tearing it down crashes), so: custom harness.

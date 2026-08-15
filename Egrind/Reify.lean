@@ -125,20 +125,29 @@ partial def reifyWith (patVar? : FVarId → Option Nat)
         -- goal's structurally-different-but-defeq spellings. Canonical wildcard variables
         -- (same instance expr → same var, so LHS/RHS stay linked) make the pattern
         -- spelling-blind; replay re-checks with `isDefEq`, so laxness is sound.
+        -- **Drop proof arguments** from the reified application: a proof position (a bound
+        -- `h : i < as.length` in `as[i]'h`) is irrelevant to congruence, but keying it by its
+        -- (variable-dependent) type made `as[i]'h1` and `as[i_1]'h2` distinct even once egg
+        -- learns `i = i_1`, so the getElem congruence never fired (`grind_ematch_theorem_activation`,
+        -- `grind_mark_nested_proofs_bug`). Dropping it is sound — reconstruction replays through the
+        -- real term and recovers the proof positions by `isDefEq`, so a wrong merge fails cleanly.
         let children ← do
           match instVar? with
-          | none => args.toList.mapM (reifyWith patVar? instVar?)
+          | none => args.toList.filterMapM fun a => do
+              if ← (try isProof a catch _ => pure false) then pure none
+              else pure (some (← reifyWith patVar? instVar? a))
           | some iv => do
             let finfo ← try pure (some (← Lean.Meta.getFunInfo fn)) catch _ => pure none
-            args.toList.zipIdx.mapM fun (a, i) => do
+            args.toList.zipIdx.filterMapM fun (a, i) => do
+              if ← (try isProof a catch _ => pure false) then return none
               let isInst := match finfo with
                 | some fi => i < fi.paramInfo.size && fi.paramInfo[i]!.isInstImplicit
                 | none => false
               if isInst then
                 if let some idx ← iv a then
-                  pure (Sexp.atom s!"?v{idx}")
-                else reifyWith patVar? instVar? a
-              else reifyWith patVar? instVar? a
+                  pure (some (Sexp.atom s!"?v{idx}"))
+                else pure (some (← reifyWith patVar? instVar? a))
+              else pure (some (← reifyWith patVar? instVar? a))
         return Sexp.mk (symOfName n) children
       | .fvar fid =>
         -- A free-variable head (e.g. a hypothesis's function `f` in `f a`): reify structurally

@@ -28,6 +28,10 @@ theorem m9_nat_parity (x y : Nat) (h1 : x + x = y) (h2 : y = 1) : False := by
 theorem m9_nat_sub (a b : Nat) (ha : 1 ≤ a) : (a - 1 + 1) * b = a * b := by
   egrind
 
+theorem m9_nat_pow_add (a b c : Nat) (h : a = b + c) :
+    2 ^ a = 2 ^ b * 2 ^ c := by
+  egrind
+
 /-! ## Structure eta: `Fin`'s bound reaches the integer solvers after destructuring -/
 
 theorem m9_fin_bound (n : Nat) (i : Fin n) (h : n ≤ i.val) : False := by
@@ -39,6 +43,49 @@ theorem m9_prod_fst_swap (p : Nat × Bool) : (Prod.swap p).1 = p.2 := by
   egrind
 
 theorem m9_prod_snd_swap (p : Nat × Bool) : (Prod.swap p).2 = p.1 := by
+  egrind
+
+/-! ## Subtype property extraction: a projected `t : {x // P x}` yields `t.property`, so a goal that
+follows from the property closes (`grind_clear_error`). -/
+
+def m9pos (as : List Nat) : { xs : List Nat // ∀ a, a ∈ xs → a > 0 } :=
+  match as with
+  | [] => ⟨[], by egrind⟩
+  | _ :: as => ⟨(m9pos as).1, by egrind⟩
+
+/-! ## M11 oracle + M8 equality-instance export → CommRing (`grind_issue_9125`): the conditional
+`ih` E-matches (its `< n+1+1` premise discharged by cutsat), derives the symmetry `PP … = PP …`,
+which the M8 export hands to the ring solver as a hypothesis, closing the coefficient identity. -/
+
+theorem m9_ih_symmetry_ring {R : Type} [Lean.Grind.CommRing R] (PP : Nat → R → R → R) (n m : Nat)
+    (ih : ∀ m' < n + 1 + 1, ∀ (x y : R), PP m' x y = PP m' y x) (hm : m < n.succ.succ) (x y : R) :
+    ((x + y) ^ 2 - 1) * (y + 1) * (x + 1) * PP m (y + 2) (x + 2) =
+    ((y + x) ^ 2 - 1) * (x + 1) * (y + 1) * PP m (x + 2) (y + 2) := by
+  egrind
+
+/-! ## Structure eta on non-variable terms: components equal ⇒ structures equal
+(`grind_etaStruct`; the eta identity `t = ⟨t.1, t.2⟩` feeds egg's congruence). -/
+
+opaque m9f2 (a : Nat) : Nat × Bool
+
+theorem m9_prod_eta (a b : Nat) :
+    (m9f2 a).1 = (m9f2 b).1 → (m9f2 a).2 = (m9f2 b).2 → m9f2 a = m9f2 b := by
+  egrind
+
+/-! ## egg↔solver bridge: a `@[grind ext]` structure equality reduces to projection components,
+each normalized by the structure's `@[grind]` projection equations, then closed by the module
+solver (`grind_9485`). -/
+
+structure M9Wrap (G : Type) where p : G
+
+@[ext, grind ext] theorem m9wrap_ext {G} {f g : M9Wrap G} (h : f.p = g.p) : f = g := by
+  cases f; subst h; rfl
+
+instance {G} [Add G] : Add (M9Wrap G) where add f g := ⟨f.p + g.p⟩
+@[grind] theorem m9wrap_add_p {G} [Add G] (f g : M9Wrap G) : (f + g).p = f.p + g.p := rfl
+
+theorem m9_wrap_add_assoc {G} [Lean.Grind.IntModule G] (f g h : M9Wrap G) :
+    f + g + h = f + (g + h) := by
   egrind
 
 /-! ## Div/mod via the omega-style defining constraints -/
@@ -64,3 +111,14 @@ axiom m9f : Nat → Nat
 
 theorem m9_inj (a b : Nat) (h : m9f a = m9f b) (hne : a ≠ b) : False := by
   egrind
+
+/-! ## Tagged aliases and negated order constraints -/
+
+def M9Positive (x : Int) : Prop := 0 < x
+
+@[grind =] theorem m9_positive_iff {x : Int} : M9Positive x ↔ 0 < x := Iff.rfl
+
+theorem m9_negated_order_alias (X : Int → Int) (n : Int)
+    (hnonneg : 0 ≤ X n) (hn : ¬M9Positive (X n)) :
+    (if n = X n then 0 else 0) + X n = 0 := by
+  egrind only [m9_positive_iff]
