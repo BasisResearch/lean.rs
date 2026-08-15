@@ -3003,3 +3003,34 @@ Sweep vs the match-def predecessor: **+1 (`grind_eq_false_of_imp_eq_false`), zer
 160/228: HEq/subsingleton, ite/BEq) remain the separate incident-lost mechanisms. Regression test
 `m9_nil_cons_clash` added to M9Theory (`#print axioms` = `[m9map_nil]`, no oracle). #print axioms
 on the full iff = `[propext, Classical.choice, Quot.sound]` (grind's standard set).
+
+## Next lever diagnosed (not landed): chained conditional-equational instances don't propagate
+
+The modal 54-file `could not close` COVERAGE bucket is gated on E-match *chaining* through
+derived terms, isolated cleanly on `grind_ematch2`. `Array.getElem_set_ne`
+(`(xs.set i v)[j] = xs[j]`, premise `i ≠ j`) fires for a *single* set: `bs[j] = as[j]` with
+`bs = as.set i v` closes (target-dependent subst exposes the set syntactically, then one E-match).
+It does **not** chain: `((as.set i₁ v₁).set i₂ v₂)[j] = as[j]` fails even fully syntactic (both
+diseqs `i₁≠j`, `i₂≠j` in scope, no substitution needed). Round 1 fires the outer instance
+(`… = (as.set i₁ v₁)[j]`) and pushes its RHS to `st.known`, but round 2's syntactic matcher never
+re-fires `getElem_set_ne` on that derived term to reach `as[j]`. Single hops close
+(`probe_arr4/arr6`), the two-hop nest does not (`probe_arr7`); e-class E-matching (`ematchEclass`)
+is not even entered for these — they go through subst + syntactic `ematchRound`.
+
+Root cause found (per-round instance tracing on `probe_arr7`/`arr8`): `getElem_set_ne` **never
+fires at all** on the nested term — round 0/1 produce only the `size_set` and diseq instances, no
+getElem instance. The `ematchEqCond` unify against `((as.set i₁ v₁).set i₂ v₂)[j]` succeeds, but
+`dischargeAll` drops the instance because the lemma's **bound premise** `pj : j < xs.size` (here
+`j < (as.set i₁ v₁).size`) cannot be discharged: there is no matching hypothesis, `decide` can't
+prove a variable bound, and the arithmetic oracle's cutsat does **not see** the derived equality
+`(as.set i₁ v₁).size = as.size` (produced by `size_set`) — it lives in egg/`st.derived`, not in the
+local context the oracle scans. So the whole chain stalls at the first hop. (Contrast `probe_arr6`,
+which hands `hj2 : j < (as.set i₁ v₁).size` directly and closes.) Confirmed the earlier
+unassigned-mvar hypothesis is wrong (`dischargeAll'` assigns each premise, Saturate.lean:199).
+
+Bounded fix for the next session: make `dischargePrem`'s order-premise path **derived-fact-aware**
+— before the oracle, rewrite the premise's terms through `derived` equalities (`(as.set i₁ v₁).size
+↦ as.size`) so `j < (as.set i₁ v₁).size` reduces to `j < as.size`, matching the `ha` hypothesis;
+compose the discharge proof with the rewrite equality. This is on the hot discharge path, so it
+needs its own full sweep for cost/regression before landing. Unlocks the Array/`getElem` bound-
+premise chain and any conditional lemma whose bound premise closes only through a derived equality.
