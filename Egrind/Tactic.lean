@@ -635,6 +635,22 @@ where egrindCoreGo (goal : MVarId) (p : Params) (splits : Nat)
     let (_, goal) ← goal.intro1P
     egrindCore goal p splits resolved
     return
+  -- A positive `Iff` goal is grind's `constructor`-into-two-implications: each direction's
+  -- premise becomes an ordinary fact, and a false premise (e.g. `map f [] = b :: l₂`, false by
+  -- `map_nil` + the `nil ≠ cons` clash) closes that direction by refutation. Split it *before*
+  -- normalization, which otherwise dismantles the `↔` into a shape egg cannot refute. Attempt and
+  -- restore: if a direction does not close, fall through to the normalization/refutation path.
+  if (← goal.withContext do instantiateMVars (← goal.getType)).iff?.isSome then
+    let saved ← saveState
+    let ok ← try
+      let impGoals ← goal.applyConst ``Iff.intro
+      for impGoal in impGoals do
+        egrindCore impGoal { p with seeded? := (← branchSeeded p) } splits resolved
+      pure true
+    catch _ => restoreState saved; pure false
+    if ok then
+      trace[Egrind] "split a positive Iff goal into its two implications"
+      return
   if let some (ctx, procs) := p.norm? then
     let mut goal := goal
     let mut changed := false

@@ -1707,6 +1707,10 @@ def trySaturateClose (goal : MVarId) (maxRounds : Nat := 8) (caps : EggCaps := {
     for ldecl in ← getLCtx do
       unless ldecl.isImplementationDetail do
         space := space.push (← instantiateMVars ldecl.type)
+    -- Seed the nullary sibling constructors (`@List.nil β` for a `_ :: _` in scope) so the
+    -- `nil ≠ cons` clash is armed even when the nil side surfaces only as an E-matched rule RHS
+    -- (`map f [] = []`) — the saturation-derived constructor the goal/hypothesis space misses.
+    space := space ++ (← nullaryCtorSiblings space)
     let extra ← ctorDistinctNeqs space
     -- **Bool not-fixpoint** disequalities: for every `!b` in the space, `!b ≠ b` (via
     -- `Bool.eq_not_self : b = !b ↔ False`) — merging `!a ~ a` (e.g. `!a = c`, `c = a`)

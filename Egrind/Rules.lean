@@ -523,6 +523,38 @@ def ctorDistinctNeqs (space : Array Expr) : MetaM (Array (Expr × Expr × Expr))
           out := out.push (t1, t2, pf)
   return out
 
+/-- The **nullary sibling constructors** of every inductive already witnessed (by some
+constructor) in `es`, built at that witness's type parameters. `b :: l₂ : List β` yields
+`@List.nil β`; `some x : Option τ` yields `@Option.none τ`. These ground terms let
+`ctorDistinctNeqs` arm the `nil ≠ cons` / `none ≠ some` clash even when the *nil* side never
+appears syntactically — it arrives only as an E-matched rule RHS (`List.map_nil : map f [] = []`),
+which the plain goal/hypothesis space misses. Bounded: one term per (inductive, type-params). -/
+def nullaryCtorSiblings (es : Array Expr) : MetaM (Array Expr) := do
+  let env ← getEnv
+  let groups ← ctorHeadedTerms es
+  let mut out : Array Expr := #[]
+  let mut seen : Std.HashSet Expr := {}
+  for (indName, terms) in groups.toList do
+    let some (.inductInfo iv) := env.find? indName | continue
+    let nullary := iv.ctors.filter fun c => match env.find? c with
+      | some (.ctorInfo ci) => ci.numFields == 0
+      | _ => false
+    if nullary.isEmpty then continue
+    for t in terms do
+      let ty ← try whnf (← inferType t) catch _ => continue
+      let .const _ lvls := ty.getAppFn | continue
+      let args := ty.getAppArgs
+      if args.size < iv.numParams then continue
+      let params := args.extract 0 iv.numParams
+      for c in nullary do
+        let term := mkAppN (Expr.const c lvls) params
+        if seen.contains term then continue
+        let ok ← try (do let _ ← inferType term; pure true) catch _ => pure false
+        if ok then
+          seen := seen.insert term
+          out := out.push term
+  return out
+
 /-- The terms (not just fvars) that `es` **project** — a `.proj` node's structure argument or a
 projection-function application's structure argument. Generalizes `Split.projectedFVars` to
 arbitrary structure-headed terms (e.g. `f a` in `(f a).1`), for structure-eta over non-variables. -/

@@ -2978,3 +2978,28 @@ Dropped the dead uncommitted positive-`Iff`-split scaffolding: it flips no corpu
 fix M7Ematch `m7_prop_eq_ctor_clash` (line 129) — that needs the `map_nil`+∃-clash sub-refutation,
 still the residue. Pre-existing at HEAD (2026-08-14 incident damage, independent of this change):
 `lake build` red on M7Ematch (5 goals) + M3Cutsat `cut_sum_range`.
+
+## M10: nullary-sibling ctor clash after E-match — `grind_eq_false_of_imp_eq_false` restored (149)
+
+`ctorDistinctNeqs` arms a `nil ≠ cons` (`none ≠ some`, …) noConfusion diseq only for constructor
+terms literally in the goal/hypothesis space, so an egg merge of them refutes. That misses the
+modal refutation shape where one side is a *constructor derived by E-match*: `map f [] = b :: l₂`
+with `List.map_nil : map f [] = []` tagged — the `[]` enters egg only as the rule RHS during
+saturation, never appears in the space, so no `[] ≠ b::l₂` is armed and the merge goes undetected.
+Diagnosed by bisection: `gg a = [1] → False` closes (the `[1]` literal carries its own `nil` tail
+into the space), `gg a = b :: l → False` does not (variable cons, no nil anywhere); direct
+`(h1 : gg a = []) (h2 : gg a = b::l)` closes (both ctor terms in the space).
+
+Fix (`Rules.nullaryCtorSiblings`): for every inductive witnessed by a constructor term in the
+space, seed its *nullary* sibling constructors at that witness's type parameters (`b :: l₂ :
+List β` ⟹ `@List.nil β`), then run `ctorDistinctNeqs` over the augmented space. Sound and
+false-closure-free — `nil ≠ cons` is always true, so a diseq fires only on a genuine merge.
+Bounded to one term per (inductive, type-params). Also re-landed the positive-`Iff` split (grind's
+`constructor`-into-two-implications) so `A ↔ B` goals reach each direction's refutation; this was
+dead before only because the sub-refutation (this clash) was missing.
+
+Sweep vs the match-def predecessor: **+1 (`grind_eq_false_of_imp_eq_false`), zero losses**; corpus
+149. Also recovers M7Ematch `m7_prop_eq_ctor_clash` (line 129) — the other four M7 goals (87/110/
+160/228: HEq/subsingleton, ite/BEq) remain the separate incident-lost mechanisms. Regression test
+`m9_nil_cons_clash` added to M9Theory (`#print axioms` = `[m9map_nil]`, no oracle). #print axioms
+on the full iff = `[propext, Classical.choice, Quot.sound]` (grind's standard set).

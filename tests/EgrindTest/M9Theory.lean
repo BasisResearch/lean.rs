@@ -122,3 +122,19 @@ theorem m9_negated_order_alias (X : Int → Int) (n : Int)
     (hnonneg : 0 ≤ X n) (hn : ¬M9Positive (X n)) :
     (if n = X n then 0 else 0) + X n = 0 := by
   egrind only [m9_positive_iff]
+
+/-! ## Nullary-sibling constructor clash after E-match (`nil ≠ cons` via a rule RHS)
+
+The nil side surfaces only as the E-matched RHS of `m9map_nil`; seeding `@List.nil`'s sibling
+into the distinctness space arms the `nil ≠ cons` clash so the merge refutes. -/
+
+opaque m9map {α β : Type} (f : α → β) (l : List α) : List β
+@[grind] axiom m9map_nil {α β : Type} (f : α → β) : m9map f [] = []
+
+theorem m9_nil_cons_clash {α β : Type} (f : α → β) (b : β) (l : List β) :
+    m9map f [] = b :: l → False := by
+  egrind
+
+-- `m9map_nil` is the user-declared axiom the proof legitimately uses; no egg oracle appears.
+/-- info: 'm9_nil_cons_clash' depends on axioms: [m9map_nil] -/
+#guard_msgs in #print axioms m9_nil_cons_clash
