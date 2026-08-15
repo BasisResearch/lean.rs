@@ -250,26 +250,50 @@ private def closeContradictedMatchCond (goal : MVarId) : MetaM Bool := goal.with
       return true
   return false
 
-/-- A simp context containing only explicit equations whose right-hand side contains a matcher
-application. `egrind [f]`/`[f.eq_def]` must expose that matcher to `casesMatch`; installing the
-equation only in egg leaves the syntactic split scan staring at `f args`. -/
-private def explicitMatchSimpContext? (p : Params) : MetaM (Option Simp.Context) := do
+/-- If `n`, used as an `egrind [n]` argument, exposes a matcher, return the name to feed simp so
+that matcher reduces. Three shapes, all of which reach a matcher `f.match_i`:
+* `n` is a function definition whose body (after peeling lambdas) is a matcher app (`egrind [f]`
+  on the def value itself) — return `n`;
+* `n` is an equation `∀ …, lhs = rhs` whose `rhs` contains a matcher (`f.eq_def`) — return `n`;
+* `n` is a split equation `∀ …, f … = alt` (from `getEqnsFor?`, which is how `egrind [f]` on a
+  matcher-defined `f` actually desugars) whose LHS head `f` is a matcher-bodied definition —
+  return `f`, so simp gets `f`'s smart-unfolding equations and iota-reduces the match, rather
+  than the individual overlap-conditioned split equations. -/
+private def providesMatchSimp (n : Name) : MetaM (Option (Name × Bool)) := do
   let env ← getEnv
+  let matcherIn (e : Expr) : Bool :=
+    (collectSubterms #[e]).any fun sub => (isMatcherAppCore? env sub).isSome
+  let defMatcher? (fn : Name) : MetaM Bool := do
+    match env.find? fn with
+    | some (.defnInfo di) => try lambdaTelescope di.value (fun _ b => pure (matcherIn b)) catch _ => pure false
+    | _ => pure false
+  -- a bare def with matcher body: simp unfolds it as a declaration (`unfold := true`)
+  if ← defMatcher? n then return some (n, true)
+  try
+    let thm ← mkConstWithFreshMVarLevels n
+    forallTelescope (← inferType thm) fun _ body => do
+      let some (_, lhs, rhs) := body.eq? | return none
+      -- `f.eq_def`: an ordinary equation whose RHS is the matcher — add it as a rewrite
+      if matcherIn rhs then return some (n, false)
+      -- `f.eq_i` split equation: install the parent def's smart-unfolding instead
+      match lhs.getAppFn with
+      | .const fn _ => if ← defMatcher? fn then return some (fn, true) else return none
+      | _ => return none
+  catch _ => return none
+
+/-- A simp context installing the smart-unfolding of every extra that exposes a matcher (see
+`providesMatchSimp`). `egrind [f]`/`[f.eq_def]` must expose that matcher to `casesMatch`;
+installing the equation only in egg leaves the syntactic split scan staring at `f args`. -/
+private def explicitMatchSimpContext? (p : Params) : MetaM (Option Simp.Context) := do
   let mut thms : SimpTheorems := {}
-  let mut found := false
+  let mut added : NameSet := {}
   for n in p.extras do
     if p.erased.contains n then continue
-    let isMatchDef ← try
-      let thm ← mkConstWithFreshMVarLevels n
-      forallTelescope (← inferType thm) fun _ body => do
-        let some (_, _, rhs) := body.eq? | return false
-        return (collectSubterms #[rhs]).any fun sub =>
-          (isMatcherAppCore? env sub).isSome
-    catch _ => pure false
-    if isMatchDef then
-      thms ← thms.addConst n
-      found := true
-  if !found then return none
+    if let some (m, unfold) ← providesMatchSimp n then
+      unless added.contains m do
+        thms ← if unfold then thms.addDeclToUnfold m else thms.addConst m
+        added := added.insert m
+  if added.isEmpty then return none
   return some (← Simp.mkContext (simpTheorems := #[thms]))
 
 /-- Instantiate one relevant tagged `Iff` that exposes an order proposition hidden behind a
@@ -708,6 +732,15 @@ where egrindCoreGo (goal : MVarId) (p : Params) (splits : Nat)
   -- irrelevance/congruence can apply. Non-dependent symbolic equalities remain e-graph facts,
   -- preserving their useful atom structure. Each successful substitution removes a variable.
   do
+    -- When the call supplies match-definition equations (`egrind [f.eq_def]`), a hypothesis's
+    -- match discriminants must become concrete constructors before the match-simp pass can
+    -- reduce it (grind gets this from congruence closure: `a`'s e-class holds `mk4 …`). Detect
+    -- that such match lemmas are present so we can also substitute *constructor*-headed fvar
+    -- equalities (`a = .mk4 y3 y4`), not just closed ones — this is grind's match_eq propagation.
+    let matchDefsPresent ← goal.withContext do
+      p.extras.anyM fun n => do
+        if p.erased.contains n then return false
+        return (← providesMatchSimp n).isSome
     let subst? ← goal.withContext do
       (← getLCtx).findDeclM? fun ldecl => do
         if ldecl.isImplementationDetail then return none
@@ -732,8 +765,16 @@ where egrindCoreGo (goal : MVarId) (p : Params) (splits : Nat)
           if rhs.isAppOfArity ``HAdd.hAdd 6 && rhs.getAppArgs[5]!.rawNatLit? == some 1 then
             pure true
           else
-            let rhs ← whnf rhs
-            pure <| rhs.isAppOfArity ``Nat.succ 1
+            let rhsW ← whnf rhs
+            if rhsW.isAppOfArity ``Nat.succ 1 then pure true
+            -- Data-constructor assignment feeding a match: substitute so the exposed matcher
+            -- can decide its discriminant. Gated to `egrind [f.eq_def]` calls to keep symbolic
+            -- constructor equalities on the e-graph path in the ordinary (no match-def) case.
+            else if matchDefsPresent then
+              match rhsW.getAppFn with
+              | .const n _ => pure ((← getEnv).find? n matches some (.ctorInfo _))
+              | _ => pure false
+            else pure false
         let targetDepends ← do
           let tgt ← instantiateMVars (← goal.getType)
           -- Equality induction can be expensive for composite indices (`[n] = [m]`). The

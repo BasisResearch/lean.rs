@@ -2952,3 +2952,29 @@ file* — a DB/context-state dependency, not a re-addable block), `grind_bool_pr
 plus 2 heartbeat/cost files (`grind_9830`, `grind_cutsat_proof_term_issue`). Full `lake build` still
 fails on the `cut_sum_range` M3Cutsat unit test (hard list-sum induction, not in any edit). These
 need either the user's pre-checkout file or reconstruction from sources I don't have.
+
+## M10/recovery: `[f]` bare-function match unfolding — `grind_match_eq_propagation` restored (148)
+
+Completed the uncommitted match-def work into a clean corpus win. The `[f.eq_def]` variants of
+`grind_match_eq_propagation` already closed (constructor-substitution exposes the discriminants,
+`explicitMatchSimpContext?` iota-reduces the matcher, the overlap-condition prover finishes); the
+`[f]` variants did not, because `egrind [f]` desugars through `getEqnsFor?` into the *split*
+equations `f.eq_1..eq_n` whose RHS are the branch bodies with no matcher, so both `matchDefsPresent`
+and `explicitMatchSimpContext?` (which only recognised a matcher-bearing RHS) skipped them.
+
+Fix: a shared `providesMatchSimp (n) : Option (Name × Bool)` recognising three shapes that reach a
+matcher — a def whose lambda-body is a matcher app (`egrind [f]` on the value), an `f.eq_def`-style
+equation with a matcher RHS, and a split equation `f.eq_i` whose LHS head `f` is a matcher-bodied
+def. The last returns the *parent* `f` with `unfold := true`, so simp installs `f`'s smart-unfolding
+(`addDeclToUnfold`) and iota-reduces the match, rather than the overlap-conditioned split equations
+that plain simp cannot discharge. `matchDefsPresent` reuses it, so constructor-substitution now fires
+for `[f]` too. `#print axioms` = `[propext]` (no oracle, no `Classical`).
+
+Sweep vs the working-tree predecessor: **+1 (`grind_match_eq_propagation`), zero losses**; corpus
+148 raw PASS (the 148-vs-150 count is flaky-timeout noise under P6 load — 37 timeouts; the solo
+"failures" in the flaky set `grind_11449`/`grind_pre`/`grind_cutsat_diseq_2`/`grind_eqres_bug`/
+`grind_omega_tests` and the GUARDMSG-only `grind_ring_1`/`grind_inj` are identical between sweeps).
+Dropped the dead uncommitted positive-`Iff`-split scaffolding: it flips no corpus file and does *not*
+fix M7Ematch `m7_prop_eq_ctor_clash` (line 129) — that needs the `map_nil`+∃-clash sub-refutation,
+still the residue. Pre-existing at HEAD (2026-08-14 incident damage, independent of this change):
+`lake build` red on M7Ematch (5 goals) + M3Cutsat `cut_sum_range`.
