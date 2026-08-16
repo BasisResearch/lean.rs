@@ -145,17 +145,31 @@ partial def sreifyCore? (e : Expr) : m (Option SemiringExpr) := do
   let asVar (e : Expr) : m SemiringExpr := do
     reportSAppIssue e
     return .var (← mkVar e)
+  -- egrind shim: grind's reifier compares the operator's `HMul`/`HAdd`/… instance against the
+  -- expected semiring instance with pointer-equality (`isSameExpr`), relying on grind having
+  -- hash-consed every subterm's instances through `shareCommon` during its own internalization.
+  -- egrind's `runRingSolver` internalizes raw goal terms without that canonicalization, so a
+  -- defeq-but-not-pointer-identical instance (`instHMul α (Grind.Semiring.toMul …)` reconstructed
+  -- vs. the goal's own coercion path) makes the reifier treat a compound `a*(b+c)` as one opaque
+  -- variable — collapsing all semiring structure. Fall back to a bounded `isDefEq` on the instance
+  -- when the pointer check fails; sound (only decides whether to decompose vs. atomize a term, and
+  -- the closing proof is kernel-checked either way) and cost-free on the pointer-hit hot path.
+  let sameInst (want i : Expr) : m Bool := do
+    if isSameExpr want i then return true
+    -- Match the CommRing reifier's `isMulInst`/`isAddInst`, which use plain `isDefEq` at default
+    -- transparency; the pointer fast-path above keeps the common (already-canonical) case free.
+    liftM (α := Bool) (m := GoalM) (try Meta.isDefEq want i catch _ => pure false)
   let rec go (e : Expr) : m SemiringExpr := do
     match_expr e with
     | HAdd.hAdd _ _ _ i a b =>
-      if isSameExpr (← getAddFn').appArg! i then return .add (← go a) (← go b) else asVar e
+      if ← sameInst (← getAddFn').appArg! i then return .add (← go a) (← go b) else asVar e
     | HMul.hMul _ _ _ i a b =>
-      if isSameExpr (← getMulFn').appArg! i then return .mul (← go a) (← go b) else asVar e
+      if ← sameInst (← getMulFn').appArg! i then return .mul (← go a) (← go b) else asVar e
     | HPow.hPow _ _ _ i a b =>
       let some k ← getNatValue? b | toVar e
-      if isSameExpr (← getPowFn').appArg! i then return .pow (← go a) k else asVar e
+      if ← sameInst (← getPowFn').appArg! i then return .pow (← go a) k else asVar e
     | NatCast.natCast _ i a =>
-      if isSameExpr (← getNatCastFn').appArg! i then
+      if ← sameInst (← getNatCastFn').appArg! i then
         let some k ← getNatValue? a | toVar e
         return .num k
       else
@@ -171,14 +185,14 @@ partial def sreifyCore? (e : Expr) : m (Option SemiringExpr) := do
     toTopVar e
   match_expr e with
   | HAdd.hAdd _ _ _ i a b =>
-    if isSameExpr (← getAddFn').appArg! i then return some (.add (← go a) (← go b)) else asTopVar e
+    if ← sameInst (← getAddFn').appArg! i then return some (.add (← go a) (← go b)) else asTopVar e
   | HMul.hMul _ _ _ i a b =>
-    if isSameExpr (← getMulFn').appArg! i then return some (.mul (← go a) (← go b)) else asTopVar e
+    if ← sameInst (← getMulFn').appArg! i then return some (.mul (← go a) (← go b)) else asTopVar e
   | HPow.hPow _ _ _ i a b =>
     let some k ← getNatValue? b | return none
-    if isSameExpr (← getPowFn').appArg! i then return some (.pow (← go a) k) else asTopVar e
+    if ← sameInst (← getPowFn').appArg! i then return some (.pow (← go a) k) else asTopVar e
   | NatCast.natCast _ i a =>
-    if isSameExpr (← getNatCastFn').appArg! i then
+    if ← sameInst (← getNatCastFn').appArg! i then
       let some k ← getNatValue? a | toTopVar e
       return some (.num k)
     else

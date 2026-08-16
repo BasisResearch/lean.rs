@@ -66,6 +66,25 @@ theorem ring_generic {α : Type} [Lean.Grind.CommRing α] (a b : α) :
     (a + b) * (a + b) = a * a + 2 * (a * b) + b * b := by
   egrind_ring
 
+/-! ## CommSemiring distribution: the reifier must decompose compound terms even when the
+`HMul`/`HAdd` instance is defeq-but-not-pointer-identical to the reconstructed semiring instance.
+egrind internalizes raw goal terms without grind's `shareCommon` canonicalization, so the semiring
+reifier's original pointer-equality (`isSameExpr`) instance check collapsed `a*(b+c)` to a single
+opaque variable and lost all semiring structure. The `isDefEq` fallback (mirroring the CommRing
+reifier's `isMulInst`) restores decomposition. -/
+
+theorem semiring_distrib_egrind {α : Type} [Lean.Grind.CommSemiring α] (a b c : α) :
+    a * (b + c) = a * c + a * b := by
+  egrind
+
+#print axioms semiring_distrib_egrind
+
+theorem semiring_distrib_comm_egrind {α : Type} [Lean.Grind.CommSemiring α] (a b c : α) :
+    a * (b + c) = a * c + b * a := by
+  egrind
+
+#print axioms semiring_distrib_comm_egrind
+
 /-! ## Soundness: non-identities / satisfiable hypotheses fail cleanly. -/
 
 /-- error: egrind_ring: the CommRing solver derived no contradiction -/
