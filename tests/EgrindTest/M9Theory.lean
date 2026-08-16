@@ -138,3 +138,20 @@ theorem m9_nil_cons_clash {α β : Type} (f : α → β) (b : β) (l : List β) 
 -- `m9map_nil` is the user-declared axiom the proof legitimately uses; no egg oracle appears.
 /-- info: 'm9_nil_cons_clash' depends on axioms: [m9map_nil] -/
 #guard_msgs in #print axioms m9_nil_cons_clash
+
+/-! ## Bound-premise discharge through a derived equality (chained conditional-equational E-match)
+
+`Array.getElem_set_ne`'s bound premise `j < (as.set i₁ v₁).size` closes only through the derived
+`size_set` equality `(as.set i₁ v₁).size = as.size` (in egg, not the context); the egg-backed
+order discharge composes it with the `j < as.size` hypothesis, letting the two-level `set` chain
+propagate. -/
+
+theorem m9_getElem_set_chain (as : Array Nat) (v₁ v₂ : Nat) (i₁ i₂ j : Nat)
+    (hi1 : i₁ < as.size) (hi2 : i₂ < (as.set i₁ v₁ hi1).size)
+    (hne1 : i₁ ≠ j) (hne2 : i₂ ≠ j)
+    (hj : j < ((as.set i₁ v₁ hi1).set i₂ v₂ hi2).size) (ha : j < as.size) :
+    ((as.set i₁ v₁ hi1).set i₂ v₂ hi2)[j] = as[j] := by
+  egrind [Array.size_set, Array.getElem_set_self, Array.getElem_set_ne]
+
+/-- info: 'm9_getElem_set_chain' depends on axioms: [propext] -/
+#guard_msgs in #print axioms m9_getElem_set_chain

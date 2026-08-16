@@ -3034,3 +3034,33 @@ Bounded fix for the next session: make `dischargePrem`'s order-premise path **de
 compose the discharge proof with the rewrite equality. This is on the hot discharge path, so it
 needs its own full sweep for cost/regression before landing. Unlocks the Array/`getElem` bound-
 premise chain and any conditional lemma whose bound premise closes only through a derived equality.
+
+Added subtlety for that fix: on an **equality** goal (like `grind_ematch2`), the `size_set`
+equalities are asserted in egg but are **not** in `st.derived` — the equality-instance export is
+gated to refutation mode (`derivedFacts?.isSome`, Saturate.lean:1664; the comment warns exporting
+unconditionally floods equality-goal saturation). So `dischargePrem`'s `derived` argument is empty
+of them; the derived-fact-aware discharge must read the equality from **egg** (e.g. `eqProver?`
+proves `(as.set i₁ v₁).size = as.size` from the graph) rather than from `derived`. That is the
+seam to build on: `eqProver?` is already threaded into `dischargePrem` for the diseq path.
+
+## LANDED: egg-backed order-premise discharge — `grind_ematch2` proof-completes (149 raw / modulo +1)
+
+Implemented the derived-fact-aware bound-premise discharge diagnosed above. New last-resort branch
+in `dischargePrem` (after hyp-match, `decide`, and the context-only cutsat oracle): for an order
+premise `a R b` (`R ∈ {<,≤,>,≥}`), scan the local context for a hypothesis `a' R b'` of the *same*
+relation and, when `eqProver?` (egg) proves `a = a'` and `b = b'`, compose
+`Eq.mpr (congr : (a R b) = (a' R b')) h'`. This closes `getElem_set_ne`'s bound premise
+`j < (as.set i₁ v₁).size` through the derived `size_set` equality `(as.set i₁ v₁).size = as.size`
+(egg-only, invisible to the syntactic/`decide`/context-cutsat paths), so the two-level `Array.set`
+chain finally propagates: outer instance fires, its derived RHS re-matches, inner fires, goal closes.
+Mirrors the existing egg-backed *diseq* discharge; sound (egg proofs are kernel-checked, `Meta.check`
+guards the composed term). Placed as the true last resort so the cheap paths keep their axiom sets
+and cost.
+
+Sweep vs the nullary-sibling predecessor: **149 raw PASS, zero new/zero lost, cost-neutral**
+(TIMEOUT 34↔33). `grind_ematch2` moves COVERAGE→GUARDMSG — all its `egrind` goals now prove
+(`modcheck` PASS_MOD), a +1 on the honest modulo-`#guard_msgs` metric; only grind's diagnostic
+message text differs. `#print axioms` on the Array chain = `[propext]`. Regression test
+`m9_getElem_set_chain` added to M9Theory. The general capability (a conditional lemma's bound
+premise closing through a *derived* equality) is the M10/M11 lever for the Array/`getElem` and
+`List` indexed-access files across the corpus and mathlib.

@@ -176,6 +176,37 @@ def dischargePrem (ty : Expr) (derived : Array (Expr × Expr))
         if let some pf ← tryCatchRuntimeEx (prover (← instantiateMVars ty)) (fun _ => pure none) then
           if ← (do try Meta.check pf; isDefEq (← inferType pf) (← instantiateMVars ty) catch _ => pure false) then
             return some pf
+  -- Egg-backed **order** discharge (grind's arith-through-congruence), true last resort: a bound
+  -- premise `a R b` (`j < (as.set i v).size`) follows from a local order hypothesis `a' R b'`
+  -- (`j < as.size`) of the *same* relation when egg proves `a = a'` and `b = b'` — here the
+  -- derived `(as.set i v).size = as.size` from `size_set`, which the hypothesis/`decide`/cutsat
+  -- paths above all miss (it lives in egg, not the context). Compose
+  -- `Eq.mpr (congr : (a R b) = (a' R b')) h'`; `Meta.check` keeps a mis-built proof from poisoning.
+  do
+    let relArgs? : Option (Name × Array Expr) :=
+      match ty.getAppFnArgs with
+      | (r@``LT.lt, args) | (r@``LE.le, args) | (r@``GT.gt, args) | (r@``GE.ge, args) =>
+        if args.size ≥ 2 then some (r, args) else none
+      | _ => none
+    if let some (rel, args) := relArgs? then
+      if let some prover := eqProver? then
+        let a ← instantiateMVars args[args.size-2]!
+        let b ← instantiateMVars args[args.size-1]!
+        unless a.hasExprMVar || b.hasExprMVar do
+          let fnHead := mkAppN ty.getAppFn (args[0:args.size-2])   -- `@LT.lt α inst`
+          for ldecl in ← getLCtx do
+            if ldecl.isImplementationDetail then continue
+            let (hr, hargs) := (← instantiateMVars ldecl.type).getAppFnArgs
+            if hr == rel && hargs.size == args.size then
+              let pf? ← try
+                let some pfa ← prover a hargs[hargs.size-2]! | pure none      -- a = a'
+                let some pfb ← prover b hargs[hargs.size-1]! | pure none      -- b = b'
+                let congr ← mkCongr (← mkCongrArg fnHead pfa) pfb            -- (a R b) = (a' R b')
+                pure (some (← mkAppM ``Eq.mpr #[congr, ldecl.toExpr]))
+              catch _ => pure none
+              if let some pf := pf? then
+                if ← (do try Meta.check pf; isDefEq (← inferType pf) ty catch _ => pure false) then
+                  return some pf
   return none
 
 /-- Discharge every `Prop` premise among `mvars` (binding pattern variables by unification), then
