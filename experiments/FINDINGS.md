@@ -3155,3 +3155,28 @@ plan's "the tail has no shallow entry" holds). Recorded so the next session star
   they need the whnf-containment fix and per-cluster reasoning, not just a faster loop. The whnf
   blowup is the highest-count shared timeout root cause (~5 files) and worth a targeted containment
   pass (bound/avoid the offending `whnf`/`isDefEq` in the E-match discharge or Nat→Int bridge).
+
+## Diagnosed (not landed): dependent-type-indexed `@[grind]` axioms don't E-match
+
+`grind_toInt`/`M7Ematch:160`-class goals: an `@[grind]` axiom whose conclusion is a dependent-
+type-indexed proposition (`@Q {n} (0 : Fin (n+1))`, `M7Indexed`) never fires. Bisected on minimal
+probes:
+- `opaque P : Nat → Prop; @[grind] axiom p0 : P 0; example : P 0 := by egrind` — **PASSES**
+  (non-dependent ground E-match + activation works).
+- `opaque Q : {n} → Fin (n+1) → Prop; @[grind] axiom q0 : @Q n 0; example : Q (0:Fin 3)` — **FAILS**,
+  as does the explicit-`n` variant `R (n) (0:Fin(n+1))` against `R 2 (0:Fin 3)`.
+
+Two things ruled out / found by tracing `ematchStored` + `unifyPattern`:
+1. Not the `Fin (n+1)` numeric index per se: extending `unifyPattern`'s `tryOffset` to decide a
+   *ground* `b + k =?= m` (so `Fin (2+1)` unifies `Fin 3` after `?n:=2`) did **not** flip it —
+   reverted.
+2. Root cause: `q0`/`r0` are **never handed to `ematchStored` at all** (the gated trace never
+   fires). `gatherStoredThms` excludes theorems the egg-rewrite path can already take
+   (`reifyLemma ≠ none`), so the dependent axiom goes through **egg reification**, whose reified
+   `Q 0` (with the dependent `Fin (?+1)` index folded into the symbol) does not congruence-merge
+   with the goal's reified `Q (0 : Fin 3)` — distinct type-index symbols. So neither path closes it.
+
+Lever for next session (deep): either (a) exclude dependent-type-indexed lemmas from `reifyLemma`
+so `ematchStored` handles them with `isDefEq` argument unification (which *does* see `Fin (2+1) ≡
+Fin 3`), or (b) fix egg reification to canonicalize dependent type indices so the rule RHS and the
+goal term share a symbol. (a) is the smaller change and reuses the working non-dependent path.
