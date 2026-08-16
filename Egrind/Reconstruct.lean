@@ -127,7 +127,13 @@ partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
   tryCatchRuntimeEx
     (withTheReader Core.Context (fun ctx => {
         ctx with maxHeartbeats := 2000 * 1000, initHeartbeats := hb }) do
-      checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub)
+      if ← checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub then return true
+      -- Reducible+instances unfolds instances but **not** `Nat.add`, so a dependent type index
+      -- `Fin (?n + 1)` that became `Fin (2 + 1)` after `?n := 2` fails to match the goal's
+      -- `Fin 3` (`2 + 1` never reduces). A default-transparency last resort — still under the
+      -- per-pair heartbeat budget above, and the `tryCatchRuntimeEx` degrades a whnf bomb to
+      -- "no match" — reduces the numerals so dependent-type-indexed `@[grind]` lemmas E-match.
+      checkpointDefEq <| isDefEq pat sub)
     (fun _ => pure false)
 
 /-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
