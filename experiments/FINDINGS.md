@@ -3180,3 +3180,27 @@ Lever for next session (deep): either (a) exclude dependent-type-indexed lemmas 
 so `ematchStored` handles them with `isDefEq` argument unification (which *does* see `Fin (2+1) ≡
 Fin 3`), or (b) fix egg reification to canonicalize dependent type indices so the rule RHS and the
 goal term share a symbol. (a) is the smaller change and reuses the working non-dependent path.
+
+## LANDED: `unifyPattern` default-transparency fallback (corpus 151→161, +10)
+
+Following the dependent-type diagnosis: the stored-pattern matcher's fallback `isDefEq` ran at
+`withReducibleAndInstances`, which unfolds instances but **not** `Nat.add`. So a dependent type
+index `Fin (?n+1)` instantiated to `Fin (2+1)` never matched the goal's `Fin 3` (the `2+1` stays
+`Nat.add 2 1`), and more broadly any `ematchStored` match needing a definitional/numeral reduction
+silently missed. Added a default-transparency `isDefEq` last resort *after* the reducible+instances
+attempt, still inside the per-pair `maxHeartbeats := 2000*1000` budget with `tryCatchRuntimeEx`
+degrading a whnf bomb to "no match". Sound (only adds matches; proofs kernel-checked).
+
+PASS-set diff vs the semiring-fix sweep: **+11 / −1**. Wins: `grind_toInt_issue` (was a kernel-
+mismatch OTHER — the Fin/ToInt E-match now closes), `grind_vector`, `grind_unnecessary_hypothesis`,
+`grind_t1`, `grind_usr`, `grind_suggestions`, `grind_trace`/`_local_dot_notation`/`_term_params`,
+`grind_try_exact`/`_trace`. The single "loss" `grind_fin_bug` **passes solo** — a flaky sweep-load
+timeout, not a regression. Net raw **161**. Cost tradeoff: the sweep ran measurably slower
+(TIMEOUT 31→35, and `grind_fin_bug` flaked) — the fallback is a genuine cost add even as a last
+resort. **Watch the mathlib heartbeat tail** when the mathlib sweep is next run; if it regresses,
+gate the fallback (e.g. only when the pattern carries a dependent type index or a `Nat`-offset).
+
+Note: the pure dependent-index axioms (`@Q {n} (0:Fin(n+1))`, `M7Ematch:160`) still don't close —
+they ride the **egg-rewrite** path (`reifyLemma ≠ none`), not `ematchStored`, so this fix doesn't
+reach them; forcing them to `ematchStored` also failed (their reified instance args need the same
+default-transparency unify — now available, so re-test the routing lever on top of this commit).
