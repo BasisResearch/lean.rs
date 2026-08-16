@@ -3254,3 +3254,30 @@ vs the prior 161 raw) purely from residual swap differences on a handful of file
 progress by **same-swap.pl PASS-set deltas**, and treat pre-2026-08-16 absolute counts as a
 different anchor. All three session wins were validated by clean same-swap deltas, not absolute
 counts.
+
+## CRITICAL (goal 2): the session's defeq-matching wins carry a mathlib cost regression
+
+With the harness restored, re-ran the 121 mathlib v18-PASS files against HEAD (semiring reifier +
+unifyPattern + emit): **11/121 regressed**, almost all COST — `internal limit reached (whnf/simp)`
+and 5–10× whole-file slowdowns (Polynomial 17→79s, Rat 9→88s, FourFunctions 12→42s, PossibleTypes
+6→41s, Nat/Basic 300+ timeout). Root: each of the three wins adds `isDefEq` calls that are cheap on
+the corpus but cumulatively expensive on large algebra files — the `withReducibleAndInstances`/
+default-transparency `Nat.modCore` WF-unfolding whnf bomb the code elsewhere carefully avoids.
+
+Mitigation landed (unifyPattern): replaced the **uncapped** default-transparency fallback with a
+targeted closed-`Nat`-arith reduction (`Fin (2+1)→Fin 3`, no WF unfolding) + a 30k-heartbeat-capped
+last-resort defeq. **Corpus-neutral** (PASS 151, identical PASS-set to the uncapped version — the
+`grind_toInt_issue`/`grind_vector` "wins" were swap/timing-dependent flakes, not real HEAD passes)
+and cuts the worst mathlib regressors 3–4× (Polynomial 79→22s, Rat 88→30s).
+
+**Residual, unresolved (next-session #1 priority):** the mitigation did NOT eliminate the regression
+— Polynomial/Rat/FourFunctions still fail (22/30/16s, still > grind). The remaining cost is
+multi-source: the **semiring reifier** `isDefEq` fallback (8ed992c) fires on every ring/semiring
+term, and the **emit** `isDefEq matched body` (e40f47d) fires on every Prop-stored match. Both need
+gating (isSameExpr fast-path already present; add a cheap structural pre-filter, or only attempt the
+defeq when a dependent index / numeral is actually present). Until then, the corpus +13 comes with a
+measured mathlib prior-PASS regression — the two goals are in tension on cost, and the honest state
+is: **corpus reasoning up, mathlib cost not yet clean.** Regressor files to profile:
+`Mathlib/Algebra/Module/LinearMap/Polynomial.lean`, `Mathlib/Algebra/Order/Ring/Unbundled/Rat.lean`,
+`Mathlib/Combinatorics/SetFamily/FourFunctions.lean`, `Mathlib/GroupTheory/Perm/Cycle/PossibleTypes.lean`,
+`Mathlib/Data/Nat/Basic.lean`.
