@@ -84,12 +84,50 @@ partial def replaceAtPath (e : Expr) (path : List Nat) (repl : Expr) : MetaM Exp
 def parsePath (s : String) : List Nat :=
   if s.isEmpty then [] else (s.splitOn "/").filterMap (·.toNat?)
 
+/-- The canonical `Nat` numeral `@OfNat.ofNat Nat n (instOfNatNat n)` (how goal/pattern terms
+spell a literal), so a reduced index re-spells to match the goal's form. -/
+private def mkNatNumeral (n : Nat) : Expr :=
+  mkApp3 (mkConst ``OfNat.ofNat [0]) (mkConst ``Nat) (mkNatLit n)
+    (mkApp (mkConst ``instOfNatNat) (mkNatLit n))
+
+/-- Reduce closed `Nat`-literal arithmetic (`2 + 1 → 3`, and `*`/`-`) to a numeral, recursively,
+**without** unfolding WF recursors / structure-wrapped arithmetic. This lets a dependent type index
+`Fin (2 + 1)` (a stored pattern's `Fin (?n+1)` after `?n := 2`) match the goal's `Fin 3` via a cheap
+`reducible` `isDefEq`, instead of a full-transparency one — the latter is a measured mathlib whnf
+bomb (5–10× whole-file slowdown, `Nat.modCore` WF unfolding). -/
+partial def reduceGroundNatArith (e : Expr) : Expr :=
+  match e with
+  | .app .. =>
+    let f := e.getAppFn
+    let args := e.getAppArgs.map reduceGroundNatArith
+    let e' := mkAppN f args
+    let lit? : Option Nat :=
+      if let some n := e'.rawNatLit? then some n
+      else if e'.isAppOfArity ``OfNat.ofNat 3 then e'.getAppArgs[1]!.rawNatLit?
+      else none
+    match lit? with
+    | some _ => e'   -- already a literal; leave as-is
+    | none =>
+      let binOp? (nm : Name) : Option (Nat × Nat) :=
+        if e'.isAppOfArity nm 6 then
+          let a := e'.getAppArgs[4]!; let b := e'.getAppArgs[5]!
+          let val (x : Expr) : Option Nat :=
+            if let some n := x.rawNatLit? then some n
+            else if x.isAppOfArity ``OfNat.ofNat 3 then x.getAppArgs[1]!.rawNatLit? else none
+          match val a, val b with | some m, some n => some (m, n) | _, _ => none
+        else none
+      if let some (m, n) := binOp? ``HAdd.hAdd then mkNatNumeral (m + n)
+      else if let some (m, n) := binOp? ``HMul.hMul then mkNatNumeral (m * n)
+      else if let some (m, n) := binOp? ``HSub.hSub then mkNatNumeral (m - n)
+      else e'
+  | _ => e
+
 /-- Unify a theorem's LHS pattern with a goal subterm. When both sides are applications of the
 same constant, unify **argument-wise first**: plain `isDefEq` eagerly *reduces* a ground redex
 (e.g. a `match` application whose discriminant is a constructor collapses by iota) instead of
 assigning the pattern's metavariables, so a matcher-headed pattern would never match its own
-redex. Falls back to full `isDefEq`. Both attempts are checkpointed (no partial assignments
-leak on failure). -/
+redex. Falls back to reducible+instances `isDefEq` (with a targeted ground-`Nat` reduction). Both
+attempts are checkpointed (no partial assignments leak on failure). -/
 partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
   -- **Nat-offset patterns** (grind's offset E-matching): `?n + k` with `k` a literal matches
   -- a literal `m ≥ k` by assigning `?n := m - k` — plain unification cannot see `2` as
@@ -129,11 +167,25 @@ partial def unifyPattern (pat sub : Expr) : MetaM Bool := do
         ctx with maxHeartbeats := 2000 * 1000, initHeartbeats := hb }) do
       if ← checkpointDefEq <| withReducibleAndInstances <| isDefEq pat sub then return true
       -- Reducible+instances unfolds instances but **not** `Nat.add`, so a dependent type index
-      -- `Fin (?n + 1)` that became `Fin (2 + 1)` after `?n := 2` fails to match the goal's
-      -- `Fin 3` (`2 + 1` never reduces). A default-transparency last resort — still under the
-      -- per-pair heartbeat budget above, and the `tryCatchRuntimeEx` degrades a whnf bomb to
-      -- "no match" — reduces the numerals so dependent-type-indexed `@[grind]` lemmas E-match.
-      checkpointDefEq <| isDefEq pat sub)
+      -- `Fin (?n + 1)` that became `Fin (2 + 1)` after `?n := 2` fails to match the goal's `Fin 3`.
+      -- A *targeted* fix: reduce only closed `Nat`-literal arithmetic to numerals (no WF/structure
+      -- unfolding), then retry at reducible+instances. A prior full-transparency `isDefEq` here was
+      -- a measured mathlib whnf bomb (11/121 prior-PASS files regressed, 5–10× slower); this keeps
+      -- the dependent-index/numeral matches without that cost.
+      let pat' := reduceGroundNatArith (← instantiateMVars pat)
+      let sub' := reduceGroundNatArith (← instantiateMVars sub)
+      if !(pat' == pat && sub' == sub) then
+        if ← checkpointDefEq <| withReducibleAndInstances <| isDefEq pat' sub' then return true
+      -- Last resort: full-transparency `isDefEq`, but under a **tight** heartbeat cap so a genuine
+      -- whnf bomb (structure-wrapped `Nat.modCore` WF unfolding) dies in ~ms and degrades to "no
+      -- match", while a *cheap* full-defeq match (e.g. `ToInt`/`BitVec` bridges, `Vector` `==`) still
+      -- lands. The un-capped version regressed 11/121 mathlib files 5–10×; this bounds that.
+      let hb2 ← IO.getNumHeartbeats
+      tryCatchRuntimeEx
+        (withTheReader Core.Context (fun ctx => {
+            ctx with maxHeartbeats := 30 * 1000, initHeartbeats := hb2 }) do
+          checkpointDefEq <| isDefEq pat sub)
+        (fun _ => pure false))
     (fun _ => pure false)
 
 /-! ### M7c — e-class E-matching: parse egg-derived terms back into `Expr`s
