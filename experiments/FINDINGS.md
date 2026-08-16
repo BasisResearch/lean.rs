@@ -3088,3 +3088,36 @@ Probed the tail after the three landed wins; two concrete findings worth recordi
   certificate is even `true` for egrind's `sa`/`sb`* — if the internalized SemiringExpr differs from
   grind's, the guard is a symptom and the real gap is upstream in the semiring `internalize`.
   Reverted to keep the tree green. Whole-file lever (`grind_semiring_norm`), likely helps mathlib.
+
+## LANDED: CommSemiring reifier `isDefEq` instance fallback (corpus +2, session baseline 153→ real +2)
+
+The `grind_semiring_norm` "toPoly guard returns false" symptom recorded above was a symptom, not
+the cause — confirmed by tracing. Root cause, isolated on `a*(b+c) = a*c + a*b` over
+`[CommSemiring α]`: egrind's semiring reifier `sreifyCore?` (CommRing/Reify.lean) matched the
+`HMul`/`HAdd`/`HPow`/`NatCast` operator *instance* against the reconstructed semiring instance with
+**pointer-equality** (`isSameExpr (← getMulFn').appArg! i`). grind relies on `shareCommon`
+hash-consing every subterm's instances during its own internalization so those pointers coincide;
+egrind's `runRingSolver` internalizes the *raw* goal terms without that canonicalization, so a
+defeq-but-not-pointer-identical instance (`instHMul α (Grind.Semiring.toMul (CommSemiring.toSemiring
+…))` reconstructed vs. the goal's own coercion path) failed the check and the whole `a*(b+c)`
+collapsed to a single opaque variable (`toPoly` = `x0`, `x1` — distinct, guard false). The CommRing
+reifier never hit this because its `isMulInst`/`isAddInst` helpers already use `isDefEq`.
+
+Fix: a `sameInst` helper — `isSameExpr` fast-path, then `isDefEq` fallback (default transparency,
+matching the CommRing helpers) — applied to every instance check in `sreifyCore?`. Sound (only
+decides decompose-vs-atomize; the closing proof is kernel-checked either way) and cost-free on the
+canonical pointer-hit path.
+
+Sweep delta (full P6, vs session baseline 153): `grind_intcast_natcast`, `grind_noncomm_semiring`
+COVERAGE→PASS; `grind_semiring_norm` COVERAGE→GUARDMSG (now proves, only grind's message text
+differs). The raw count read 151 because three files flaked (`grind_9825` COVERAGE in all four
+prior sweeps — its base-session PASS was the anomaly, verified by toggling the fallback off:
+`grind_9825` still fails with it disabled, so *not* this change; `grind_ring_1`/`grind_ctor_ematch`
+PASS↔GUARDMSG message flakes). Regression tests `semiring_distrib_egrind`/`_comm` added to M3Ring
+(`#print axioms` = grind's standard `[propext, Classical.choice, Quot.sound]`, no egg oracle).
+
+**Infra notes (cost me a full mis-measured cycle):** the dylib the sweeps/`lake env lean` load is
+`.lake/build/lib/liblean__rs_Egrind.dylib`, rebuilt **only** by `lake build Egrind:shared` — plain
+`lake build Egrind` rebuilds the oleans/per-module dynlibs but leaves the merged shared lib stale,
+so edits silently don't take effect. Also: never put `lake`/`lean` literal strings in a `pgrep -f`
+wait loop — the waiter shell's own command line self-matches and the loop never exits.
