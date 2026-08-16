@@ -39,8 +39,17 @@ my $txt = join('', @out);
 unless ($txt =~ /^import Egrind$/m) {
   $txt = "import Egrind\nopen Egrind\n" . $txt;
 }
-# Tactic-position grind -> egrind. Exclude: preceding word char / `@[` / `[` / `.` / `_`, and
-# following word char OR `.` (so grind_pattern, reset_grind_attrs%, @[grind], attribute [grind],
-# `Grind.`, and option/trace names `grind.debug`/`trace.grind.*` stay untouched).
-$txt =~ s/(?<![\w\@\[.\-])grind(?![\w.])/egrind/g;
-print $txt;
+# Tactic-position grind -> egrind. Attribute occurrences of `grind` must stay: mask `@[ ... ]` and
+# `attribute [ ... ]` regions (which may list `grind`, `grind ext`, `grind =`, `-grind`, after a
+# comma), swap in the remainder, then restore. The lookbehind/ahead additionally protect
+# `grind_pattern`/`reset_grind_attrs%` (`_`), `grind.debug`/`trace.grind.*` (`.`), and `Grind.`.
+my @lout;
+for my $l (split /\n/, $txt, -1) {
+  my @saved;
+  $l =~ s/(\@\[[^\]]*\])/push @saved, $1; "\x00" . $#saved . "\x00"/ge;
+  $l =~ s/(\battribute\s*\[[^\]]*\])/push @saved, $1; "\x00" . $#saved . "\x00"/ge;
+  $l =~ s/(?<![\w\@\[.\-])grind(?![\w.])/egrind/g;
+  $l =~ s/\x00(\d+)\x00/$saved[$1]/ge;
+  push @lout, $l;
+}
+print join("\n", @lout);
