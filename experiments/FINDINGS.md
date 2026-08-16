@@ -3064,3 +3064,24 @@ message text differs. `#print axioms` on the Array chain = `[propext]`. Regressi
 `m9_getElem_set_chain` added to M9Theory. The general capability (a conditional lemma's bound
 premise closing through a *derived* equality) is the M10/M11 lever for the Array/`getElem` and
 `List` indexed-access files across the corpus and mathlib.
+
+## Tail triage (post-order-discharge): next levers localized, not landed
+
+Probed the tail after the three landed wins; two concrete findings worth recording:
+
+- **`grind_getLast_dropLast` now proves** (was COVERAGE "could not prove" at base_M10) but only
+  *solo* — under the P6 sweep it TIMEOUTs (`egrind (splits := 23) only [16 lemmas]` is slow). A real
+  reasoning gain from the nullary-sibling/order-discharge work, cost-masked in the sweep; an M15
+  cost pass (or a lower split budget) would surface it as a clean PASS.
+
+- **CommSemiring ring goals fail where CommRing closes** (`grind_semiring_norm`: `a*(b+c) =
+  a*c + b*a` over `[CommSemiring R]`). Localized precisely: `trySolveRing` → `runRingSolver` →
+  `processNewDiseq` correctly dispatches to `processNewDiseqCommSemiring` (semiring?=true), takes the
+  no-`AddRightCancel` branch, but its guard `sa.toPoly == sb.toPoly` returns **false** for this valid
+  identity — `toPoly` does not commutatively sort a monomial's factors (`b*a` vs `a*b`), whereas the
+  proof it gates (`setSemiringDiseqUnsat` via `Grind.CommRing.eq_normS`) uses the stronger
+  `eq_normS_cert` normalization. The fix is to gate on `eq_normS_cert sa sb = true` instead, but
+  `Meta.evalExpr` is `unsafe` (can't be used in this def) and `whnf`/`isDefEq .all` did not reduce
+  the certificate in one attempt; the clean route is `Lean.reduceBool`/an ordered-`toPoly` variant.
+  Reverted the experiment to keep the tree green. This is a whole-file lever (all of
+  `grind_semiring_norm`) and likely helps mathlib semiring identities; worth a focused next session.
