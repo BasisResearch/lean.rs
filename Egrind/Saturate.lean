@@ -455,7 +455,11 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
         -- `Fin (2+1)` where the goal has `Fin 3` — defeq, but a *different* reified egg symbol, so
         -- `body = True` never merges with the goal's node and the refutation misses. The matched
         -- sub IS the goal term; coerce the (defeq) proof onto it so the fact lands on egg's node.
-        let lhs ← if matched.size == 1 && (← isDefEq matched[0]! body) then
+        -- Cost gate (mathlib M15): the `isDefEq` fires only when the matched term and `body`
+        -- actually differ structurally — the overwhelmingly common case (`body` == the matched
+        -- application) short-circuits on `==`, so this adds no defeq cost to ordinary Prop matches;
+        -- only a genuine dependent-index mismatch (`Fin (2+1)` vs `Fin 3`) pays for the check.
+        let lhs ← if matched.size == 1 && !(matched[0]! == body) && (← isDefEq matched[0]! body) then
             pure matched[0]! else pure body
         let pf := if lhs == body then pf else mkExpectedPropHint pf lhs
         return some { lhs, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
