@@ -3080,8 +3080,11 @@ Probed the tail after the three landed wins; two concrete findings worth recordi
   no-`AddRightCancel` branch, but its guard `sa.toPoly == sb.toPoly` returns **false** for this valid
   identity — `toPoly` does not commutatively sort a monomial's factors (`b*a` vs `a*b`), whereas the
   proof it gates (`setSemiringDiseqUnsat` via `Grind.CommRing.eq_normS`) uses the stronger
-  `eq_normS_cert` normalization. The fix is to gate on `eq_normS_cert sa sb = true` instead, but
-  `Meta.evalExpr` is `unsafe` (can't be used in this def) and `whnf`/`isDefEq .all` did not reduce
-  the certificate in one attempt; the clean route is `Lean.reduceBool`/an ordered-`toPoly` variant.
-  Reverted the experiment to keep the tree green. This is a whole-file lever (all of
-  `grind_semiring_norm`) and likely helps mathlib semiring identities; worth a focused next session.
+  `eq_normS_cert` normalization. Gating on `eq_normS_cert sa sb = true` is the intent, but the
+  reduction method is the snag: `Meta.evalExpr` is `unsafe`; `whnf`/`isDefEq .all` did not reduce
+  the certificate in one attempt; `Lean.reduceBool` is deprecated (in-kernel native reduction
+  removed). Two routes for next session: (1) find/port the meta normal-form matching `eq_normS_cert`
+  (an ordered-monomial `toPolyS` variant of `toPoly`) and compare that; (2) first *confirm the
+  certificate is even `true` for egrind's `sa`/`sb`* — if the internalized SemiringExpr differs from
+  grind's, the guard is a symptom and the real gap is upstream in the semiring `internalize`.
+  Reverted to keep the tree green. Whole-file lever (`grind_semiring_norm`), likely helps mathlib.
