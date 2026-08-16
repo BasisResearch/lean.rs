@@ -436,7 +436,7 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
   let (mvars, _, body) ← forallMetaTelescope (← inferType proof)
   if mvars.size < thm.numParams then return #[]
   let pats ← thm.patterns.mapM (openPattern mvars thm.numParams)
-  let emit : MetaM (Option MatchInst) := do
+  let emit (matched : Array Expr) : MetaM (Option MatchInst) := do
     let some remaining ← dischargeAll' mvars derived eqProver? | return none
     if remaining.isEmpty then
       let pf := mkAppN proof mvars
@@ -449,8 +449,17 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
         if body.heq?.isSome then return none
         unless ← isProp body do return none
         let pf ← instantiateMVars pf
-        return some { lhs := body, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
-                      fact? := some (body, pf) }
+        -- Prefer the *matched goal term* as the asserted fact over the reconstructed `body`:
+        -- a stored pattern's fresh metavars (a dependent type index `Fin ?m`) are decoupled from
+        -- `body`'s structural spelling (`Fin (?n+1)`), so after `?n := 2` `body` reduces to
+        -- `Fin (2+1)` where the goal has `Fin 3` — defeq, but a *different* reified egg symbol, so
+        -- `body = True` never merges with the goal's node and the refutation misses. The matched
+        -- sub IS the goal term; coerce the (defeq) proof onto it so the fact lands on egg's node.
+        let lhs ← if matched.size == 1 && (← isDefEq matched[0]! body) then
+            pure matched[0]! else pure body
+        let pf := if lhs == body then pf else mkExpectedPropHint pf lhs
+        return some { lhs, rhs := mkConst ``True, eqProof := ← mkEqTrue pf,
+                      fact? := some (lhs, pf) }
     -- **Partial instance** (M10): grind asserts a not-fully-discharged instance as the
     -- implication `H₁' → … → concl` and lets propagation/splitting finish it. Abstract the
     -- undischarged premise metavariables into lambda binders (assign each to a fresh local),
@@ -473,9 +482,9 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
         return some { lhs := implTy, rhs := mkConst ``True, eqProof := ← mkEqTrue lam,
                       fact? := some (implTy, lam) }
     else return none
-  let rec search (ps : List Expr) : MetaM (Array MatchInst) := do
+  let rec search (ps : List Expr) (matched : Array Expr) : MetaM (Array MatchInst) := do
     match ps with
-    | [] => return match ← emit with | some i => #[i] | none => #[]
+    | [] => return match ← emit matched with | some i => #[i] | none => #[]
     | p :: rest => do
       let mut acc : Array MatchInst := #[]
       for sub in known do
@@ -486,12 +495,12 @@ def ematchStored (thm : Lean.Meta.Grind.EMatchTheorem) (known : Array Expr)
         let s ← saveState
         let more ← tryCatchRuntimeEx
           (do
-            if ← unifyPattern p sub then search rest else pure #[])
+            if ← unifyPattern p sub then search rest (matched.push sub) else pure #[])
           (fun _ => pure #[])   -- e.g. a projection over an untyped don't-care: skip
         restoreState s
         acc := acc ++ more
       return acc
-  search pats
+  search pats #[]
 
 /-- Goal-relevant `@[grind]` theorems for **stored-pattern** matching: those whose pattern
 symbols all occur among the known terms' application heads (grind's activation condition), and
