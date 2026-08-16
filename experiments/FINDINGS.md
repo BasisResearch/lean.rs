@@ -3213,3 +3213,44 @@ The `unifyPattern` cost add (corpus TIMEOUT 31→35) did **not** cost any mathli
 with no mathlib downside; likely net mathlib *gains* too (ring/dependent-heavy), measurable only with
 the full 1039-file sweep (deferred, ~45 min). Baseline to beat when that runs: v18 = PASS 121 /
 COVERAGE 596 / OTHER 289 / TIMEOUT 22.
+
+## LANDED: dependent-type-indexed E-match — `ematchStored` asserts the matched goal term (corpus +1)
+
+`grind_ematch_theorem_activation` (and M7Ematch:160) has `@[grind] axiom Pax : @P {n} (0:Fin(n+1))`
+with goal `a = 0 → P a`. Deep bisection (traced through `gatherAllRelevant` → `stored` → `ematchStored`
+→ `unifyPattern`/`emit`):
+
+1. `gatherStoredThms` is **dead code**; the real gather is `gatherAllRelevant` (Rules.lean). Pax
+   reaches `stored` correctly (reified=false, 1 pattern).
+2. `unifyPattern` **succeeds** matching `@P ?n (OfNat (Fin ?m) 0 ?inst)` against `@P 2 (0:Fin 3)`
+   (the M7 default-transparency fallback handles `Fin (2+1) ≡ Fin 3`).
+3. The bug was in **`emit`**: it asserted the *reconstructed* theorem conclusion `body` as the
+   `= True` fact. The stored pattern's fresh Fin-type metavar (`?m`) is decoupled from `body`'s
+   structural `Fin (?n+1)`, so after `?n := 2` `body` = `P 2 (0 : Fin (2+1))` where the goal has
+   `Fin 3` — defeq, but a **different reified egg symbol**, so `body = True` never merged with the
+   goal's node → refutation missed.
+
+Fix: thread the matched goal term (the `sub` that `unifyPattern` matched) through `search` into
+`emit`, and for the single-pattern Prop case assert **that** term (coercing the defeq proof via
+`mkExpectedPropHint`) instead of `body`. The fact then lands on egg's existing node and merges.
+
+**Clean same-`swap.pl` two-sweep delta: +1 (`grind_ematch_theorem_activation`), zero regressions**
+on the broad Prop-stored-theorem path (emit3 150 vs base3 149). Direct probes: `@P`/`@Q`/`@R`
+dependent axioms all close. Commit e40f47d. This also enables the dependent-index E-match capability
+generally (Fin/UInt/Vector dependent lemmas — likely helps mathlib).
+
+## INCIDENT (2026-08-16): /tmp sweep harness evicted mid-session — swap.pl reconstructed
+
+`/tmp/egrind_corpus/{swap.pl,files.txt}` and the `work6/` contents were evicted mid-session (macOS
+/tmp cleanup). Symptom: a sweep reported **PASS 341/341** (all files) — `swap.pl` missing ⇒ empty
+work files ⇒ `lean` finds no `error:` ⇒ false PASS. The mathlib "121/121 no-regression" recheck
+earlier was **also** invalidated by this (work files were 0 bytes). Recovery: reconstructed
+`swap.pl` from a surviving mathlib work file (diffed original vs swapped), validated **byte-exact**,
+then fixed three corpus-only swap bugs it initially had (over-swapping `set_option grind.debug`,
+`public meta import` header misplacement, `attribute [-grind]` erase form). All harness scripts now
+backed up in `experiments/harness_backup/` (persisted in-repo against future eviction). The
+reconstructed `swap.pl` gives a slightly different corpus baseline than the lost original (~149-150
+vs the prior 161 raw) purely from residual swap differences on a handful of files — so measure
+progress by **same-swap.pl PASS-set deltas**, and treat pre-2026-08-16 absolute counts as a
+different anchor. All three session wins were validated by clean same-swap deltas, not absolute
+counts.
