@@ -42,5 +42,5 @@ unless ($txt =~ /^import Egrind$/m) {
 # Tactic-position grind -> egrind. Exclude: preceding word char / `@[` / `[` / `.` / `_`, and
 # following word char OR `.` (so grind_pattern, reset_grind_attrs%, @[grind], attribute [grind],
 # `Grind.`, and option/trace names `grind.debug`/`trace.grind.*` stay untouched).
-$txt =~ s/(?<![\w\@\[.])grind(?![\w.])/egrind/g;
+$txt =~ s/(?<![\w\@\[.\-])grind(?![\w.])/egrind/g;
 print $txt;
