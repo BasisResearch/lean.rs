@@ -3121,3 +3121,37 @@ PASS↔GUARDMSG message flakes). Regression tests `semiring_distrib_egrind`/`_co
 `lake build Egrind` rebuilds the oleans/per-module dynlibs but leaves the merged shared lib stale,
 so edits silently don't take effect. Also: never put `lake`/`lean` literal strings in a `pgrep -f`
 wait loop — the waiter shell's own command line self-matches and the loop never exits.
+
+## Tail triage after the semiring reifier win (field / order / timeout clusters mapped, not landed)
+
+Surveyed the remaining COVERAGE/TIMEOUT buckets to find the next lever; each cluster is deep (the
+plan's "the tail has no shallow entry" holds). Recorded so the next session starts from a map:
+
+- **Field cluster** (`grind_field_norm`, `_norm_2`, `grind_clean_den`, `grind_field_div`,
+  `grind_9825`, `grind_pow_add_semiring`): the vendored `internalize`/`processInv` push field-
+  inverse facts (`inv_int_eq[C]` numeric-inverse equalities, `inv_zero`, and the `inv_split`
+  disjunction for variable inverses) via `pushEq`/`pushNewFact`, but `runRingSolver` never drained
+  those queues (the documented "stubbed pushNewFact path"). Prototyped a bounded drain (feed
+  equation-typed pushed facts through `processNewEq`): it makes `(1/2)*a = a/2`, `2⁻¹*a = a/2`,
+  `a⁻¹⁻¹ = a` prove, but closes **zero corpus files** — `a/2 + a/3 = 5*a/6` (rational-coefficient
+  combination) and `(2*a)⁻¹ = a⁻¹/2` (variable-inverse `inv_split` disjunction) both need more:
+  rational-coefficient poly arithmetic and the disjunction case-split wired into the tactic-level
+  splitter. Reverted the drain (net-zero on the corpus, adds cost). Full Field support = drain +
+  rational coefficients + `inv_split` split integration; a multi-part lever.
+
+- **Order cluster** (`grind_order_1/2/3`, `grind_order_propagation`, all `-linarith (splits := 0)`):
+  abstract-order-class goals (`Std.IsPreorder`/`IsLinearPreorder`) over `OrderedRing` with numeric
+  literals. `grind_order_1` fails **every** example (lines 27–53). Needs the Order solver to
+  compare numerals over an abstract ordered ring (`a ≤ 5` ⟹ `¬(a > 6)`) *and* or-propagation
+  without splitting (`a>6 ∨ b>10` with both disjuncts refuted ⟹ `False`) — Order-over-abstract-
+  numeral + M8 or-propagation, two mechanisms.
+
+- **Timeout bucket** (31 files) is **not** "proves if given more time": tested at 180s solo —
+  `grind_getLast_dropLast` and `grind_congr1` hit `(deterministic) timeout at whnf` (the SAFETY.md
+  structure-wrapped-arithmetic whnf blowup — shared root cause with the OTHER-bucket
+  `internal limit reached (whnf)` files `grind_abstract_mvars`/`grind_omega_tests`/
+  `grind_smul_issue`, ~5 files total); `grind_order_eq` is genuinely slow (>180s); `grind_list_find`
+  is a slow COVERAGE gap (completes-and-fails when given time). So M15 cost work won't *flip* these —
+  they need the whnf-containment fix and per-cluster reasoning, not just a faster loop. The whnf
+  blowup is the highest-count shared timeout root cause (~5 files) and worth a targeted containment
+  pass (bound/avoid the offending `whnf`/`isDefEq` in the E-match discharge or Nat→Int bridge).
