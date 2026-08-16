@@ -3204,3 +3204,12 @@ Note: the pure dependent-index axioms (`@Q {n} (0:Fin(n+1))`, `M7Ematch:160`) st
 they ride the **egg-rewrite** path (`reifyLemma ≠ none`), not `ematchStored`, so this fix doesn't
 reach them; forcing them to `ematchStored` also failed (their reified instance args need the same
 default-transparency unify — now available, so re-test the routing lever on top of this commit).
+
+## Mathlib regression check (semiring reifier + unifyPattern): 121/121 prior-PASS hold
+
+Re-ran the 121 files that PASSed in the mathlib v18 baseline (Aug 13) against HEAD (semiring reifier
+`isDefEq` + `unifyPattern` default-transparency fallback): **121/121 still PASS, zero regressions**.
+The `unifyPattern` cost add (corpus TIMEOUT 31→35) did **not** cost any mathlib pass. Corpus +12 came
+with no mathlib downside; likely net mathlib *gains* too (ring/dependent-heavy), measurable only with
+the full 1039-file sweep (deferred, ~45 min). Baseline to beat when that runs: v18 = PASS 121 /
+COVERAGE 596 / OTHER 289 / TIMEOUT 22.
